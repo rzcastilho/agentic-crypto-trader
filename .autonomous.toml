@@ -6,7 +6,9 @@ version = 1
 [[image.manager]]
 name = "mise"
 install = ["curl -fsSL https://mise.run | MISE_INSTALL_PATH=/opt/mise/bin/mise sh"]
-run = ["mise install"]
+# Workaround: the generated Dockerfile applies `env`/`path` only after the `run` steps,
+# so the binary path and data dirs are spelled out here until the generator is fixed.
+run = ["MISE_DATA_DIR=/opt/mise RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo /opt/mise/bin/mise install"]
 files = ["mise.toml"]
 path = ["/opt/mise/bin", "/opt/mise/shims"]
 env = { MISE_DATA_DIR = "/opt/mise", RUSTUP_HOME = "/opt/rustup", CARGO_HOME = "/opt/cargo" }
