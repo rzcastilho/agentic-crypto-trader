@@ -1,0 +1,39 @@
+# Single source of truth for the development toolchain (constitution: Technology Stack
+# and Toolchain). Every tool is pinned to an exact version; run everything through mise.
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy" }
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
+# cargo-deny ships no x86_64-apple-darwin binary, so it is built from crates.io.
+"cargo:cargo-deny" = "0.22.3"
+
+[env]
+CARGO_TERM_COLOR = "always"
+
+# Quality gates required on every pull request (constitution: Development Workflow and
+# Quality Gates). `mise run check` runs all of them.
+
+[tasks.fmt]
+description = "Check formatting"
+run = "cargo fmt --all --check"
+
+[tasks.lint]
+description = "Run clippy with warnings denied"
+run = "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings"
+
+[tasks.test]
+description = "Run the hermetic test suite"
+run = "cargo nextest run --workspace --all-features --locked"
+
+[tasks.build]
+description = "Build the release binary"
+run = "cargo build --release --locked"
+
+[tasks.deny]
+description = "Check licences and advisories"
+run = "cargo deny --locked check"
+
+[tasks.check]
+description = "Run every pull-request quality gate"
+depends = ["fmt", "lint", "test", "build"]
+run = "echo 'All quality gates passed'"
