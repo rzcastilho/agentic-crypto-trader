@@ -1,0 +1,398 @@
+//! Read-only trail verification: chain, checkpoint and live-writer findings (FR-013..FR-017,
+//! research A3, A5, A6).
+//!
+//! The checkpoint is read first, then the trail is streamed one line at a time in constant
+//! memory. The first finding stops the check. Nothing here creates, truncates or write-locks a
+//! file (FR-016).
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+use std::path::Path;
+
+use serde::Serialize;
+
+use super::checkpoint::{Checkpoint, CheckpointError};
+use super::envelope::GENESIS_PREV;
+use super::formats::{self, DecodeError};
+use crate::error::VerifyFailure;
+use crate::ids::InstanceId;
+
+/// Buffer for streaming the trail (research A19).
+const READ_BUFFER: usize = 256 * 1024;
+
+/// Entries between two progress callbacks.
+const PROGRESS_EVERY: u64 = 1_024;
+
+/// `VerificationReport.schema_version`.
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    ContentAltered,
+    EntryMissing,
+    OutOfOrderOrInserted,
+    TrailTruncated,
+    BadCorrectionReference,
+    UnreadableEntry,
+    UnsupportedFormatVersion,
+    InterruptedFinalWrite,
+    TrailNotFound,
+    CheckpointMissing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyResult {
+    Pass,
+    Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    CheckpointBehind,
+    PermissionTightened,
+    PermissionWarning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Note {
+    pub kind: NoteKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub message: String,
+}
+
+/// The first thing that is wrong (data-model.md §6 `failure`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Failure {
+    pub kind: FailureKind,
+    /// 1-based line position in the trail; `None` when no entry is involved.
+    pub position: Option<u64>,
+    pub record_id: Option<String>,
+    /// `written_at` of the entry, UTC RFC 3339 with `Z`.
+    pub entry_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_entries: Option<u64>,
+    pub message: String,
+    /// The file a not-found or missing finding names; for display only.
+    #[serde(skip)]
+    pub path: Option<String>,
+}
+
+impl Failure {
+    fn new(kind: FailureKind) -> Self {
+        Self {
+            kind,
+            position: None,
+            record_id: None,
+            entry_time: None,
+            format_version: None,
+            expected_entries: None,
+            message: String::new(),
+            path: None,
+        }
+    }
+
+    fn at(kind: FailureKind, position: u64, identity: (Option<String>, Option<String>)) -> Self {
+        Self {
+            position: Some(position),
+            record_id: identity.0,
+            entry_time: identity.1,
+            ..Self::new(kind)
+        }
+    }
+
+    /// The finding in the vocabulary of the error renderer, with the message filled in.
+    fn finish(mut self) -> Self {
+        if self.message.is_empty() {
+            self.message = self.to_verify_failure().phrase();
+        }
+        self
+    }
+
+    /// What `error.rs` renders for the Operator.
+    pub fn to_verify_failure(&self) -> VerifyFailure {
+        let path = self.path.clone().unwrap_or_default();
+        match self.kind {
+            FailureKind::ContentAltered => VerifyFailure::ContentAltered,
+            FailureKind::EntryMissing => VerifyFailure::EntryMissing,
+            FailureKind::OutOfOrderOrInserted => VerifyFailure::OutOfOrderOrInserted,
+            FailureKind::TrailTruncated => VerifyFailure::TrailTruncated {
+                expected: self.expected_entries.unwrap_or(0),
+                found: self.position.unwrap_or(1).saturating_sub(1),
+            },
+            FailureKind::BadCorrectionReference => VerifyFailure::BadCorrectionReference,
+            FailureKind::UnreadableEntry => VerifyFailure::UnreadableEntry,
+            FailureKind::UnsupportedFormatVersion => VerifyFailure::UnsupportedFormatVersion {
+                version: self.format_version.unwrap_or(0),
+            },
+            FailureKind::InterruptedFinalWrite => VerifyFailure::InterruptedFinalWrite,
+            FailureKind::TrailNotFound => VerifyFailure::TrailNotFound { path },
+            FailureKind::CheckpointMissing => VerifyFailure::CheckpointMissing { path },
+        }
+    }
+}
+
+/// The result of one verification (data-model.md §6; contracts/verify-report.schema.json).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerificationReport {
+    pub schema_version: u32,
+    pub instance_id: String,
+    pub result: VerifyResult,
+    /// Entries that passed every check before the first finding.
+    pub entries_checked: u64,
+    pub first_entry_at: Option<String>,
+    pub last_entry_at: Option<String>,
+    pub notes: Vec<Note>,
+    pub failure: Option<Failure>,
+}
+
+impl VerificationReport {
+    pub fn passed(&self) -> bool {
+        self.result == VerifyResult::Pass
+    }
+}
+
+/// Whether another process holds the trail's writer lock: an unterminated last line is then an
+/// append in progress, not a crash (research A6). Takes and drops a shared lock at once.
+fn writer_is_live(file: &File) -> bool {
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+/// `record_id` of the entry at 1-based line `seq`, found by reading the trail from the start so
+/// no per-entry index is kept (FR-017). `None` when the trail is shorter or the line has none.
+pub fn record_id_at(trail: &Path, seq: u64) -> io::Result<Option<String>> {
+    let mut reader = BufReader::with_capacity(READ_BUFFER, File::open(trail)?);
+    let mut line = Vec::new();
+    for _ in 0..seq {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    Ok(formats::peek_record_id(&line))
+}
+
+/// Verify the trail at `trail` against the checkpoint at `checkpoint`. Never writes. `progress`
+/// is called now and then with the number of entries checked so far.
+pub fn verify(
+    instance_id: &InstanceId,
+    trail: &Path,
+    checkpoint: &Path,
+    progress: Option<&mut dyn FnMut(u64)>,
+) -> VerificationReport {
+    let mut tally = Tally::default();
+    let outcome = run(trail, checkpoint, &mut tally, progress);
+    VerificationReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        instance_id: instance_id.to_string(),
+        result: if outcome.is_ok() {
+            VerifyResult::Pass
+        } else {
+            VerifyResult::Fail
+        },
+        entries_checked: tally.entries,
+        first_entry_at: tally.first_at,
+        last_entry_at: tally.last_at,
+        notes: tally.notes,
+        failure: outcome.err().map(|f| f.finish()),
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    entries: u64,
+    first_at: Option<String>,
+    last_at: Option<String>,
+    notes: Vec<Note>,
+}
+
+fn io_failure(path: &Path, e: &io::Error) -> Failure {
+    let mut f = Failure::new(FailureKind::UnreadableEntry);
+    f.path = Some(path.display().to_string());
+    f.message = format!("the trail {} cannot be read: {e}", path.display());
+    f
+}
+
+fn run(
+    trail: &Path,
+    checkpoint_path: &Path,
+    tally: &mut Tally,
+    mut progress: Option<&mut dyn FnMut(u64)>,
+) -> Result<(), Box<Failure>> {
+    // The checkpoint first: the writer appends to the trail before it replaces the checkpoint, so
+    // a checkpoint read now never counts entries the trail below does not yet hold (A5).
+    let checkpoint = Checkpoint::read(checkpoint_path);
+    let file = match File::open(trail) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut f = Failure::new(FailureKind::TrailNotFound);
+            f.path = Some(trail.display().to_string());
+            return Err(Box::new(f));
+        }
+        Err(e) => return Err(Box::new(io_failure(trail, &e))),
+    };
+    let fingerprint = checkpoint.as_ref().ok();
+    let mut reader = BufReader::with_capacity(READ_BUFFER, &file);
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut prev = GENESIS_PREV.to_owned();
+    loop {
+        buf.clear();
+        let read = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| Box::new(io_failure(trail, &e)))?;
+        if read == 0 {
+            break;
+        }
+        let position = tally.entries + 1;
+        if buf.last() != Some(&b'\n') {
+            if writer_is_live(&file) {
+                break;
+            }
+            return Err(Box::new(Failure::at(
+                FailureKind::InterruptedFinalWrite,
+                position,
+                (None, None),
+            )));
+        }
+        buf.pop();
+
+        let envelope = match formats::decode_envelope(&buf) {
+            Ok(envelope) => envelope,
+            Err(DecodeError::Unsupported { version }) => {
+                let mut f = Failure::at(
+                    FailureKind::UnsupportedFormatVersion,
+                    position,
+                    (None, None),
+                );
+                f.format_version = Some(version);
+                return Err(Box::new(f));
+            }
+            Err(DecodeError::Unreadable(_)) => {
+                return Err(Box::new(Failure::at(
+                    FailureKind::UnreadableEntry,
+                    position,
+                    (None, None),
+                )));
+            }
+        };
+        let identity = || formats::peek_identity(envelope.entry_bytes());
+        if !envelope.hash_matches() {
+            return Err(Box::new(Failure::at(
+                FailureKind::ContentAltered,
+                position,
+                identity(),
+            )));
+        }
+        if envelope.seq > position {
+            return Err(Box::new(Failure::at(
+                FailureKind::EntryMissing,
+                position,
+                identity(),
+            )));
+        }
+        if envelope.seq < position || envelope.prev != prev {
+            return Err(Box::new(Failure::at(
+                FailureKind::OutOfOrderOrInserted,
+                position,
+                identity(),
+            )));
+        }
+        let facts = formats::decode_entry(&envelope).map_err(|_| {
+            Box::new(Failure::at(
+                FailureKind::UnreadableEntry,
+                position,
+                identity(),
+            ))
+        })?;
+        let known = (
+            Some(facts.record_id.clone()),
+            Some(facts.written_at.clone()),
+        );
+        if let Some((corrects_seq, corrects_record_id)) = &facts.corrects {
+            let target = if *corrects_seq < envelope.seq {
+                record_id_at(trail, *corrects_seq).map_err(|e| Box::new(io_failure(trail, &e)))?
+            } else {
+                None
+            };
+            if target.as_deref() != Some(corrects_record_id.as_str()) {
+                return Err(Box::new(Failure::at(
+                    FailureKind::BadCorrectionReference,
+                    position,
+                    known,
+                )));
+            }
+        }
+        if let Some(cp) = fingerprint
+            && cp.count == envelope.seq
+            && cp.last_hash.as_deref() != Some(envelope.hash.as_str())
+        {
+            return Err(Box::new(Failure::at(
+                FailureKind::ContentAltered,
+                position,
+                known,
+            )));
+        }
+
+        tally.entries = position;
+        tally
+            .first_at
+            .get_or_insert_with(|| facts.written_at.clone());
+        tally.last_at = Some(facts.written_at);
+        prev = envelope.hash;
+        if position.is_multiple_of(PROGRESS_EVERY)
+            && let Some(report) = progress.as_deref_mut()
+        {
+            report(position);
+        }
+    }
+
+    match checkpoint {
+        Ok(cp) if cp.count > tally.entries => {
+            let mut f = Failure::at(FailureKind::TrailTruncated, tally.entries + 1, (None, None));
+            f.expected_entries = Some(cp.count);
+            Err(Box::new(f))
+        }
+        Ok(cp) => {
+            if cp.count < tally.entries {
+                let behind = tally.entries - cp.count;
+                tally.notes.push(Note {
+                    kind: NoteKind::CheckpointBehind,
+                    entries: Some(behind),
+                    path: None,
+                    message: format!(
+                        "checkpoint behind trail by {behind} {} (an append was in progress)",
+                        if behind == 1 { "entry" } else { "entries" }
+                    ),
+                });
+            }
+            Ok(())
+        }
+        Err(CheckpointError::Missing) if tally.entries == 0 => Ok(()),
+        Err(error) => {
+            let mut f = Failure::new(FailureKind::CheckpointMissing);
+            f.path = Some(checkpoint_path.display().to_string());
+            f.message = match error {
+                CheckpointError::Missing => String::new(),
+                other => format!("{other}"),
+            };
+            Err(Box::new(f))
+        }
+    }
+}

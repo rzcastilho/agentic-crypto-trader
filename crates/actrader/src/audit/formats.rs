@@ -1,0 +1,241 @@
+//! Read-side decoders of the stored record formats (research A7).
+//!
+//! The chain covers the stored bytes, so a trail is never rewritten when the format moves on:
+//! each supported version keeps one decoder here, and newer versions add a decoder plus an
+//! upgrade on read. A line from a version newer than this program knows is reported before any
+//! hash check, so it is never mistaken for tampering (SC-009).
+//!
+//! # Read-side upgrade path (FR-034, FR-035)
+//!
+//! `v1 → current`: the current format is v1, so [`decode_envelope`] and [`decode_entry`] hand
+//! back v1 entries as they are stored. When a v2 is introduced:
+//!
+//! 1. add a `mod entry_v2` next to `entry_v1` that decodes the v2 body;
+//! 2. have `entry_v1` convert what it reads into the current in-memory types (the upgrade on
+//!    read), and dispatch on `Envelope.v` in [`decode_envelope`] and [`decode_entry`];
+//! 3. raise `RECORD_FORMAT_VERSION`; trails already on disk are never rewritten, because the
+//!    hash chain covers their stored bytes;
+//! 4. keep the committed `tests/fixtures/audit/trail-v1/` fixture and its tests green: it is the
+//!    proof that an old trail still verifies. The fixture is never regenerated.
+
+use std::fmt;
+
+use serde::Deserialize;
+
+use super::RECORD_FORMAT_VERSION;
+use super::envelope::{EntryKind, Envelope};
+use super::record::{Correction, DecisionRecord};
+use crate::clock::format_rfc3339;
+
+/// Why a trail line cannot be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Not valid text, not JSON, or not an envelope this program understands.
+    Unreadable(String),
+    /// Written by a newer record format than [`RECORD_FORMAT_VERSION`].
+    Unsupported { version: u32 },
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable(why) => f.write_str(why),
+            Self::Unsupported { version } => {
+                write!(f, "record format version {version} is not supported")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Only the format version of a line: readable whatever else a newer format added.
+#[derive(Deserialize)]
+struct VersionProbe {
+    v: u32,
+}
+
+/// What the chain check needs from a decoded entry, whichever kind it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryFacts {
+    pub record_id: String,
+    /// `written_at` as UTC RFC 3339 with `Z`.
+    pub written_at: String,
+    /// For a correction: `(corrects_seq, corrects_record_id)`.
+    pub corrects: Option<(u64, String)>,
+}
+
+/// Decode one line (without its newline) into an envelope. The format version is checked before
+/// anything else, so a newer format is told apart from damage.
+pub fn decode_envelope(line: &[u8]) -> Result<Envelope, DecodeError> {
+    let text = std::str::from_utf8(line)
+        .map_err(|_| DecodeError::Unreadable("the entry is not valid text".into()))?;
+    let probe: VersionProbe = serde_json::from_str(text)
+        .map_err(|e| DecodeError::Unreadable(format!("the entry is not an envelope: {e}")))?;
+    if probe.v > RECORD_FORMAT_VERSION {
+        return Err(DecodeError::Unsupported { version: probe.v });
+    }
+    let envelope = entry_v1::envelope(text)?;
+    envelope
+        .validate_shape()
+        .map_err(|e| DecodeError::Unreadable(format!("the envelope is invalid: {e}")))?;
+    Ok(envelope)
+}
+
+/// Decode the `entry` of an envelope whose hash and chain position already checked out.
+pub fn decode_entry(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+    entry_v1::facts(envelope)
+}
+
+/// Best-effort `(record_id, written_at)` of an entry whose bytes cannot be trusted, for naming it
+/// in a report. Never fails.
+pub fn peek_identity(entry_bytes: &str) -> (Option<String>, Option<String>) {
+    #[derive(Deserialize)]
+    struct Peek {
+        record_id: Option<String>,
+        written_at: Option<String>,
+    }
+    serde_json::from_str::<Peek>(entry_bytes).map_or((None, None), |p| {
+        (p.record_id, p.written_at.and_then(|t| normalise_time(&t)))
+    })
+}
+
+/// `record_id` of a stored line, whatever else it holds; `None` when it has none.
+pub fn peek_record_id(line: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Line {
+        entry: Entry,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        record_id: String,
+    }
+    serde_json::from_slice::<Line>(line)
+        .ok()
+        .map(|l| l.entry.record_id)
+}
+
+fn normalise_time(text: &str) -> Option<String> {
+    crate::clock::parse_rfc3339(text).ok().map(format_rfc3339)
+}
+
+/// Decoder for record format 1 (data-model.md §2-§4); unknown fields are an error.
+mod entry_v1 {
+    use super::{
+        Correction, DecisionRecord, DecodeError, EntryFacts, EntryKind, Envelope, format_rfc3339,
+    };
+
+    pub(super) fn envelope(text: &str) -> Result<Envelope, DecodeError> {
+        Envelope::parse(text)
+            .map_err(|e| DecodeError::Unreadable(format!("the entry is not an envelope: {e}")))
+    }
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        let bytes = envelope.entry_bytes();
+        let unreadable =
+            |e: serde_json::Error| DecodeError::Unreadable(format!("the entry body: {e}"));
+        match envelope.kind {
+            EntryKind::Decision => {
+                let r: DecisionRecord = serde_json::from_str(bytes).map_err(unreadable)?;
+                Ok(EntryFacts {
+                    record_id: r.record_id.to_string(),
+                    written_at: format_rfc3339(r.written_at),
+                    corrects: None,
+                })
+            }
+            EntryKind::Correction => {
+                let c: Correction = serde_json::from_str(bytes).map_err(unreadable)?;
+                Ok(EntryFacts {
+                    record_id: c.record_id.to_string(),
+                    written_at: format_rfc3339(c.written_at),
+                    corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::envelope::GENESIS_PREV;
+
+    fn line(v: u32, entry: &str) -> String {
+        let hash = "a".repeat(64);
+        format!(
+            r#"{{"v":{v},"seq":1,"kind":"decision","prev":"{GENESIS_PREV}","entry":{entry},"hash":"{hash}"}}"#
+        )
+    }
+
+    #[test]
+    fn a_newer_version_is_reported_even_when_it_added_fields() {
+        let text = line(2, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
+        assert_eq!(
+            decode_envelope(text.as_bytes()).unwrap_err(),
+            DecodeError::Unsupported { version: 2 }
+        );
+    }
+
+    #[test]
+    fn damage_is_unreadable_not_unsupported() {
+        for bad in [
+            &b"not json"[..],
+            b"{\"v\":1}",
+            b"\xff\xfe",
+            b"{\"v\":\"x\"}",
+            b"",
+        ] {
+            assert!(matches!(
+                decode_envelope(bad),
+                Err(DecodeError::Unreadable(_))
+            ));
+        }
+        let zero = line(0, "{}");
+        assert!(matches!(
+            decode_envelope(zero.as_bytes()),
+            Err(DecodeError::Unreadable(_))
+        ));
+    }
+
+    #[test]
+    fn a_current_envelope_decodes_and_a_bad_body_is_unreadable() {
+        let text = line(1, "{}");
+        let envelope = decode_envelope(text.as_bytes()).unwrap();
+        assert!(matches!(
+            decode_entry(&envelope),
+            Err(DecodeError::Unreadable(_))
+        ));
+    }
+
+    /// The committed v1 fixture (`tests/fixtures/audit/trail-v1/`) decodes entry by entry through
+    /// the read side, with no rewrite: the `v1 → current` path (FR-034, FR-035).
+    #[test]
+    fn every_entry_of_the_committed_v1_fixture_decodes() {
+        let trail = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audit/trail-v1/trail.jsonl");
+        let text = std::fs::read_to_string(trail).unwrap();
+        let mut count = 0;
+        for line in text.lines() {
+            let envelope = decode_envelope(line.as_bytes()).unwrap();
+            assert_eq!(envelope.v, 1);
+            let facts = decode_entry(&envelope).unwrap();
+            assert!(!facts.record_id.is_empty() && facts.corrects.is_none());
+            count += 1;
+        }
+        assert_eq!(count, 12);
+    }
+
+    #[test]
+    fn identity_is_read_best_effort() {
+        assert_eq!(peek_identity("garbage"), (None, None));
+        let (id, at) =
+            peek_identity(r#"{"record_id":"r","written_at":"2026-12-20T13:05:00-03:00","x":1}"#);
+        assert_eq!(id.as_deref(), Some("r"));
+        assert_eq!(at.as_deref(), Some("2026-12-20T16:05:00Z"));
+        assert_eq!(
+            peek_record_id(br#"{"v":1,"entry":{"record_id":"abc","z":2}}"#).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(peek_record_id(b"nope"), None);
+    }
+}

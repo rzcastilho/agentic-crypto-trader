@@ -147,6 +147,154 @@ pub fn parse_rfc3339(text: &str) -> Result<OffsetDateTime, time::error::Parse> {
     OffsetDateTime::parse(text, &Rfc3339).map(|t| t.to_offset(UtcOffset::UTC))
 }
 
+/// Local-time display with the zone named (FR-018/019, research A11). Used only at the display
+/// edge: storage and JSON stay UTC RFC 3339 `Z` through [`format_rfc3339`].
+pub mod local {
+    use jiff::tz::TimeZone;
+    use jiff::{Timestamp, Zoned};
+    use time::OffsetDateTime;
+
+    /// The zone name the system reports when it cannot tell which zone it is in.
+    const UNKNOWN_ZONE: &str = "Etc/Unknown";
+
+    /// The Operator's zone from `TZ` or the platform settings, resolved now. Unknown or unnamed
+    /// zones fall back to UTC when formatting.
+    pub fn system_zone() -> TimeZone {
+        TimeZone::system()
+    }
+
+    /// `2026-12-20 16:05:00 -03 (America/Sao_Paulo)`: the instant in `tz` (whole seconds), the
+    /// UTC offset (`UTC` when it is zero, `+05:30` when it has minutes), and the zone name. A zone
+    /// without a name renders as `2026-12-20 19:05:00 UTC (UTC)`.
+    pub fn format(at: OffsetDateTime, tz: &TimeZone) -> String {
+        let Ok(timestamp) = Timestamp::from_nanosecond(at.unix_timestamp_nanos()) else {
+            return super::format_rfc3339(at);
+        };
+        let name = tz.iana_name().filter(|n| *n != UNKNOWN_ZONE);
+        let (zoned, name) = match name {
+            Some(name) => (timestamp.to_zoned(tz.clone()), name),
+            None => (timestamp.to_zoned(TimeZone::UTC), "UTC"),
+        };
+        render(&zoned, name)
+    }
+
+    /// [`format`] in the system zone.
+    pub fn format_system(at: OffsetDateTime) -> String {
+        format(at, &system_zone())
+    }
+
+    fn render(zoned: &Zoned, name: &str) -> String {
+        format!(
+            "{} {} ({name})",
+            zoned.strftime("%Y-%m-%d %H:%M:%S"),
+            offset(zoned.offset().seconds())
+        )
+    }
+
+    fn offset(seconds: i32) -> String {
+        if seconds == 0 {
+            return "UTC".to_owned();
+        }
+        let sign = if seconds < 0 { '-' } else { '+' };
+        let abs = seconds.unsigned_abs();
+        let (hours, minutes, secs) = (abs / 3600, abs % 3600 / 60, abs % 60);
+        match (minutes, secs) {
+            (0, 0) => format!("{sign}{hours:02}"),
+            (m, 0) => format!("{sign}{hours:02}:{m:02}"),
+            (m, s) => format!("{sign}{hours:02}:{m:02}:{s:02}"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use time::macros::datetime;
+
+        fn zone(name: &str) -> TimeZone {
+            TimeZone::get(name).unwrap()
+        }
+
+        #[test]
+        fn renders_the_documented_sao_paulo_example() {
+            assert_eq!(
+                format(
+                    datetime!(2026-12-20 19:05:00 UTC),
+                    &zone("America/Sao_Paulo")
+                ),
+                "2026-12-20 16:05:00 -03 (America/Sao_Paulo)"
+            );
+        }
+
+        #[test]
+        fn follows_daylight_saving_time_in_london() {
+            let london = zone("Europe/London");
+            assert_eq!(
+                format(datetime!(2026-07-01 12:00:00 UTC), &london),
+                "2026-07-01 13:00:00 +01 (Europe/London)"
+            );
+            assert_eq!(
+                format(datetime!(2026-12-20 12:00:00 UTC), &london),
+                "2026-12-20 12:00:00 UTC (Europe/London)"
+            );
+        }
+
+        #[test]
+        fn shows_half_hour_offsets_in_kolkata() {
+            assert_eq!(
+                format(datetime!(2026-12-20 12:00:00 UTC), &zone("Asia/Kolkata")),
+                "2026-12-20 17:30:00 +05:30 (Asia/Kolkata)"
+            );
+        }
+
+        #[test]
+        fn rolls_the_date_over_with_the_zone() {
+            assert_eq!(
+                format(
+                    datetime!(2026-12-20 01:00:00 UTC),
+                    &zone("America/Sao_Paulo")
+                ),
+                "2026-12-19 22:00:00 -03 (America/Sao_Paulo)"
+            );
+        }
+
+        #[test]
+        fn utc_zone_and_unnamed_zones_render_as_utc() {
+            let at = datetime!(2026-12-20 19:05:00 UTC);
+            assert_eq!(format(at, &TimeZone::UTC), "2026-12-20 19:05:00 UTC (UTC)");
+            let unnamed = TimeZone::fixed(jiff::tz::offset(-3));
+            assert_eq!(format(at, &unnamed), "2026-12-20 19:05:00 UTC (UTC)");
+            assert_eq!(
+                format(at, &TimeZone::unknown()),
+                "2026-12-20 19:05:00 UTC (UTC)"
+            );
+        }
+
+        #[test]
+        fn accepts_non_utc_inputs_and_drops_sub_seconds() {
+            assert_eq!(
+                format(
+                    datetime!(2026-12-20 16:05:00.987 -03:00),
+                    &zone("America/Sao_Paulo")
+                ),
+                "2026-12-20 16:05:00 -03 (America/Sao_Paulo)"
+            );
+        }
+
+        #[test]
+        fn the_system_zone_always_formats() {
+            let text = format_system(datetime!(2026-12-20 19:05:00 UTC));
+            assert!(text.ends_with(')'), "{text}");
+            assert!(text.contains(" ("), "{text}");
+        }
+
+        #[test]
+        fn storage_format_stays_utc_z() {
+            let at = datetime!(2026-12-20 19:05:00 UTC);
+            assert_eq!(super::super::format_rfc3339(at), "2026-12-20T19:05:00Z");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub enum InstanceState {
     Starting,
     Running,
-    /// Unreachable in this version (FR-016).
+    /// The audit trail could not be written (003 FR-022): nothing runs, the dashboard keeps serving.
     Halted,
     /// Unreachable in this version (FR-016).
     Killed,
@@ -40,7 +40,8 @@ impl InstanceState {
         }
     }
 
-    /// Stopped and Failed have no exits in this version.
+    /// Stopped and Failed have no exits in this version. Halted is not terminal: it can still be
+    /// stopped (or found crashed).
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Stopped | Self::Failed)
     }
@@ -50,7 +51,8 @@ impl InstanceState {
         matches!(
             (self, to),
             (Starting, Running | Failed | Stopping)
-                | (Running, Stopping | Failed)
+                | (Running, Halted | Stopping | Failed)
+                | (Halted, Stopping | Failed)
                 | (Stopping, Stopped | Failed)
         )
     }
@@ -67,11 +69,14 @@ mod tests {
     use super::*;
     use InstanceState::*;
 
-    const ALLOWED: [(InstanceState, InstanceState); 7] = [
+    const ALLOWED: [(InstanceState, InstanceState); 10] = [
         (Starting, Running),
         (Starting, Failed),
         (Starting, Stopping),
         (Running, Stopping),
+        (Running, Halted),
+        (Halted, Stopping),
+        (Halted, Failed),
         (Stopping, Stopped),
         (Running, Failed),
         (Stopping, Failed),
@@ -107,7 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_states_have_no_exits_and_halted_killed_are_unreachable() {
+    fn terminal_states_have_no_exits_and_killed_is_unreachable() {
         for t in [Stopped, Failed] {
             assert!(t.is_terminal());
             assert!(
@@ -117,10 +122,26 @@ mod tests {
             );
         }
         for from in InstanceState::ALL {
-            assert!(!from.can_transition_to(Halted));
             assert!(!from.can_transition_to(Killed));
         }
         assert!(!Starting.is_terminal() && !Running.is_terminal() && !Stopping.is_terminal());
+        assert!(!Halted.is_terminal());
+    }
+
+    #[test]
+    fn halted_is_reached_only_from_running_and_never_resumes() {
+        for from in InstanceState::ALL {
+            assert_eq!(
+                from.can_transition_to(Halted),
+                from == Running,
+                "{from} -> Halted"
+            );
+        }
+        assert!(Running.can_transition_to(Halted));
+        assert!(Halted.can_transition_to(Stopping));
+        assert!(Halted.can_transition_to(Failed));
+        assert!(!Halted.can_transition_to(Running));
+        assert!(!Halted.can_transition_to(Stopped));
     }
 
     #[test]

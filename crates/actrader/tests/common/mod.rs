@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 pub mod fake_binance;
+pub mod trail;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_actrader");
 
@@ -263,4 +264,151 @@ pub fn free_port() -> u16 {
 
 pub fn can_connect(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+}
+
+/// A small JSON Schema checker for the subset the 003 contracts use (`type`, `const`, `enum`,
+/// `required`, `properties`, `additionalProperties: false`, `items`, `minimum`, `minLength`,
+/// `oneOf`, `allOf`, `if`/`then`, local `$ref` into `$defs`, and the three `pattern`s they carry).
+/// Returns the first violation with its JSON path. No new dependency (research A20).
+pub mod schema {
+    use serde_json::Value;
+
+    pub const TRAIL_ENTRY: &str =
+        include_str!("../../../../specs/003-audit-trail/contracts/trail-entry.schema.json");
+    pub const CHECKPOINT: &str =
+        include_str!("../../../../specs/003-audit-trail/contracts/checkpoint.schema.json");
+    pub const VERIFY_REPORT: &str =
+        include_str!("../../../../specs/003-audit-trail/contracts/verify-report.schema.json");
+
+    /// Validate `value` against the schema document `schema_text`.
+    pub fn check(schema_text: &str, value: &Value) -> Result<(), String> {
+        let root: Value = serde_json::from_str(schema_text).expect("the schema is JSON");
+        validate(&root, &root, value, "$")
+    }
+
+    fn resolve<'a>(root: &'a Value, reference: &str) -> &'a Value {
+        let mut at = root;
+        for part in reference.trim_start_matches("#/").split('/') {
+            at = &at[part];
+        }
+        at
+    }
+
+    fn type_ok(name: &str, value: &Value) -> bool {
+        match name {
+            "null" => value.is_null(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            other => panic!("schema type {other} is not supported by the test checker"),
+        }
+    }
+
+    fn pattern_ok(pattern: &str, text: &str) -> bool {
+        match pattern {
+            "Z$" => text.ends_with('Z'),
+            "^[0-9a-f]{64}$" => {
+                text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }
+            "^-?[0-9]+(\\.[0-9]+)?$" => {
+                let t = text.strip_prefix('-').unwrap_or(text);
+                let (int, frac) = t.split_once('.').map_or((t, None), |(i, f)| (i, Some(f)));
+                let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                digits(int) && frac.is_none_or(digits)
+            }
+            other => panic!("schema pattern {other} is not supported by the test checker"),
+        }
+    }
+
+    fn validate(root: &Value, schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            return validate(root, resolve(root, reference), value, path);
+        }
+        if let Some(kind) = schema.get("type") {
+            let names: Vec<&str> = match kind {
+                Value::String(s) => vec![s.as_str()],
+                Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+                _ => vec![],
+            };
+            if !names.iter().any(|n| type_ok(n, value)) {
+                return Err(format!("{path}: expected type {kind}, found {value}"));
+            }
+        }
+        if let Some(expected) = schema.get("const")
+            && expected != value
+        {
+            return Err(format!("{path}: expected {expected}, found {value}"));
+        }
+        if let Some(Value::Array(allowed)) = schema.get("enum")
+            && !allowed.contains(value)
+        {
+            return Err(format!("{path}: {value} is not one of {allowed:?}"));
+        }
+        if let (Some(min), Some(n)) = (
+            schema.get("minimum").and_then(Value::as_i64),
+            value.as_i64(),
+        ) && n < min
+        {
+            return Err(format!("{path}: {n} is below {min}"));
+        }
+        if let Some(text) = value.as_str() {
+            if let Some(pattern) = schema.get("pattern").and_then(Value::as_str)
+                && !pattern_ok(pattern, text)
+            {
+                return Err(format!("{path}: {text:?} does not match {pattern}"));
+            }
+            if let Some(min) = schema.get("minLength").and_then(Value::as_u64)
+                && (text.chars().count() as u64) < min
+            {
+                return Err(format!("{path}: shorter than {min}"));
+            }
+        }
+        if let Some(object) = value.as_object() {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            if let Some(Value::Array(required)) = schema.get("required") {
+                for key in required.iter().filter_map(Value::as_str) {
+                    if !object.contains_key(key) {
+                        return Err(format!("{path}: missing required `{key}`"));
+                    }
+                }
+            }
+            for (key, member) in object {
+                match properties.and_then(|p| p.get(key)) {
+                    Some(sub) => validate(root, sub, member, &format!("{path}.{key}"))?,
+                    None if schema.get("additionalProperties") == Some(&Value::Bool(false)) => {
+                        return Err(format!("{path}: unexpected `{key}`"));
+                    }
+                    None => {}
+                }
+            }
+        }
+        if let (Some(items), Some(array)) = (schema.get("items"), value.as_array()) {
+            for (i, item) in array.iter().enumerate() {
+                validate(root, items, item, &format!("{path}[{i}]"))?;
+            }
+        }
+        if let Some(Value::Array(options)) = schema.get("oneOf") {
+            let matching = options
+                .iter()
+                .filter(|o| validate(root, o, value, path).is_ok())
+                .count();
+            if matching != 1 {
+                return Err(format!("{path}: matches {matching} of the oneOf options"));
+            }
+        }
+        if let Some(Value::Array(all)) = schema.get("allOf") {
+            for sub in all {
+                if let Some(condition) = sub.get("if")
+                    && validate(root, condition, value, path).is_ok()
+                    && let Some(then) = sub.get("then")
+                {
+                    validate(root, then, value, path)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }

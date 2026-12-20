@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "actrader/trail-checkpoint.v1.json",
+  "title": "instances/<id>.checkpoint.json (feature 003, research A5)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "count", "last_hash", "updated_at"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "count": { "type": "integer", "minimum": 0 },
+    "last_hash": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "updated_at": { "type": "string", "format": "date-time", "pattern": "Z$" }
+  }
+}

@@ -11,6 +11,8 @@ actrader list
 actrader status <id>           # human output, with a Market section
 actrader status <id> --json    # { "instance": {…}, "market": {…} | null }
 actrader stop <id>             # closes the live feed and releases every connection
+actrader verify <id>           # checks the Instance's audit trail; exit 0 intact, 1 failed
+actrader verify <id> --json    # one document, shaped by the verify-report schema
 ```
 
 `start` refuses a pair the exchange does not list or does not trade on spot (exit 2, with the
@@ -37,6 +39,52 @@ are unchanged):
 A Market header reading `not current` means the snapshot is older than 5 s or its owner is gone.
 The dashboard shows the same fields.
 
+## Audit trail
+
+Every Instance records each candle close as a decision entry in an append-only, hash-chained
+trail, so later tampering is detectable. Contracts and entities live under
+`specs/003-audit-trail/` (`contracts/cli.md`, `data-model.md`).
+
+### Record store layout
+
+```text
+<state>/instances/<id>.json              lifecycle record
+<state>/instances/<id>.checkpoint.json   entry count and chain head of the trail
+<state>/records/<id>/trail.jsonl         the audit trail, one JSON entry per line (0600)
+<state>/records/<id>/oplog.jsonl         operational log, kept apart from the trail (0600)
+<state>/records/<id>/market/             raw market data: candles-<interval>.jsonl, book/<day>.jsonl
+```
+
+Directories are `0700` and files `0600`; a looser mode is tightened with a warning. `<state>` is
+`<ACTRADER_HOME>/state` when that is set. Times are stored as UTC RFC 3339 (`Z`) and shown to the
+operator in local time with the zone named.
+
+### Verifying
+
+`actrader verify <id>` reads the trail without writing to it, in any lifecycle state. It exits 0
+for an intact trail (including an empty one), 1 for a failure, 2 for a usage error and 3 for an
+unknown id. A failure names the first bad entry and its kind (content altered, entry missing, out of
+order or inserted, end truncated, bad correction reference, unreadable, unsupported format version,
+interrupted final write) on stderr in the usual `error:` / `done:` / `fix:` shape. Keep the files as
+they are when it fails.
+
+`status` gains an **Audit** section (`audit` in `--json`): entry count, last entry, checkpoint
+state, location and operational-log write failures.
+
+### Halted
+
+If the trail cannot be written (disk full, permission lost), the Instance moves to **Halted**: no
+further cycle runs and nothing is written to the trail. The dashboard stays up and `status` shows
+the reason. There is no automatic resume: `stop` the Instance (exit 0), fix the cause and `start` a
+new one. A Halted process that is killed becomes Failed, with the halt reason kept.
+
+### Operational log and market data
+
+`oplog.jsonl` holds one JSON line per event at `info` and above, including a `cycle complete` line
+with stage timings; `ACTRADER_LOG` only filters stderr. A failing log is a warning, not a halt.
+Raw best bid/ask observations are kept for a year; older whole days are replaced by one summary per
+candle of the Instance's interval. Closed candles and the trail are never compacted.
+
 ## Environment
 
 | Variable | Effect |
@@ -60,6 +108,7 @@ mise run check       # fmt, clippy -D warnings, hermetic tests, release build
 mise run deny        # licences and advisories
 mise run test-live   # ignored tests against the real public endpoints (needs network)
 mise run fixtures    # regenerate the indicator oracle fixtures (ignored generator test)
+mise run fixtures-audit  # write the v1 audit-trail fixture (refuses to overwrite)
 ```
 
 The default test suite needs no network: exchanges are faked on loopback. See

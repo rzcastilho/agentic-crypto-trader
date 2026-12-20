@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
-#[cfg(test)]
 use time::OffsetDateTime;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tracing::instrument::WithSubscriber as _;
 
+use crate::audit::market_store::SharedMarketStore;
+use crate::audit::record::SeriesSnapshot;
 use crate::clock::Clock;
 use crate::domain::interval::Interval;
 use crate::domain::mode::Exchange;
@@ -60,6 +62,15 @@ const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(1);
 /// Klines requested per required series: 200 closed candles plus the one that may still be open.
 const WARM_UP_FETCH: u32 = 201;
 
+/// A candle of the Instance's own interval closed: what the audit cycle needs, copied by value at
+/// the moment of the close (003 research A8, A16).
+#[derive(Debug, Clone)]
+pub struct CandleClose {
+    pub close_time: OffsetDateTime,
+    pub view: MarketView,
+    pub series: Vec<SeriesSnapshot>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
     pub exchange: Exchange,
@@ -71,6 +82,12 @@ pub struct DriverConfig {
     pub load_timeout: Duration,
     /// Where each written view is also published for readers in this process.
     pub sink: Option<SharedMarket>,
+    /// Where each own-interval candle close is forwarded for the audit cycle runner.
+    pub closes: Option<mpsc::UnboundedSender<CandleClose>>,
+    /// Where closed candles and best bid/ask observations are kept as they arrive (003 A15).
+    pub market_store: Option<SharedMarketStore>,
+    /// Where the driver task's events (operational log) go; `None` keeps the current dispatcher.
+    pub dispatch: Option<tracing::Dispatch>,
 }
 
 impl DriverConfig {
@@ -83,6 +100,9 @@ impl DriverConfig {
             heartbeat: HEARTBEAT,
             load_timeout: LOAD_TIMEOUT,
             sink: None,
+            closes: None,
+            market_store: None,
+            dispatch: None,
         }
     }
 
@@ -148,13 +168,53 @@ impl Shared {
         self.state().view(self.now())
     }
 
+    /// Hand a close to the audit cycle runner, with the market as it is right now.
+    fn forward_close(&self, close_time: OffsetDateTime) {
+        let Some(closes) = &self.config.closes else {
+            return;
+        };
+        let (view, series) = {
+            let state = self.state();
+            (state.view(self.now()), state.audit_series())
+        };
+        // A runner that has gone (halted or stopping) simply stops hearing about closes.
+        let _ = closes.send(CandleClose {
+            close_time,
+            view,
+            series,
+        });
+    }
+
     /// Fold `input` in; a change is written out by the next [`Shared::flush`] or heartbeat.
     fn apply(&self, input: MarketInput) -> Vec<Action> {
         let actions = self.state().apply(input, self.now());
         if actions.contains(&Action::Persist) {
             self.dirty.store(true, Ordering::Relaxed);
         }
+        self.keep_raw_data();
         actions
+    }
+
+    /// Hand the raw market data the state now holds to the market store: every closed candle not
+    /// yet stored, and the best bid/ask. The store throttles and reports its own failures, so
+    /// nothing here can stop the market.
+    fn keep_raw_data(&self) {
+        let Some(store) = &self.config.market_store else {
+            return;
+        };
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state();
+        for interval in self.config.required_series() {
+            let Some(series) = state.series(interval) else {
+                continue;
+            };
+            for candle in series.closed() {
+                store.record_candle(candle);
+            }
+        }
+        if let Some(book) = state.book() {
+            store.record_book(book);
+        }
     }
 
     fn write_snapshot(&self) {
@@ -162,7 +222,11 @@ impl Shared {
         let view = self.view();
         self.log_transitions(&view);
         if let Err(error) = snapshot::write(&self.config.snapshot_path, &view) {
-            tracing::warn!(%error, "cannot write the market snapshot");
+            tracing::warn!(
+                path = %self.config.snapshot_path.display(),
+                cause = %error,
+                "storage warning"
+            );
         }
         if let Some(sink) = &self.config.sink {
             *sink.write().unwrap_or_else(|e| e.into_inner()) = Some(view);
@@ -178,10 +242,10 @@ impl Shared {
                 tracing::warn!(
                     pair = %view.pair,
                     reasons = ?view.stale.reasons,
-                    "market data went stale"
+                    "market data stale"
                 );
             } else {
-                tracing::info!(pair = %view.pair, "market data is fresh again");
+                tracing::info!(pair = %view.pair, "market data fresh");
             }
             logged.stale = view.stale.stale;
         }
@@ -285,15 +349,23 @@ impl MarketDriver {
             poll: tokio::time::interval(POLL_EVERY),
         };
         let polling = feed.is_none();
-        let task = tokio::spawn(run(
-            Arc::clone(&shared),
-            exchange,
-            stopped,
-            feed,
-            polling,
-            startup,
-            timers,
-        ));
+        let dispatch = shared
+            .config
+            .dispatch
+            .clone()
+            .unwrap_or_else(|| tracing::dispatcher::get_default(tracing::Dispatch::clone));
+        let task = tokio::spawn(
+            run(
+                Arc::clone(&shared),
+                exchange,
+                stopped,
+                feed,
+                polling,
+                startup,
+                timers,
+            )
+            .with_subscriber(dispatch),
+        );
         Ok(Self { shared, stop, task })
     }
 
@@ -490,6 +562,7 @@ async fn dispatch<E: ExchangeAdapter>(
                 }));
             }
             Action::RecheckPairStatus => queue.extend(recheck_pair(shared, exchange).await),
+            Action::CandleClosed { close_time } => shared.forward_close(close_time),
         }
     }
 }

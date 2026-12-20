@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "actrader/verify-report.v1.json",
+  "title": "actrader verify --json output (feature 003)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "instance_id", "result", "entries_checked", "first_entry_at", "last_entry_at", "notes", "failure"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "instance_id": { "type": "string", "format": "uuid" },
+    "result": { "enum": ["pass", "fail"] },
+    "entries_checked": { "type": "integer", "minimum": 0 },
+    "first_entry_at": { "type": ["string", "null"], "format": "date-time", "pattern": "Z$" },
+    "last_entry_at": { "type": ["string", "null"], "format": "date-time", "pattern": "Z$" },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "message"],
+        "properties": {
+          "kind": { "enum": ["checkpoint_behind", "permission_tightened", "permission_warning"] },
+          "entries": { "type": "integer", "minimum": 1 },
+          "path": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "failure": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "position", "record_id", "entry_time", "message"],
+          "properties": {
+            "kind": {
+              "enum": [
+                "content_altered", "entry_missing", "out_of_order_or_inserted", "trail_truncated",
+                "bad_correction_reference", "unreadable_entry", "unsupported_format_version",
+                "interrupted_final_write", "trail_not_found", "checkpoint_missing"
+              ]
+            },
+            "position": { "type": ["integer", "null"], "minimum": 1, "description": "1-based line position in the trail; null for trail_not_found/checkpoint_missing" },
+            "record_id": { "type": ["string", "null"] },
+            "entry_time": { "type": ["string", "null"], "format": "date-time", "pattern": "Z$" },
+            "format_version": { "type": "integer", "description": "present for unsupported_format_version" },
+            "expected_entries": { "type": "integer", "description": "present for trail_truncated (checkpoint count)" },
+            "message": { "type": "string" }
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    { "if": { "properties": { "result": { "const": "pass" } } }, "then": { "properties": { "failure": { "type": "null" } } } },
+    { "if": { "properties": { "result": { "const": "fail" } } }, "then": { "properties": { "failure": { "type": "object" } } } }
+  ]
+}

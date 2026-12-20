@@ -20,10 +20,12 @@ axum.workspace = true
 clap.workspace = true
 directories.workspace = true
 futures-util.workspace = true
+jiff.workspace = true
 reqwest.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -35,6 +37,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 num-bigint.workspace = true
 num-rational.workspace = true
 predicates.workspace = true

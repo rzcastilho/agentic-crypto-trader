@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::OffsetDateTime;
 
+use crate::audit::record::{
+    CandleSnapshot, Feed as AuditFeed, Freshness, MarketSnapshot, SeriesRange, SeriesSnapshot,
+    WarmUp,
+};
 use crate::domain::interval::Interval;
 use crate::domain::mode::Exchange;
 use crate::domain::pair::Pair;
@@ -282,6 +286,110 @@ pub fn read(path: &Path) -> Result<Option<MarketView>, SnapshotError> {
         });
     }
     Ok(Some(view))
+}
+
+/// The audit trail's by-value copy of a market view (003 research A16): decimals as strings, no
+/// floats, nothing borrowed. `series` is supplied by the caller because the view carries only
+/// counts, not candles.
+pub fn audit_snapshot(view: &MarketView, series: Vec<SeriesSnapshot>) -> MarketSnapshot {
+    let mut indicators = BTreeMap::new();
+    for (interval, set) in &view.indicators {
+        let mut put = |name: &str, value: IndicatorValue| {
+            indicators.insert(format!("{interval}.{name}"), value.to_string());
+        };
+        put("sma_20", set.sma20);
+        put("sma_50", set.sma50);
+        put("sma_200", set.sma200);
+        put("ema_12", set.ema12);
+        put("ema_26", set.ema26);
+        put("rsi_14", set.rsi14);
+        put("macd_line", set.macd.line);
+        put("macd_signal", set.macd.signal);
+        put("macd_histogram", set.macd.histogram);
+        put("atr_14", set.atr14);
+        put("bollinger_middle", set.bollinger.middle);
+        put("bollinger_upper", set.bollinger.upper);
+        put("bollinger_lower", set.bollinger.lower);
+        put("avg_volume_20", set.avg_volume20);
+    }
+    let rules = &view.rules;
+    let trading_rules = BTreeMap::from([
+        ("tick_size".to_owned(), rules.price_increment.to_string()),
+        ("step_size".to_owned(), rules.quantity_increment.to_string()),
+        ("min_qty".to_owned(), rules.min_order_size.to_string()),
+        ("max_qty".to_owned(), rules.max_order_size.to_string()),
+        ("min_notional".to_owned(), rules.min_order_value.to_string()),
+        ("maker_fee".to_owned(), rules.fees.maker.to_string()),
+        ("taker_fee".to_owned(), rules.fees.taker.to_string()),
+    ]);
+    let reasons = view
+        .stale
+        .reasons
+        .iter()
+        .filter_map(|r| serde_json::to_value(r).ok())
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let bid_ask_age_ms = view
+        .last_received
+        .bid_ask
+        .map(|at| u64::try_from((view.written_at - at).whole_milliseconds().max(0)).unwrap_or(0));
+    MarketSnapshot {
+        pair: view.pair.to_string(),
+        series,
+        indicators,
+        best_bid: view.book.as_ref().map(|b| b.bid.to_string()),
+        best_ask: view.book.as_ref().map(|b| b.ask.to_string()),
+        spread: view.book.as_ref().map(|b| b.spread.to_string()),
+        recent_volume: view.volume.current_candle.map(|v| v.to_string()),
+        freshness: Freshness {
+            stale: view.stale.stale,
+            reasons,
+            bid_ask_age_ms,
+        },
+        warm_up: WarmUp {
+            complete: view.warm_up.complete,
+            remaining: view
+                .warm_up
+                .series
+                .iter()
+                .map(|s| (s.interval.to_string(), u64::from(s.remaining)))
+                .collect(),
+        },
+        trading_rules,
+        clock_offset_ms: view.clock.offset_ms,
+        clock_flagged: view.clock.blocking,
+        feed: match view.feed.state {
+            FeedStateView::Live => AuditFeed::Live,
+            FeedStateView::PollingOnly => AuditFeed::Polling,
+            FeedStateView::ReconnectingPolling => AuditFeed::Down,
+        },
+    }
+}
+
+/// One series of the audit snapshot: its newest closed candle and the range held.
+pub fn audit_series(series: &crate::market::series::CandleSeries) -> SeriesSnapshot {
+    let closed = series.closed();
+    SeriesSnapshot {
+        interval: series.interval().to_string(),
+        latest_closed: series.last_closed().map(|c| CandleSnapshot {
+            open_time: c.open_time,
+            close_time: c.close_time,
+            open: c.open.to_string(),
+            high: c.high.to_string(),
+            low: c.low.to_string(),
+            close: c.close.to_string(),
+            volume: c.volume.to_string(),
+        }),
+        range: SeriesRange {
+            first_open: closed
+                .front()
+                .map(|c| crate::clock::format_rfc3339(c.open_time)),
+            last_open: closed
+                .back()
+                .map(|c| crate::clock::format_rfc3339(c.open_time)),
+            count: closed.len() as u64,
+        },
+    }
 }
 
 #[cfg(test)]

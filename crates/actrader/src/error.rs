@@ -2,6 +2,7 @@
 //! shape"). Every error says what happened, what the program did, and what the Operator should do.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use thiserror::Error;
 
@@ -239,6 +240,148 @@ impl AppError {
     }
 }
 
+/// What a trail check found (data-model.md §6 `FailureKind`), with the numbers its phrase needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyFailure {
+    ContentAltered,
+    EntryMissing,
+    OutOfOrderOrInserted,
+    TrailTruncated { expected: u64, found: u64 },
+    BadCorrectionReference,
+    UnreadableEntry,
+    UnsupportedFormatVersion { version: u32 },
+    InterruptedFinalWrite,
+    TrailNotFound { path: String },
+    CheckpointMissing { path: String },
+}
+
+/// Where the first failing entry sits. `at` is already rendered for display (local time + zone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyLocation {
+    pub position: u64,
+    pub record_id: Option<String>,
+    pub at: Option<String>,
+}
+
+impl VerifyFailure {
+    pub fn phrase(&self) -> String {
+        match self {
+            Self::ContentAltered => "content altered".into(),
+            Self::EntryMissing => "the entry before this one is missing".into(),
+            Self::OutOfOrderOrInserted => "entry out of order or inserted".into(),
+            Self::TrailTruncated { expected, found } => format!(
+                "end of trail truncated (checkpoint expects {expected} entries, trail has {found})"
+            ),
+            Self::BadCorrectionReference => "correction refers to an unknown or later entry".into(),
+            Self::UnreadableEntry => "entry cannot be read".into(),
+            Self::UnsupportedFormatVersion { version } => format!(
+                "written by a newer record-format version (v{version}) that this version cannot read - this is not tampering"
+            ),
+            Self::InterruptedFinalWrite => {
+                "final entry was only partly written (probable crash)".into()
+            }
+            Self::TrailNotFound { path } => format!("no audit trail found at {path}"),
+            Self::CheckpointMissing { path } => {
+                format!("the trail has entries but its checkpoint {path} is missing")
+            }
+        }
+    }
+
+    fn fix(&self) -> &'static str {
+        match self {
+            Self::UnsupportedFormatVersion { .. } => "upgrade actrader and verify again",
+            Self::InterruptedFinalWrite => {
+                "keep the files as they are; the earlier entries are intact"
+            }
+            Self::TrailNotFound { .. } => {
+                "check the Instance identifier, or restore the trail from a backup"
+            }
+            Self::CheckpointMissing { .. } => {
+                "keep the files as they are and restore the checkpoint from a backup"
+            }
+            _ => {
+                "keep the files as they are, do not run this Instance further, and restore the trail from a backup"
+            }
+        }
+    }
+
+    fn is_located(&self) -> bool {
+        !matches!(
+            self,
+            Self::TrailNotFound { .. } | Self::CheckpointMissing { .. }
+        )
+    }
+}
+
+impl AppError {
+    /// The record store could not be created while starting (exit 1, no record).
+    pub fn record_store_creation_failed(path: &Path, cause: &str) -> Self {
+        let dir = path.parent().unwrap_or(path);
+        Self::runtime(
+            format!(
+                "the record store could not be created at {}: {cause}",
+                path.display()
+            ),
+            "no Instance was started",
+            format!(
+                "make {} writable by your user (or set ACTRADER_HOME) and start again",
+                dir.display()
+            ),
+        )
+    }
+
+    /// Another process already writes this trail (exit 1, no record).
+    pub fn trail_already_locked(path: &Path) -> Self {
+        Self::runtime(
+            format!(
+                "the audit trail {} is already being written by another process",
+                path.display()
+            ),
+            "no second writer was opened and the trail was not changed",
+            "stop the other process that uses this trail, then try again",
+        )
+    }
+
+    /// The trail could not be written while the Instance was running (US3): the block printed to
+    /// stderr when it halts. `what` is the cause in the words of `TrailError`'s display. Not
+    /// returned from `main`: the process keeps serving and exits 0 on a clean stop.
+    pub fn instance_halted(what: &str) -> Self {
+        Self::runtime(
+            what,
+            "the Instance is Halted; no further cycles ran and nothing was changed",
+            "no automatic resume in this version: stop this Instance, fix the cause, and start a new Instance",
+        )
+    }
+
+    /// A trail check found a problem (exit 1). Nothing is changed by a check.
+    pub fn verify_finding(failure: &VerifyFailure, at: Option<&VerifyLocation>) -> Self {
+        let what = match at {
+            Some(loc) if failure.is_located() => {
+                let detail = match (&loc.record_id, &loc.at) {
+                    (Some(id), Some(time)) => format!(" (record {id}; {time})"),
+                    (Some(id), None) => format!(" (record {id})"),
+                    (None, Some(time)) => format!(" ({time})"),
+                    (None, None) => String::new(),
+                };
+                format!(
+                    "audit trail check failed at entry {}{detail}: {}",
+                    loc.position,
+                    failure.phrase()
+                )
+            }
+            _ => format!("audit trail check failed: {}", failure.phrase()),
+        };
+        let done = match at {
+            Some(loc) if failure.is_located() => format!(
+                "nothing was changed; {} earlier entries are intact",
+                loc.position.saturating_sub(1)
+            ),
+            _ => "nothing was changed".to_owned(),
+        };
+        Self::runtime(what, done, failure.fix())
+    }
+}
+
 fn render_detail(d: &ErrorDetail) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "error: {}", plain(&d.what));
@@ -374,6 +517,157 @@ mod tests {
         let b = AppError::invalid("bad two", "d", "f").with_setting("x\u{1b}", "command line");
         let text = AppError::combine(vec![a, b]).unwrap_err().render();
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn record_store_creation_failure_names_the_path_and_cause() {
+        let e = AppError::record_store_creation_failed(
+            Path::new("/h/state/records/abc"),
+            "permission denied",
+        );
+        assert_eq!(e.exit_code(), 1);
+        assert_eq!(
+            e.render(),
+            "error: the record store could not be created at /h/state/records/abc: permission denied\n  done: no Instance was started\n  fix: make /h/state/records writable by your user (or set ACTRADER_HOME) and start again\n"
+        );
+    }
+
+    #[test]
+    fn trail_already_locked_names_the_trail_and_is_exit_1() {
+        let e = AppError::trail_already_locked(Path::new("/h/state/records/abc/trail.jsonl"));
+        assert_eq!(e.exit_code(), 1);
+        assert!(e.render().starts_with(
+            "error: the audit trail /h/state/records/abc/trail.jsonl is already being written by another process\n"
+        ));
+        assert!(e.render().contains("\n  done: "));
+        assert!(e.render().contains("\n  fix: "));
+    }
+
+    #[test]
+    fn instance_halted_says_what_happened_what_was_done_and_that_nothing_resumes() {
+        let e = AppError::instance_halted(
+            "the audit trail could not be written: No space left on device (os error 28) (/h/t.jsonl)",
+        );
+        assert_eq!(
+            e.render(),
+            "error: the audit trail could not be written: No space left on device (os error 28) (/h/t.jsonl)\n  done: the Instance is Halted; no further cycles ran and nothing was changed\n  fix: no automatic resume in this version: stop this Instance, fix the cause, and start a new Instance\n"
+        );
+    }
+
+    fn location() -> VerifyLocation {
+        VerifyLocation {
+            position: 57,
+            record_id: Some("0193f1d2-7c4e-7a10-9b55-2f1e3c4d5a6b".into()),
+            at: Some("2026-12-19 11:00:00 -03 (America/Sao_Paulo)".into()),
+        }
+    }
+
+    #[test]
+    fn verify_finding_matches_the_contract_example() {
+        let e = AppError::verify_finding(&VerifyFailure::ContentAltered, Some(&location()));
+        assert_eq!(e.exit_code(), 1);
+        assert_eq!(
+            e.render(),
+            "error: audit trail check failed at entry 57 (record 0193f1d2-7c4e-7a10-9b55-2f1e3c4d5a6b; 2026-12-19 11:00:00 -03 (America/Sao_Paulo)): content altered\n  done: nothing was changed; 56 earlier entries are intact\n  fix: keep the files as they are, do not run this Instance further, and restore the trail from a backup\n"
+        );
+    }
+
+    #[test]
+    fn verify_finding_has_one_phrase_per_kind() {
+        let cases = [
+            (VerifyFailure::ContentAltered, "content altered"),
+            (
+                VerifyFailure::EntryMissing,
+                "the entry before this one is missing",
+            ),
+            (
+                VerifyFailure::OutOfOrderOrInserted,
+                "entry out of order or inserted",
+            ),
+            (
+                VerifyFailure::TrailTruncated {
+                    expected: 10,
+                    found: 8,
+                },
+                "end of trail truncated (checkpoint expects 10 entries, trail has 8)",
+            ),
+            (
+                VerifyFailure::BadCorrectionReference,
+                "correction refers to an unknown or later entry",
+            ),
+            (VerifyFailure::UnreadableEntry, "entry cannot be read"),
+            (
+                VerifyFailure::UnsupportedFormatVersion { version: 2 },
+                "written by a newer record-format version (v2) that this version cannot read",
+            ),
+            (
+                VerifyFailure::InterruptedFinalWrite,
+                "final entry was only partly written (probable crash)",
+            ),
+        ];
+        for (failure, phrase) in cases {
+            let text = AppError::verify_finding(&failure, Some(&location())).render();
+            assert!(text.contains(phrase), "{phrase}: {text}");
+            assert!(text.contains("at entry 57"), "{text}");
+        }
+        let newer = AppError::verify_finding(
+            &VerifyFailure::UnsupportedFormatVersion { version: 2 },
+            Some(&location()),
+        )
+        .render();
+        assert!(newer.contains("not tampering"));
+        assert!(newer.contains("fix: upgrade actrader"));
+        let partial =
+            AppError::verify_finding(&VerifyFailure::InterruptedFinalWrite, Some(&location()))
+                .render();
+        assert!(
+            partial.contains("fix: keep the files as they are; the earlier entries are intact")
+        );
+    }
+
+    #[test]
+    fn verify_finding_without_an_entry_names_the_path() {
+        let missing = AppError::verify_finding(
+            &VerifyFailure::TrailNotFound {
+                path: "/h/state/records/abc/trail.jsonl".into(),
+            },
+            None,
+        );
+        assert_eq!(missing.exit_code(), 1);
+        assert!(missing.render().starts_with(
+            "error: audit trail check failed: no audit trail found at /h/state/records/abc/trail.jsonl\n"
+        ));
+        assert!(!missing.render().contains("at entry"));
+        let checkpoint = AppError::verify_finding(
+            &VerifyFailure::CheckpointMissing {
+                path: "/h/state/instances/abc.checkpoint.json".into(),
+            },
+            None,
+        )
+        .render();
+        assert!(checkpoint.contains(
+            "the trail has entries but its checkpoint /h/state/instances/abc.checkpoint.json is missing"
+        ));
+    }
+
+    #[test]
+    fn verify_finding_omits_missing_location_parts_and_stays_escape_free() {
+        let only_id = VerifyLocation {
+            position: 1,
+            record_id: Some("r".into()),
+            at: None,
+        };
+        let text =
+            AppError::verify_finding(&VerifyFailure::UnreadableEntry, Some(&only_id)).render();
+        assert!(text.contains("at entry 1 (record r): entry cannot be read"));
+        assert!(text.contains("0 earlier entries are intact"));
+        let bare = VerifyLocation {
+            position: 2,
+            record_id: None,
+            at: None,
+        };
+        let text = AppError::verify_finding(&VerifyFailure::EntryMissing, Some(&bare)).render();
+        assert!(text.contains("at entry 2: the entry"));
     }
 
     #[test]

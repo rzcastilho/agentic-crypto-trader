@@ -35,6 +35,8 @@ pub enum Command {
     Status(StatusArgs),
     /// Stop a running Instance; stopping one that has ended is not an error
     Stop(StopArgs),
+    /// Check an Instance's audit trail and report the first sign of tampering
+    Verify(VerifyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -46,6 +48,15 @@ pub struct ListArgs {
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
     /// Instance identifier, as shown by `actrader list`
     pub id: String,
     /// Print one JSON document instead of text

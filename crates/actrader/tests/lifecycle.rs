@@ -173,8 +173,10 @@ fn status_reports_state_times_and_settings_with_sources() {
     assert_eq!(settings.len(), 19);
     let alloc = settings.iter().find(|s| s["key"] == "allocation").unwrap();
     assert_eq!(alloc["source"]["kind"], "command_line");
-    // `market` is the one additive top-level key of feature 002; `instance` is unchanged.
-    assert_eq!(v.as_object().unwrap().len(), 2);
+    // `market` (feature 002) and `audit` (feature 003) are the additive top-level keys;
+    // `instance` is unchanged.
+    assert_eq!(v.as_object().unwrap().len(), 3);
+    assert!(v["audit"]["entries"].is_u64());
     assert_eq!(v["market"]["pair"], "BTC/USDT");
 }
 
@@ -492,4 +494,84 @@ fn no_output_contains_escape_codes_and_json_is_one_document() {
             assert_single_json_document(&format!("{args:?}"), &out);
         }
     }
+}
+
+// ---- Halted (003 US3) ---------------------------------------------------------------------
+
+/// The closed 1h candle that opens at the top of the current hour, as the live feed sends it.
+fn closed_frame_for_this_hour() -> String {
+    const HOUR_MS: i64 = 3_600_000;
+    let now_ms =
+        i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap();
+    let open = now_ms - now_ms % HOUR_MS;
+    common::fake_binance::KLINE_CLOSED_FRAME
+        .replace("1766242800000", &open.to_string())
+        .replace("1766246399999", &(open + HOUR_MS - 1).to_string())
+}
+
+fn wait_for_state(home: &Home, id: &str, state: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = json(&run(home, &["status", id, "--json"]));
+        if status["instance"]["state"] == state {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "never reached {state}: {status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_halted_instance_is_listed_shown_and_served_and_stops_cleanly() {
+    let stub = common::fake_binance::FakeBinance::start();
+    // Server time follows the machine's clock, so the history ends at the current hour.
+    stub.set_clock_skew(0);
+    let home = Home::new()
+        .with_rest_url(stub.url.clone())
+        .with_stream_url(stub.ws_url.clone());
+    let mut s = home.start(&["BTC/USDT", "1h"]);
+    assert!(stub.wait_until(Duration::from_secs(5), |b| b.open_connections() == 1));
+
+    // Make the checkpoint impossible to replace (a directory in its place works for any user),
+    // then close a candle: the record is written, the checkpoint is not, and the Instance halts.
+    let checkpoint = instances_dir(&home).join(format!("{}.checkpoint.json", s.id));
+    std::fs::remove_file(&checkpoint).unwrap();
+    std::fs::create_dir(&checkpoint).unwrap();
+    stub.send_frame(&closed_frame_for_this_hour());
+
+    let status = wait_for_state(&home, &s.id, "Halted");
+    let reason = status["instance"]["state_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("the audit trail could not be written:"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("No automatic resume in this version"),
+        "{reason}"
+    );
+
+    // list: Halted, with the dashboard address.
+    let list = stdout(&run(&home, &["list"]));
+    let row: Vec<_> = list.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(row[row.len() - 2], "Halted", "{list}");
+    assert_eq!(row[row.len() - 1], s.url, "{list}");
+
+    // status (text): the state line carries the whole reason.
+    let text = stdout(&run(&home, &["status", &s.id]));
+    assert!(text.contains(&format!("Halted ({reason})")), "{text}");
+
+    // The dashboard keeps serving the Halted page with the reason.
+    let page = s.get("/");
+    assert_eq!(page.field("state"), "Halted");
+    assert!(page.body.contains("No automatic resume in this version"));
+
+    // stop works as on a Running Instance; the process exits 0.
+    let out = run(&home, &["stop", &s.id]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains("Stopped"), "{}", stdout(&out));
+    assert!(wait_for_exit(&mut s).success());
+    assert_eq!(
+        transitions(&record(&home, &s.id)),
+        ["Starting", "Running", "Halted", "Stopping", "Stopped"]
+    );
 }

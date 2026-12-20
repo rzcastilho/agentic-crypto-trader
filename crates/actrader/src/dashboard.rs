@@ -10,6 +10,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use axum::routing::any;
 
+use crate::audit::cycle::{AuditHead, SharedAudit};
 use crate::config::limits::LimitKey;
 use crate::market::driver::SharedMarket;
 use crate::market::snapshot::{FeedStateView, MarketView};
@@ -22,15 +23,20 @@ const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
 struct Page {
     record: SharedRecord,
     market: SharedMarket,
+    audit: SharedAudit,
 }
 
 /// Router for `/`; every other path is a plain-text 404. The market header is rendered from the
 /// in-process view in `market`, not from the snapshot file.
-pub fn router(record: SharedRecord, market: SharedMarket) -> Router {
+pub fn router(record: SharedRecord, market: SharedMarket, audit: SharedAudit) -> Router {
     Router::new()
         .route("/", any(root))
         .fallback(not_found)
-        .with_state(Page { record, market })
+        .with_state(Page {
+            record,
+            market,
+            audit,
+        })
 }
 
 async fn root(State(page): State<Page>, method: Method) -> Response {
@@ -41,9 +47,11 @@ async fn root(State(page): State<Page>, method: Method) -> Response {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let html = render(
+            let audit = page.audit.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let html = render_with_audit(
                 &page.record.read().expect("record lock poisoned"),
                 market.as_ref(),
+                Some(&audit),
             );
             let body = if method == Method::HEAD {
                 String::new()
@@ -195,6 +203,16 @@ fn warm_up_text(view: &MarketView) -> String {
 
 /// The full HTML page for the record's current state and the market, when there is one.
 pub fn render(record: &Record, market: Option<&MarketView>) -> String {
+    render_with_audit(record, market, None)
+}
+
+/// [`render`] plus the **Audit** line from the running writer's in-memory chain head
+/// (contracts/dashboard.md): `Audit trail: <entries> entries · last <local time (zone)>`.
+pub fn render_with_audit(
+    record: &Record,
+    market: Option<&MarketView>,
+    audit: Option<&AuditHead>,
+) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
@@ -206,12 +224,33 @@ pub fn render(record: &Record, market: Option<&MarketView>) -> String {
          th,td{{text-align:left;padding:.25rem .75rem;border-bottom:1px solid #ccc}}\n\
          header.market.stale{{border-left:.4rem solid #b00;padding-left:.5rem}}\n\
          header.market.fresh{{border-left:.4rem solid #080;padding-left:.5rem}}\n\
+         p.halted{{border-left:.4rem solid #b00;padding-left:.5rem}}\n\
          </style>\n</head>\n<body>\n",
         esc(&record.pair.to_string()),
         esc(record.interval.as_str()),
         esc(record.state.as_str()),
     );
     out.push_str(&market_header(record, market));
+    if record.state == crate::domain::state::InstanceState::Halted {
+        // The reason comes from the in-memory record, so it shows even when the lifecycle file
+        // could not be written (FR-024).
+        let _ = writeln!(
+            out,
+            "<p class=\"halted\" data-field=\"halted\"><strong>Halted.</strong> {}</p>",
+            esc(&record.state_reason)
+        );
+    }
+    if let Some(audit) = audit {
+        let last = audit
+            .last_written_at
+            .map_or_else(|| "none yet".to_owned(), crate::clock::local::format_system);
+        let _ = writeln!(
+            out,
+            "<p id=\"audit\">Audit trail: {} entries \u{b7} last {}</p>",
+            audit.entries,
+            esc(&last)
+        );
+    }
     let _ = writeln!(
         out,
         "<h1>actrader — {} {}</h1>\n\
@@ -425,6 +464,28 @@ mod tests {
     }
 
     #[test]
+    fn a_halted_instance_shows_its_full_reason_and_keeps_the_audit_line() {
+        let mut r = record();
+        r.state = InstanceState::Halted;
+        r.state_reason = "the audit trail could not be written: no space (/t). No further cycles ran and nothing was changed. No automatic resume in this version: stop this Instance, fix the cause, and start a new Instance.".to_owned();
+        let head = AuditHead {
+            entries: 4,
+            last_written_at: None,
+        };
+        let html = render_with_audit(&r, None, Some(&head));
+        assert!(html.contains("<title>actrader — BTC/USDT 1h (Halted)</title>"));
+        assert_eq!(field(&html, "state"), "Halted");
+        assert!(html.contains("data-field=\"halted\""));
+        assert!(
+            html.contains("No automatic resume in this version"),
+            "{html}"
+        );
+        assert!(html.contains("Audit trail: 4 entries"));
+        let running = render(&record(), None);
+        assert!(!running.contains("data-field=\"halted\""));
+    }
+
+    #[test]
     fn title_follows_the_contract_and_states_placeholder() {
         let html = render(&record(), None);
         assert!(html.contains("<title>actrader — BTC/USDT 1h (Running)</title>"));
@@ -454,6 +515,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn page_shows_the_audit_line_from_the_in_memory_chain_head() {
+        let none = render_with_audit(&record(), None, Some(&AuditHead::default()));
+        assert!(
+            none.contains("Audit trail: 0 entries \u{b7} last none yet"),
+            "{none}"
+        );
+        let head = AuditHead {
+            entries: 7,
+            last_written_at: Some(time::macros::datetime!(2026-12-20 16:05:00 UTC)),
+        };
+        let html = render_with_audit(&record(), None, Some(&head));
+        assert!(
+            html.contains("Audit trail: 7 entries \u{b7} last 2026-12-20 "),
+            "{html}"
+        );
+        assert!(!render(&record(), None).contains("Audit trail"));
+    }
+
     fn http(addr: SocketAddr, request: &str) -> String {
         let mut s = TcpStream::connect(addr).unwrap();
         s.write_all(request.as_bytes()).unwrap();
@@ -465,7 +545,11 @@ mod tests {
     async fn serve() -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = router(Arc::new(RwLock::new(record())), Arc::default());
+        let app = router(
+            Arc::new(RwLock::new(record())),
+            Arc::default(),
+            Arc::default(),
+        );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         addr
     }
