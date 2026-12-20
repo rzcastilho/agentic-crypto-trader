@@ -5,6 +5,10 @@ use std::fmt::Write as _;
 
 use thiserror::Error;
 
+use crate::domain::interval::Interval;
+use crate::domain::mode::Exchange;
+use crate::domain::pair::Pair;
+
 /// A problem with a single value, before it is tied to a setting and the source that supplied it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueError {
@@ -105,6 +109,73 @@ impl AppError {
         fix: impl Into<String>,
     ) -> Self {
         Self::NotFound(ErrorDetail::new(what, done, fix))
+    }
+
+    /// The exchange could not be reached while starting (exit 1, no record).
+    pub fn exchange_unreachable(exchange: Exchange, cause: &str) -> Self {
+        Self::runtime(
+            format!("cannot reach the exchange ({exchange}): {cause}"),
+            "no Instance was started",
+            "check the network connection and try again in a minute",
+        )
+    }
+
+    /// The exchange does not offer the requested interval (exit 2, no record).
+    pub fn interval_not_offered(interval: Interval, offered: &[Interval]) -> Self {
+        let offered: Vec<_> = offered.iter().map(|i| i.as_str()).collect();
+        Self::invalid(
+            format!("interval \"{interval}\" is not offered by the exchange for spot"),
+            "no Instance was started",
+            format!("use one of {}", offered.join(", ")),
+        )
+        .with_setting("interval", "command line")
+    }
+
+    /// The pair is not on the exchange's list (exit 2, no record). `suggestions` are at most the
+    /// five closest tradable pairs.
+    pub fn pair_not_listed(pair: &Pair, suggestions: &[Pair]) -> Self {
+        Self::pair_problem(
+            format!("pair {pair} is not listed on the exchange"),
+            suggestions,
+        )
+    }
+
+    /// The pair is listed but cannot be traded on spot (exit 2, no record).
+    pub fn pair_not_tradable(pair: &Pair, suggestions: &[Pair]) -> Self {
+        Self::pair_problem(
+            format!("pair {pair} is listed but not tradable on spot"),
+            suggestions,
+        )
+    }
+
+    fn pair_problem(what: String, suggestions: &[Pair]) -> Self {
+        let fix = if suggestions.is_empty() {
+            "no close matches found; check the pair on the exchange".to_owned()
+        } else {
+            let names: Vec<_> = suggestions.iter().map(Pair::to_string).collect();
+            format!("did you mean one of: {}", names.join(", "))
+        };
+        Self::invalid(what, "no Instance was started", fix).with_setting("pair", "command line")
+    }
+
+    /// Market history was not loaded in time; the Instance exists and ends Failed (exit 1).
+    pub fn history_timeout(cause: &str) -> Self {
+        Self::runtime(
+            format!("market history could not be loaded within 60 seconds ({cause})"),
+            "the Instance was stopped and marked Failed",
+            "wait a minute and start again; if other Instances are running, stop one first",
+        )
+    }
+
+    /// An exchange address override is unusable (exit 2, no record). `variable` is the
+    /// environment variable that carried it.
+    pub fn invalid_endpoint_override(variable: &str, reason: &str) -> Self {
+        Self::invalid(
+            format!("the exchange address in {variable} cannot be used: {reason}"),
+            "no Instance was started",
+            "use an https:// or wss:// address, or a loopback address (127.0.0.1, ::1, localhost) for a local test server",
+        )
+        .with_setting("exchange address", format!("environment variable {variable}"))
     }
 
     /// Add a `setting:` block; call repeatedly for errors that involve several settings.
@@ -321,6 +392,92 @@ mod tests {
         assert_eq!(
             e.render(),
             "error: bad value\n  setting: pair (from command line)\n  done: no Instance was started\n  fix: use a good one\n"
+        );
+    }
+
+    fn pairs(names: &[&str]) -> Vec<Pair> {
+        names.iter().map(|n| n.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn exchange_unreachable_is_exit_1_with_the_contract_text() {
+        let e = AppError::exchange_unreachable(Exchange::Binance, "connection timed out");
+        assert_eq!(e.exit_code(), 1);
+        assert_eq!(
+            e.render(),
+            "error: cannot reach the exchange (binance): connection timed out\n  done: no Instance was started\n  fix: check the network connection and try again in a minute\n"
+        );
+    }
+
+    #[test]
+    fn interval_not_offered_is_exit_2_and_lists_the_offered_intervals() {
+        let offered = [
+            Interval::M5,
+            Interval::M15,
+            Interval::M30,
+            Interval::H1,
+            Interval::D1,
+        ];
+        let e = AppError::interval_not_offered(Interval::H4, &offered);
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.render(),
+            "error: interval \"4h\" is not offered by the exchange for spot\n  setting: interval (from command line)\n  done: no Instance was started\n  fix: use one of 5m, 15m, 30m, 1h, 1d\n"
+        );
+    }
+
+    #[test]
+    fn pair_not_listed_suggests_close_matches() {
+        let bad: Pair = "BTC/USDX".parse().unwrap();
+        let e = AppError::pair_not_listed(&bad, &pairs(&["BTC/USDT", "BTC/USDC"]));
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.render(),
+            "error: pair BTC/USDX is not listed on the exchange\n  setting: pair (from command line)\n  done: no Instance was started\n  fix: did you mean one of: BTC/USDT, BTC/USDC\n"
+        );
+    }
+
+    #[test]
+    fn pair_without_close_matches_says_so() {
+        let bad: Pair = "ZZZ/QQQ".parse().unwrap();
+        let e = AppError::pair_not_listed(&bad, &[]);
+        assert!(
+            e.render()
+                .ends_with("  fix: no close matches found; check the pair on the exchange\n")
+        );
+    }
+
+    #[test]
+    fn listed_but_not_tradable_pair_has_its_own_wording_and_the_same_shape() {
+        let pair: Pair = "XYZ/USDT".parse().unwrap();
+        let e = AppError::pair_not_tradable(&pair, &pairs(&["XYZ/USDC"]));
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.render(),
+            "error: pair XYZ/USDT is listed but not tradable on spot\n  setting: pair (from command line)\n  done: no Instance was started\n  fix: did you mean one of: XYZ/USDC\n"
+        );
+    }
+
+    #[test]
+    fn history_timeout_is_exit_1_and_says_the_instance_failed() {
+        let e = AppError::history_timeout("exchange is rate limiting requests");
+        assert_eq!(e.exit_code(), 1);
+        assert_eq!(
+            e.render(),
+            "error: market history could not be loaded within 60 seconds (exchange is rate limiting requests)\n  done: the Instance was stopped and marked Failed\n  fix: wait a minute and start again; if other Instances are running, stop one first\n"
+        );
+    }
+
+    #[test]
+    fn invalid_endpoint_override_is_exit_2_and_names_the_variable() {
+        let e = AppError::invalid_endpoint_override(
+            "ACTRADER_BINANCE_REST_URL",
+            "cleartext http:// is only allowed for loopback hosts",
+        );
+        assert_eq!(e.exit_code(), 2);
+        assert_eq!(
+            e.render(),
+            "error: the exchange address in ACTRADER_BINANCE_REST_URL cannot be used: cleartext http:// is only allowed for loopback hosts\n  setting: exchange address (from environment variable ACTRADER_BINANCE_REST_URL)\n  done: no Instance was started\n  fix: use an https:// or wss:// address, or a loopback address (127.0.0.1, ::1, localhost) for a local test server\n"
         );
     }
 }

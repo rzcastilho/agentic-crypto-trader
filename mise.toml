@@ -33,6 +33,14 @@ run = "cargo build --release --locked"
 description = "Check licences and advisories"
 run = "cargo deny --locked check"
 
+[tasks.test-live]
+description = "Run the ignored live Binance tests (real public endpoints; needs network)"
+run = "cargo test -p actrader --test live_binance --locked -- --ignored"
+
+[tasks.fixtures]
+description = "Regenerate the indicator oracle fixtures (ignored generator test)"
+run = "cargo test -p actrader --test indicator_oracle --locked -- --ignored generate_fixtures"
+
 [tasks.check]
 description = "Run every pull-request quality gate"
 depends = ["fmt", "lint", "test", "build"]

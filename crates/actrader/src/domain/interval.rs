@@ -41,6 +41,18 @@ impl Interval {
         }
     }
 
+    /// The next longer supported interval, used for the second warm-up series (`WarmUp.required`).
+    pub fn next_longer(self) -> Option<Interval> {
+        match self {
+            Self::M5 => Some(Self::M15),
+            Self::M15 => Some(Self::M30),
+            Self::M30 => Some(Self::H1),
+            Self::H1 => Some(Self::H4),
+            Self::H4 => Some(Self::D1),
+            Self::D1 => None,
+        }
+    }
+
     pub fn duration(self) -> Duration {
         Duration::from_secs(match self {
             Self::M5 => 5 * 60,
@@ -118,6 +130,20 @@ mod tests {
         assert_eq!(Interval::H1.duration(), Duration::from_secs(3600));
         assert_eq!(Interval::H4.duration(), Duration::from_secs(14_400));
         assert_eq!(Interval::D1.duration(), Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn next_longer_walks_the_ladder_and_ends_at_one_day() {
+        for (from, to) in [
+            (Interval::M5, Some(Interval::M15)),
+            (Interval::M15, Some(Interval::M30)),
+            (Interval::M30, Some(Interval::H1)),
+            (Interval::H1, Some(Interval::H4)),
+            (Interval::H4, Some(Interval::D1)),
+            (Interval::D1, None),
+        ] {
+            assert_eq!(from.next_longer(), to, "{from}");
+        }
     }
 
     #[test]

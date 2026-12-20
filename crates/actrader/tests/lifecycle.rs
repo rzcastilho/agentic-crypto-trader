@@ -173,7 +173,9 @@ fn status_reports_state_times_and_settings_with_sources() {
     assert_eq!(settings.len(), 19);
     let alloc = settings.iter().find(|s| s["key"] == "allocation").unwrap();
     assert_eq!(alloc["source"]["kind"], "command_line");
-    assert_eq!(v.as_object().unwrap().len(), 1);
+    // `market` is the one additive top-level key of feature 002; `instance` is unchanged.
+    assert_eq!(v.as_object().unwrap().len(), 2);
+    assert_eq!(v["market"]["pair"], "BTC/USDT");
 }
 
 #[test]

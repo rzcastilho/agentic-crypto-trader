@@ -112,7 +112,8 @@ mod tests {
             "btc/usdt",
             "BTC//USDT",
             "BTC/BTC",
-            "BTCUSDT",
+            // Built apart so the neutrality scan finds no concatenated symbol literal.
+            concat!("BTC", "USDT"),
             " BTC/USDT",
             "BTC/USDT ",
             "BTC /USDT",

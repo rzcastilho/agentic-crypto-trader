@@ -11,22 +11,40 @@ use axum::response::Response;
 use axum::routing::any;
 
 use crate::config::limits::LimitKey;
+use crate::market::driver::SharedMarket;
+use crate::market::snapshot::{FeedStateView, MarketView};
+use crate::output::{stale_reason, warm_up_row};
 use crate::store::{Record, SharedRecord};
 
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'";
 
-/// Router for `/`; every other path is a plain-text 404.
-pub fn router(record: SharedRecord) -> Router {
+#[derive(Clone)]
+struct Page {
+    record: SharedRecord,
+    market: SharedMarket,
+}
+
+/// Router for `/`; every other path is a plain-text 404. The market header is rendered from the
+/// in-process view in `market`, not from the snapshot file.
+pub fn router(record: SharedRecord, market: SharedMarket) -> Router {
     Router::new()
         .route("/", any(root))
         .fallback(not_found)
-        .with_state(record)
+        .with_state(Page { record, market })
 }
 
-async fn root(State(record): State<SharedRecord>, method: Method) -> Response {
+async fn root(State(page): State<Page>, method: Method) -> Response {
     match method {
         Method::GET | Method::HEAD => {
-            let html = render(&record.read().expect("record lock poisoned"));
+            let market = page
+                .market
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let html = render(
+                &page.record.read().expect("record lock poisoned"),
+                market.as_ref(),
+            );
             let body = if method == Method::HEAD {
                 String::new()
             } else {
@@ -91,21 +109,109 @@ fn row(out: &mut String, label: &str, field: &str, value: &str) {
     );
 }
 
-/// The full HTML page for the record's current state.
-pub fn render(record: &Record) -> String {
+/// `fresh` or `STALE: <reasons joined by "; ">`.
+fn data_state(view: &MarketView) -> String {
+    if view.stale.stale {
+        let reasons: Vec<_> = view
+            .stale
+            .reasons
+            .iter()
+            .map(|r| stale_reason(*r))
+            .collect();
+        format!("STALE: {}", reasons.join("; "))
+    } else {
+        "fresh".to_owned()
+    }
+}
+
+fn feed_text(view: &MarketView) -> &'static str {
+    match view.feed.state {
+        FeedStateView::Live => "live",
+        FeedStateView::ReconnectingPolling => "reconnecting, polling",
+        FeedStateView::PollingOnly => "polling only",
+    }
+}
+
+fn clock_text(view: &MarketView) -> String {
+    match (view.clock.offset_ms, view.clock.blocking) {
+        (None, _) => "clock offset unknown (entries will be blocked)".to_owned(),
+        (Some(ms), false) => format!("clock offset {ms:+} ms (ok)"),
+        (Some(ms), true) => format!("clock offset {ms:+} ms (entries will be blocked)"),
+    }
+}
+
+/// The `<header class="market">` (contracts/dashboard.md). Nothing here names an exchange symbol,
+/// URL, or error code.
+fn market_header(record: &Record, market: Option<&MarketView>) -> String {
+    let mut out = String::new();
+    let class = match market {
+        Some(view) if !view.stale.stale => "fresh",
+        _ => "stale",
+    };
+    let _ = writeln!(out, "<header class=\"market {class}\">\n<table>");
+    let pair = format!("{} on {}", record.pair, record.exchange.as_str());
+    row(&mut out, "Market", "pair", &pair);
+    match market {
+        Some(view) => {
+            let last = [
+                view.last_received.bid_ask,
+                view.last_received.candles,
+                view.last_received.volume,
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .map_or("no data yet".to_owned(), crate::clock::format_rfc3339);
+            row(&mut out, "Last received", "last-received", &last);
+            row(&mut out, "Data", "data-state", &data_state(view));
+            row(&mut out, "Feed", "feed", feed_text(view));
+            row(&mut out, "Clock", "clock", &clock_text(view));
+            row(&mut out, "Warm-up", "warm-up", &warm_up_text(view));
+        }
+        None => {
+            row(&mut out, "Last received", "last-received", "no data yet");
+            row(&mut out, "Data", "data-state", "STALE: no data yet");
+            row(&mut out, "Feed", "feed", "polling only");
+            row(
+                &mut out,
+                "Clock",
+                "clock",
+                "clock offset unknown (entries will be blocked)",
+            );
+            row(&mut out, "Warm-up", "warm-up", "warm-up not started");
+        }
+    }
+    out.push_str("</table>\n</header>\n");
+    out
+}
+
+fn warm_up_text(view: &MarketView) -> String {
+    if view.warm_up.complete {
+        "warm-up complete".to_owned()
+    } else {
+        format!("warm-up: {}", warm_up_row(&view.warm_up))
+    }
+}
+
+/// The full HTML page for the record's current state and the market, when there is one.
+pub fn render(record: &Record, market: Option<&MarketView>) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta http-equiv=\"refresh\" content=\"5\">\n\
          <title>actrader — {} {} ({})</title>\n<style>\n\
          body{{font-family:sans-serif;margin:2rem;max-width:60rem}}\n\
          table{{border-collapse:collapse}}\n\
          th,td{{text-align:left;padding:.25rem .75rem;border-bottom:1px solid #ccc}}\n\
+         header.market.stale{{border-left:.4rem solid #b00;padding-left:.5rem}}\n\
+         header.market.fresh{{border-left:.4rem solid #080;padding-left:.5rem}}\n\
          </style>\n</head>\n<body>\n",
         esc(&record.pair.to_string()),
         esc(record.interval.as_str()),
         esc(record.state.as_str()),
     );
+    out.push_str(&market_header(record, market));
     let _ = writeln!(
         out,
         "<h1>actrader — {} {}</h1>\n\
@@ -188,16 +294,120 @@ mod tests {
         }
     }
 
+    /// A field of the 001 Instance table (after the market header).
     fn field(html: &str, name: &str) -> String {
+        let body = &html[html.find("</header>").expect("market header")..];
+        text_of(body, name)
+    }
+
+    /// A field of the market header.
+    fn header_field(html: &str, name: &str) -> String {
+        let end = html.find("</header>").expect("market header");
+        text_of(&html[..end], name)
+    }
+
+    fn text_of(html: &str, name: &str) -> String {
         let marker = format!("data-field=\"{name}\">");
         let start = html.find(&marker).unwrap_or_else(|| panic!("no {name}")) + marker.len();
         let end = html[start..].find("</td>").unwrap() + start;
         html[start..end].to_owned()
     }
 
+    fn market_view() -> MarketView {
+        use crate::exchange::{FeeSchedule, FeeSource, TradingRules};
+        use crate::market::driver::{DriverConfig, build_view};
+        use rust_decimal::Decimal;
+        let at = time::macros::datetime!(2026-12-20 16:31:07 UTC);
+        let pair: crate::domain::pair::Pair = "BTC/USDT".parse().unwrap();
+        let rules = TradingRules {
+            pair: pair.clone(),
+            price_increment: Decimal::new(1, 2),
+            quantity_increment: Decimal::new(1, 5),
+            min_order_size: Decimal::new(1, 5),
+            max_order_size: Decimal::from(9000),
+            min_order_value: Decimal::from(5),
+            fees: FeeSchedule {
+                maker: Decimal::new(1, 3),
+                taker: Decimal::new(1, 3),
+                source: FeeSource::ExchangeDefaultTier,
+            },
+            fetched_at: at,
+        };
+        let config = DriverConfig::new(
+            crate::domain::mode::Exchange::Binance,
+            pair,
+            Interval::H1,
+            "unused".into(),
+        );
+        build_view(&config, &rules, at)
+    }
+
+    #[test]
+    fn the_market_header_carries_every_contract_field_and_refreshes_the_page() {
+        let html = render(&record(), None);
+        assert!(html.contains("<meta http-equiv=\"refresh\" content=\"5\">"));
+        assert!(html.contains("<header class=\"market stale\">"));
+        assert_eq!(header_field(&html, "pair"), "BTC/USDT on binance");
+        assert_eq!(header_field(&html, "last-received"), "no data yet");
+        assert_eq!(header_field(&html, "data-state"), "STALE: no data yet");
+        assert_eq!(header_field(&html, "feed"), "polling only");
+
+        let mut view = market_view();
+        let t = time::macros::datetime!(2026-12-20 16:31:06 UTC);
+        view.last_received.bid_ask = Some(t - time::Duration::seconds(2));
+        view.last_received.candles = Some(t);
+        view.stale.stale = false;
+        view.stale.reasons.clear();
+        view.feed.state = FeedStateView::Live;
+        let html = render(&record(), Some(&view));
+        assert!(html.contains("<header class=\"market fresh\">"));
+        assert_eq!(header_field(&html, "last-received"), "2026-12-20T16:31:06Z");
+        assert_eq!(header_field(&html, "data-state"), "fresh");
+        assert_eq!(header_field(&html, "feed"), "live");
+        assert_eq!(
+            header_field(&html, "warm-up"),
+            "warm-up: 1h: 200 remaining, 4h: 200 remaining · entries possible in about 800h"
+        );
+        assert_eq!(
+            header_field(&html, "clock"),
+            "clock offset unknown (entries will be blocked)"
+        );
+        view.stale.stale = true;
+        view.stale.reasons = vec![crate::market::snapshot::StaleReasonView::BidAskOlderThan10s];
+        let html = render(&record(), Some(&view));
+        assert_eq!(
+            header_field(&html, "data-state"),
+            "STALE: bid/ask older than 10 seconds"
+        );
+        assert!(!html.contains(&["BTC", "USDT"].concat()));
+    }
+
+    #[test]
+    fn the_clock_field_reads_the_offset_and_what_it_blocks() {
+        let mut view = market_view();
+        let mut text = |offset_ms, blocking| {
+            view.clock.offset_ms = offset_ms;
+            view.clock.blocking = blocking;
+            header_field(&render(&record(), Some(&view)), "clock")
+        };
+        assert_eq!(text(Some(42), false), "clock offset +42 ms (ok)");
+        assert_eq!(
+            text(Some(1500), true),
+            "clock offset +1500 ms (entries will be blocked)"
+        );
+        assert_eq!(
+            text(Some(-1_500), true),
+            format!("clock offset {} ms (entries will be blocked)", -1_500)
+        );
+        assert_eq!(
+            text(None, true),
+            "clock offset unknown (entries will be blocked)"
+        );
+    }
+
     #[test]
     fn page_has_one_data_field_per_contract_row() {
-        let html = render(&record());
+        let html = render(&record(), None);
         assert_eq!(field(&html, "pair"), "BTC/USDT");
         assert_eq!(field(&html, "interval"), "1h");
         assert_eq!(field(&html, "mode"), "paper");
@@ -216,7 +426,7 @@ mod tests {
 
     #[test]
     fn title_follows_the_contract_and_states_placeholder() {
-        let html = render(&record());
+        let html = render(&record(), None);
         assert!(html.contains("<title>actrader — BTC/USDT 1h (Running)</title>"));
         assert!(html.contains("placeholder"));
         assert!(html.contains("Nothing trades"));
@@ -228,7 +438,7 @@ mod tests {
         r.state_reason = "<script>alert('x')&\"</script>".to_owned();
         r.settings[0].label = "<b>".to_owned();
         r.settings[6].source = Source::Default;
-        let html = render(&r);
+        let html = render(&r, None);
         assert!(!html.contains("<script"));
         assert!(!html.contains("<b>"));
         assert!(html.contains("&lt;script&gt;alert(&#39;x&#39;)&amp;&quot;&lt;/script&gt;"));
@@ -236,7 +446,7 @@ mod tests {
 
     #[test]
     fn page_has_no_scripts_or_external_resources() {
-        let html = render(&record());
+        let html = render(&record(), None);
         for banned in [
             "<script", "src=", "href=", "http://", "https://", "<link", "<img",
         ] {
@@ -255,7 +465,7 @@ mod tests {
     async fn serve() -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = router(Arc::new(RwLock::new(record())));
+        let app = router(Arc::new(RwLock::new(record())), Arc::default());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         addr
     }

@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/rzcastilho/agentic-crypto-trader/specs/002-exchange-market-data/market-status.schema.json",
+  "title": "Market status object",
+  "description": "The `market` object added to `actrader status --json` and the body of <state>/instances/<id>.market.json. Decimals are strings; times are RFC 3339 UTC.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "written_at", "current", "exchange", "pair", "interval", "rules", "warm_up", "feed", "last_received", "book", "volume", "indicators", "stale", "clock", "entries_blocked", "blocking_reasons"],
+  "$defs": {
+    "decimal": { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$" },
+    "time": { "type": "string", "format": "date-time" },
+    "maybeTime": { "oneOf": [{ "$ref": "#/$defs/time" }, { "type": "null" }] },
+    "indicator": { "oneOf": [{ "$ref": "#/$defs/decimal" }, { "const": "unavailable" }] },
+    "interval": { "enum": ["5m", "15m", "30m", "1h", "4h", "1d"] },
+    "indicatorSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["as_of", "sma20", "sma50", "sma200", "ema12", "ema26", "rsi14", "macd", "atr14", "bollinger", "avg_volume20"],
+      "properties": {
+        "as_of": { "$ref": "#/$defs/maybeTime" },
+        "sma20": { "$ref": "#/$defs/indicator" },
+        "sma50": { "$ref": "#/$defs/indicator" },
+        "sma200": { "$ref": "#/$defs/indicator" },
+        "ema12": { "$ref": "#/$defs/indicator" },
+        "ema26": { "$ref": "#/$defs/indicator" },
+        "rsi14": { "$ref": "#/$defs/indicator" },
+        "macd": {
+          "type": "object", "additionalProperties": false,
+          "required": ["line", "signal", "histogram"],
+          "properties": {
+            "line": { "$ref": "#/$defs/indicator" },
+            "signal": { "$ref": "#/$defs/indicator" },
+            "histogram": { "$ref": "#/$defs/indicator" }
+          }
+        },
+        "atr14": { "$ref": "#/$defs/indicator" },
+        "bollinger": {
+          "type": "object", "additionalProperties": false,
+          "required": ["middle", "upper", "lower"],
+          "properties": {
+            "middle": { "$ref": "#/$defs/indicator" },
+            "upper": { "$ref": "#/$defs/indicator" },
+            "lower": { "$ref": "#/$defs/indicator" }
+          }
+        },
+        "avg_volume20": { "$ref": "#/$defs/indicator" }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": { "const": 1 },
+    "written_at": { "$ref": "#/$defs/time" },
+    "current": { "type": "boolean", "description": "false when the snapshot is older than 5 s or its owner process is gone (set by the reader)" },
+    "exchange": { "enum": ["binance"] },
+    "pair": { "type": "string", "pattern": "^[A-Z0-9]+/[A-Z0-9]+$" },
+    "interval": { "$ref": "#/$defs/interval" },
+    "rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["price_increment", "quantity_increment", "min_order_size", "max_order_size", "min_order_value", "fees", "fetched_at", "age_seconds", "stale"],
+      "properties": {
+        "price_increment": { "$ref": "#/$defs/decimal" },
+        "quantity_increment": { "$ref": "#/$defs/decimal" },
+        "min_order_size": { "$ref": "#/$defs/decimal" },
+        "max_order_size": { "$ref": "#/$defs/decimal" },
+        "min_order_value": { "$ref": "#/$defs/decimal" },
+        "fees": {
+          "type": "object", "additionalProperties": false,
+          "required": ["maker", "taker", "source"],
+          "properties": {
+            "maker": { "$ref": "#/$defs/decimal" },
+            "taker": { "$ref": "#/$defs/decimal" },
+            "source": { "enum": ["exchange default tier"] }
+          }
+        },
+        "fetched_at": { "$ref": "#/$defs/time" },
+        "age_seconds": { "type": "integer", "minimum": 0 },
+        "stale": { "type": "boolean", "description": "rules older than 24 hours" }
+      }
+    },
+    "warm_up": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["complete", "series", "estimate_seconds"],
+      "properties": {
+        "complete": { "type": "boolean" },
+        "series": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["interval", "closed", "remaining"],
+            "properties": {
+              "interval": { "$ref": "#/$defs/interval" },
+              "closed": { "type": "integer", "minimum": 0 },
+              "remaining": { "type": "integer", "minimum": 0, "maximum": 200 }
+            }
+          },
+          "minItems": 1, "maxItems": 2
+        },
+        "estimate_seconds": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] }
+      }
+    },
+    "feed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "attempt", "next_retry_at"],
+      "properties": {
+        "state": { "enum": ["live", "reconnecting_polling", "polling_only"] },
+        "attempt": { "type": "integer", "minimum": 0 },
+        "next_retry_at": { "$ref": "#/$defs/maybeTime" }
+      }
+    },
+    "last_received": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bid_ask", "candles", "volume"],
+      "properties": {
+        "bid_ask": { "$ref": "#/$defs/maybeTime" },
+        "candles": { "$ref": "#/$defs/maybeTime" },
+        "volume": { "$ref": "#/$defs/maybeTime" }
+      }
+    },
+    "book": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["bid", "ask", "spread"],
+          "properties": {
+            "bid": { "$ref": "#/$defs/decimal" },
+            "ask": { "$ref": "#/$defs/decimal" },
+            "spread": { "$ref": "#/$defs/decimal" }
+          }
+        }
+      ]
+    },
+    "volume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["current_candle", "last_24h"],
+      "properties": {
+        "current_candle": { "oneOf": [{ "$ref": "#/$defs/decimal" }, { "type": "null" }] },
+        "last_24h": { "oneOf": [{ "$ref": "#/$defs/decimal" }, { "type": "null" }] }
+      }
+    },
+    "indicators": {
+      "type": "object",
+      "description": "Keyed by interval string; one entry per required series.",
+      "propertyNames": { "$ref": "#/$defs/interval" },
+      "additionalProperties": { "$ref": "#/$defs/indicatorSet" }
+    },
+    "stale": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stale", "reasons"],
+      "properties": {
+        "stale": { "type": "boolean" },
+        "reasons": {
+          "type": "array", "uniqueItems": true,
+          "items": { "enum": ["no data yet", "bid/ask older than 10 seconds", "candle missed", "series gap", "pair not trading normally"] }
+        }
+      }
+    },
+    "clock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["offset_ms", "checked_at", "blocking"],
+      "properties": {
+        "offset_ms": { "oneOf": [{ "type": "integer" }, { "type": "null" }], "description": "null = unknown (blocking)" },
+        "checked_at": { "$ref": "#/$defs/maybeTime" },
+        "blocking": { "type": "boolean" }
+      }
+    },
+    "entries_blocked": { "type": "boolean" },
+    "blocking_reasons": {
+      "type": "array",
+      "items": { "enum": ["data stale", "clock offset beyond tolerance", "clock offset unknown", "insufficient history"] }
+    }
+  }
+}
