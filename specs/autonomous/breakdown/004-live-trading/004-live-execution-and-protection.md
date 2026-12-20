@@ -1,0 +1,17 @@
+# 004-live-trading / 004 — Live execution with exchange-resting protection
+
+**Source:** [03 § FR-6 Order execution and position management](../../agentic-crypto-trader/03-functional-requirements.md#fr-6-order-execution-and-position-management), [12 § RP-3 Protective stop](../../agentic-crypto-trader/12-risk-policy-and-guardrails.md#rp-3-protective-stop), [12 § RP-10 Execution quality](../../agentic-crypto-trader/12-risk-policy-and-guardrails.md#rp-10-execution-quality), [08 § EC-3 Orders and positions](../../agentic-crypto-trader/08-edge-cases-and-error-handling.md#ec-3-orders-and-positions), [06 § NFR-4 Reliability and availability](../../agentic-crypto-trader/06-non-functional-requirements.md#nfr-4-reliability-and-availability), [06 § NFR-1 Performance](../../agentic-crypto-trader/06-non-functional-requirements.md#nfr-1-performance), [07 § 5. Trust boundaries](../../agentic-crypto-trader/07-architecture-overview.md#5-trust-boundaries)
+
+**Prerequisites:** 004-live-trading/003-account-coordinator.
+
+## Prompt
+
+> Passed actions in live mode now become real Binance orders, and every open position is protected by a stop resting on the exchange itself — so the position stays protected even if the product, the machine, or the network goes down.
+>
+> The Executor is the only part that holds the exchange credential and sends trading requests, and only for an action carrying a Policy Engine pass bound to that action and cycle. Every order is conformed to the pair's increments and minimums before submission, carries a unique client-generated identifier, and is tagged to its Instance. State is persisted before and after every request. After any entry fill, including a partial one, a stop for the full filled quantity is placed on the exchange within 5 seconds and confirmed resting within the 60-second placement window; if it cannot be confirmed after retries, the filled quantity is sold at market, the Instance halts, and an Action-required alert is raised. The stop quantity always equals the position. Market-type entries are allowed only when estimated slippage from the visible book is within 0.1%; otherwise a limit price is used; three consecutive entries with slippage above 0.3% halt entries. Exits triggered by protection or kill use the fastest order type. An Instance manages only orders and positions it created and never touches anything else in the account. Timeouts are resolved by querying the order before any further action. Rejections for increments or minimums refresh trading rules, conform, and retry once. Insufficient balance on entry abandons the entry, halts entries, and reports the shortfall. A stop cancelled outside the product is replaced immediately. Pair suspension halts the Instance and exits are attempted when trading resumes; a redenomination halts for manual resolution. Fees charged in another asset are converted to quote currency at fill time for reporting.
+>
+> Acceptance scenarios: when an entry fills and the stop request is rejected twice, the position is sold at market within the window and the Instance halts with an alert; when the Operator cancels the Instance's stop on the exchange website, it is replaced and an alert raised; when a stop triggers while a partial exit is being placed, nothing is oversold.
+
+## Scope boundary
+
+Periodic reconciliation with the account is 004-live-trading/005-reconciliation; the live start gate is 004-live-trading/006-live-start-gate.
