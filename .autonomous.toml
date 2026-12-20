@@ -1,0 +1,33 @@
+version = 1
+
+# The constitution requires mise, driven by the committed mise.toml, as the only toolchain
+# manager (.specify/memory/constitution.md, "Technology Stack and Toolchain" and
+# "Development Workflow and Quality Gates").
+[[image.manager]]
+name = "mise"
+install = ["curl -fsSL https://mise.run | MISE_INSTALL_PATH=/opt/mise/bin/mise sh"]
+run = ["mise install"]
+files = ["mise.toml"]
+path = ["/opt/mise/bin", "/opt/mise/shims"]
+env = { MISE_DATA_DIR = "/opt/mise", RUSTUP_HOME = "/opt/rustup", CARGO_HOME = "/opt/cargo" }
+
+# Cargo cache (registry, git checkouts, installed binaries), persisted as the constitution asks.
+[[volume]]
+name = "cargo-home"
+# CARGO_HOME is set by the mise manager's env above.
+path = "/opt/cargo"
+path_dirs = ["/opt/cargo/bin"]
+
+# Build output (`target/`), persisted as the constitution asks.
+[[volume]]
+name = "cargo-target"
+path = "/opt/cargo-target"
+env = { CARGO_TARGET_DIR = "/opt/cargo-target" }
+
+[run]
+plan_stack = [
+  "Rust 1.100.1 (stable, edition 2024)",
+  "Cargo workspace with a single static binary target",
+  "rustls (pure-Rust TLS, no system OpenSSL)",
+  "mise tasks for fmt, clippy, cargo-nextest, cargo-deny",
+]
