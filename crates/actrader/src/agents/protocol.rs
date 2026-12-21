@@ -658,6 +658,20 @@ async fn decide(
             };
             return finish_with(end, ledger, disagreement, vec![], vec![], discrepancies);
         }
+        StrategistDecision::Entry(_) if snapshot.entries_barred().is_some() => {
+            // An event cycle, or a Halted one with a position, may only manage the position.
+            let reason = snapshot
+                .entries_barred()
+                .unwrap_or(NoActionReason::EntryNotPermittedInEventCycle);
+            let detail = match reason {
+                NoActionReason::EntryNotPermittedWhileHalted => {
+                    "entries not permitted while halted"
+                }
+                _ => "entries not permitted in an event cycle",
+            };
+            let end = no_action(reason, detail);
+            return finish_with(end, ledger, disagreement, vec![], vec![], discrepancies);
+        }
         StrategistDecision::Entry(_) if snapshot.position_open() => {
             // An entry while a position is open is invalid in this version (FR-021).
             let end = no_action(

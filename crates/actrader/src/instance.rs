@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::audit;
-use crate::audit::cycle::{AuditHead, CycleRunner, CycleTask, SharedAudit};
+use crate::audit::cycle::{AuditHead, CycleRunner, CycleTask, EventStart, SharedAudit};
 use crate::audit::oplog::Oplog;
 use crate::audit::trail::TrailError;
 use crate::clock::Clock;
@@ -23,6 +23,8 @@ use crate::domain::pair::Pair;
 use crate::domain::state::InstanceState;
 use crate::error::AppError;
 use crate::exchange::ExchangeAdapter;
+use crate::execution::task::{CycleTrigger, ExecutionHandle, HaltFn};
+use crate::execution::{ExecutionConfig, FaultPlan};
 use crate::ids::IdGenerator;
 use crate::market::driver::{DriverConfig, MarketDriver, SharedMarket, Stage, StartError};
 use crate::market::matching::close_matches;
@@ -118,6 +120,8 @@ pub struct Started {
     market: MarketDriver,
     /// Writes one Decision Record per closed candle; aborted on stop, which releases the trail.
     cycle: Option<CycleTask>,
+    /// Owns the paper account and the position; sits between the market and the cycle runner.
+    execution: Option<(ExecutionHandle, JoinHandle<()>)>,
     /// What the dashboard says about the trail.
     audit: SharedAudit,
     /// Compacts old bid/ask observations at start and every 24 hours; aborted on stop.
@@ -215,8 +219,16 @@ impl Started {
             InstanceState::Stopping,
             cause.stopping_reason(),
         )?;
+        // A position stays open as recorded, with its stop and target; it is no longer watched.
+        if let Some((execution, _)) = &self.execution {
+            execution.stop_monitoring().await;
+        }
         self.market.stop().await;
         self.retention.abort();
+        // The task ends once the driver's close channel is gone; it holds the trail until then.
+        if let Some((_, task)) = self.execution {
+            let _ = task.await;
+        }
         if let Some(cycle) = self.cycle {
             cycle.finish().await;
         }
@@ -334,16 +346,21 @@ fn halt(owned: &OwnedInstance, oplog: &Oplog, error: &TrailError) {
     oplog.scope(|| {
         tracing::error!(%cause, %path, "instance halted: audit trail could not be written");
     });
+    halt_with_reason(owned, oplog, &reason);
+}
+
+/// [`halt`] for a reason already worded, such as the execution task's.
+fn halt_with_reason(owned: &OwnedInstance, oplog: &Oplog, reason: &str) {
     eprint!(
         "{}",
-        AppError::instance_halted(&reason_what(&reason)).render()
+        AppError::instance_halted(&reason_what(reason)).render()
     );
     let from = owned.snapshot().state;
-    let moved = match owned.persist_transition(InstanceState::Halted, &reason) {
+    let moved = match owned.persist_transition(InstanceState::Halted, reason) {
         Ok(()) => true,
         Err(persist) => {
             eprint!("{}", persist.render());
-            match owned.publish_transition(InstanceState::Halted, &reason) {
+            match owned.publish_transition(InstanceState::Halted, reason) {
                 Ok(()) => true,
                 Err(illegal) => {
                     // Already stopping or gone: the stop in progress is the outcome.
@@ -354,7 +371,7 @@ fn halt(owned: &OwnedInstance, oplog: &Oplog, error: &TrailError) {
         }
     };
     if moved {
-        log_transition(oplog, from, InstanceState::Halted, &reason);
+        log_transition(oplog, from, InstanceState::Halted, reason);
     }
 }
 
@@ -477,27 +494,35 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             driver_config.load_timeout = deps.market_load_timeout;
             driver_config.sink = Some(sink);
             driver_config.dispatch = Some(oplog.dispatch());
-            let (closes, closed) = tokio::sync::mpsc::unbounded_channel();
+            // Closes and ticks go to the execution task, which forwards closes to the cycle runner.
+            let (closes, closes_in) = tokio::sync::mpsc::unbounded_channel();
             driver_config.closes = Some(closes);
+            let (ticks, ticks_in) = tokio::sync::mpsc::channel(TICK_BUFFER);
+            driver_config.ticks = Some(ticks);
             let market_dir = deps.paths.market_store_dir(&owned.snapshot().id);
             driver_config.market_store =
                 Some(audit::market_store::MarketStore::open(&market_dir).shared());
             let interval = config.interval.value;
-            let market =
-                match MarketDriver::start(exchange, Arc::clone(&deps.clock), driver_config).await {
-                    Ok(market) => market,
-                    Err(failure) => {
-                        let reason = load_failure_reason(&failure);
-                        let _ = shutdown.send(());
-                        let _ = server.await;
-                        transition(&owned, &oplog, InstanceState::Failed, &reason)?;
-                        return Err(AppError::runtime(
-                            reason,
-                            "the Instance was recorded as Failed; nothing is running",
-                            "wait a minute and start again",
-                        ));
-                    }
-                };
+            let market = match MarketDriver::start(
+                Arc::clone(&exchange),
+                Arc::clone(&deps.clock),
+                driver_config,
+            )
+            .await
+            {
+                Ok(market) => market,
+                Err(failure) => {
+                    let reason = load_failure_reason(&failure);
+                    let _ = shutdown.send(());
+                    let _ = server.await;
+                    transition(&owned, &oplog, InstanceState::Failed, &reason)?;
+                    return Err(AppError::runtime(
+                        reason,
+                        "the Instance was recorded as Failed; nothing is running",
+                        "wait a minute and start again",
+                    ));
+                }
+            };
             let signals = register_signals();
             if let Some(pause) = deps.startup_pause {
                 tokio::time::sleep(pause).await;
@@ -526,9 +551,59 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             };
             let halting = Arc::clone(&owned);
             let halting_log = oplog.clone();
-            let cycle = Some(CycleTask::spawn(runner, closed, move |error| {
-                halt(&halting, &halting_log, error);
-            }));
+            let (cycle_out, mut cycle_in) = tokio::sync::mpsc::unbounded_channel::<CycleTrigger>();
+            let (closed_out, closed) = tokio::sync::mpsc::unbounded_channel();
+            let (events_out, events_in) = tokio::sync::mpsc::unbounded_channel();
+            // The cycle runner takes scheduled closes and event moves from the task, one cycle at
+            // a time (feature 006, FR-023).
+            tokio::spawn(async move {
+                while let Some(trigger) = cycle_in.recv().await {
+                    let sent = match trigger {
+                        CycleTrigger::Scheduled(close) => closed_out.send(*close).is_ok(),
+                        CycleTrigger::Event { bid, reference, at } => {
+                            events_out.send(EventStart { bid, reference, at }).is_ok()
+                        }
+                    };
+                    if !sent {
+                        break;
+                    }
+                }
+            });
+            let execution_config = ExecutionConfig {
+                pair: config.pair.value.clone(),
+                interval: config.interval.value,
+                allocation: config.allocation.value.get(),
+                slippage: config.slippage.value,
+                event_move: config.event_move.value,
+            };
+            let halt_for_execution = Arc::clone(&owned);
+            let halt_log_for_execution = oplog.clone();
+            let on_execution_halt: HaltFn = Arc::new(move |reason: &str| {
+                halt_with_reason(&halt_for_execution, &halt_log_for_execution, reason);
+            });
+            let execution = crate::execution::task::spawn(
+                execution_config,
+                owned.snapshot().id,
+                runner.shared_trail(),
+                Arc::new(std::sync::Mutex::new(runner.risk_state().clone())),
+                Arc::clone(&exchange),
+                Arc::clone(&deps.clock),
+                Arc::clone(&deps.ids),
+                FaultPlan::none(),
+                on_execution_halt,
+                ticks_in,
+                closes_in,
+                cycle_out,
+            );
+            // Approved entries go from the cycle runner to the Executor (feature 006, US1).
+            let runner = runner.with_execution(execution.0.clone());
+            let execution = Some(execution);
+            let cycle = Some(CycleTask::spawn_with_events(
+                runner,
+                closed,
+                events_in,
+                move |error| halt(&halting, &halting_log, error),
+            ));
             let retention = spawn_retention(market_dir, interval, Arc::clone(&deps.clock), &oplog);
             Ok(Started {
                 owned,
@@ -537,6 +612,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 server,
                 market,
                 cycle,
+                execution,
                 audit: audit_head,
                 retention,
                 oplog,
@@ -554,6 +630,9 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
         }
     }
 }
+
+/// Ticks the market driver may queue for the execution task before it waits.
+const TICK_BUFFER: usize = 1024;
 
 /// How often old bid/ask observations are compacted while the Instance runs (FR-032).
 pub const COMPACTION_EVERY: Duration = Duration::from_secs(24 * 60 * 60);

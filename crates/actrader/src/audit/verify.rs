@@ -5,6 +5,7 @@
 //! memory. The first finding stops the check. Nothing here creates, truncates or write-locks a
 //! file (FR-016).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
@@ -14,6 +15,7 @@ use serde::Serialize;
 use super::checkpoint::{Checkpoint, CheckpointError};
 use super::envelope::{EntryKind, GENESIS_PREV};
 use super::formats::{self, DecodeError};
+use super::record::{ExecutionEvent, OrderOperation, OrderStatus};
 use crate::error::VerifyFailure;
 use crate::ids::InstanceId;
 
@@ -159,6 +161,74 @@ impl VerificationReport {
     }
 }
 
+/// Where an order stands, as far as the `execution` entries seen so far say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// `order_request(place)` seen.
+    Requested,
+    /// `order_update(open)` seen.
+    Open,
+    /// `order_update(unknown)` seen: the outcome could not be recorded.
+    Unknown,
+    /// `filled`, `cancelled` or `rejected` seen.
+    Terminal,
+}
+
+/// Per-order ordering rule of contracts/trail-entries-v4.md: `order_request` < `order_update(open)`
+/// < `fill`* < `order_update(filled|cancelled)`, a rejected order never opens, and nothing follows
+/// a final status. Kept per client id while the trail streams past.
+#[derive(Default)]
+struct OrderOrdering {
+    orders: HashMap<String, (Stage, u32)>,
+}
+
+impl OrderOrdering {
+    /// `false` when `event` breaks the ordering.
+    fn accept(&mut self, event: &ExecutionEvent) -> bool {
+        match event {
+            ExecutionEvent::OrderRequest(request) => {
+                let id = &request.order.client_id;
+                match request.operation {
+                    OrderOperation::Place => self
+                        .orders
+                        .insert(id.clone(), (Stage::Requested, 0))
+                        .is_none(),
+                    OrderOperation::Cancel | OrderOperation::Replace => self
+                        .orders
+                        .get(id)
+                        .is_some_and(|(stage, _)| *stage != Stage::Terminal),
+                }
+            }
+            ExecutionEvent::OrderUpdate(update) => {
+                let Some((stage, fills)) = self.orders.get_mut(&update.client_id) else {
+                    return false;
+                };
+                let next = match (update.status, *stage) {
+                    (OrderStatus::Open, Stage::Requested | Stage::Unknown) => Stage::Open,
+                    (OrderStatus::PartiallyFilled, Stage::Open) if *fills > 0 => Stage::Open,
+                    (OrderStatus::Filled, Stage::Open | Stage::Unknown) if *fills > 0 => {
+                        Stage::Terminal
+                    }
+                    (OrderStatus::Cancelled, Stage::Open | Stage::Unknown) => Stage::Terminal,
+                    (OrderStatus::Rejected, Stage::Requested | Stage::Unknown) => Stage::Terminal,
+                    (OrderStatus::Unknown, Stage::Requested | Stage::Open) => Stage::Unknown,
+                    _ => return false,
+                };
+                *stage = next;
+                true
+            }
+            ExecutionEvent::Fill(fill) => match self.orders.get_mut(&fill.fill.client_id) {
+                Some((Stage::Open | Stage::Unknown, fills)) => {
+                    *fills += 1;
+                    true
+                }
+                _ => false,
+            },
+            _ => true,
+        }
+    }
+}
+
 /// Whether another process holds the trail's writer lock: an unterminated last line is then an
 /// append in progress, not a crash (research A6). Takes and drops a shared lock at once.
 fn writer_is_live(file: &File) -> bool {
@@ -253,6 +323,7 @@ fn run(
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut prev = GENESIS_PREV.to_owned();
     let mut newest_version = 0;
+    let mut ordering = OrderOrdering::default();
     loop {
         buf.clear();
         let read = reader
@@ -316,15 +387,16 @@ fn run(
             )));
         }
         // A trail moves forward through the formats, never back (contracts/trail-entry-v2.md).
-        // A `risk_event` entry is always `v = 1` and may follow a newer decision.
-        if envelope.kind != EntryKind::RiskEvent && envelope.v < newest_version {
+        // A `risk_event` or `execution` entry is always `v = 1` and may follow a newer decision.
+        let versionless = matches!(envelope.kind, EntryKind::RiskEvent | EntryKind::Execution);
+        if !versionless && envelope.v < newest_version {
             return Err(Box::new(Failure::at(
                 FailureKind::OutOfOrderOrInserted,
                 position,
                 identity(),
             )));
         }
-        if envelope.kind != EntryKind::RiskEvent {
+        if !versionless {
             newest_version = envelope.v;
         }
         let facts = formats::decode_entry(&envelope).map_err(|_| {
@@ -338,6 +410,22 @@ fn run(
             Some(facts.record_id.clone()),
             Some(facts.written_at.clone()),
         );
+        if envelope.kind == EntryKind::Execution {
+            let entry = formats::decode_execution(&envelope).map_err(|_| {
+                Box::new(Failure::at(
+                    FailureKind::UnreadableEntry,
+                    position,
+                    known.clone(),
+                ))
+            })?;
+            if !ordering.accept(&entry.event) {
+                return Err(Box::new(Failure::at(
+                    FailureKind::OutOfOrderOrInserted,
+                    position,
+                    known,
+                )));
+            }
+        }
         if let Some((corrects_seq, corrects_record_id)) = &facts.corrects {
             let target = if *corrects_seq < envelope.seq {
                 record_id_at(trail, *corrects_seq).map_err(|e| Box::new(io_failure(trail, &e)))?

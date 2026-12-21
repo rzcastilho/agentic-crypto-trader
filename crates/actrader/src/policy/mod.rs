@@ -501,6 +501,7 @@ mod proptests {
             quantity: Decimal::from(2),
             cost_basis: Decimal::from(200),
             stop_price: Decimal::from(98),
+            ..OpenPosition::default()
         });
         input.health = input::HealthInputs {
             best_bid: Some(Decimal::new(9999, 2)),

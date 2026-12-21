@@ -9,6 +9,7 @@ pub mod dashboard;
 pub mod domain;
 pub mod error;
 pub mod exchange;
+pub mod execution;
 pub mod gateway;
 pub mod ids;
 pub mod instance;

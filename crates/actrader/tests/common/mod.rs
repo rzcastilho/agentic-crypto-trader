@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+pub mod execution;
 pub mod fake_announcements;
 pub mod fake_anthropic;
 pub mod fake_binance;
@@ -32,6 +33,8 @@ pub struct Home {
     ai_url: String,
     /// The credential in the spawned binary's environment; `None` leaves it unset.
     ai_key: Option<String>,
+    /// Extra variables set in the spawned binary's environment.
+    extra_env: Vec<(String, String)>,
 }
 
 impl Home {
@@ -42,7 +45,14 @@ impl Home {
             stream_url: "ws://127.0.0.1:1".to_owned(),
             ai_url: fake_anthropic::shared().url.clone(),
             ai_key: Some(DUMMY_AI_KEY.to_owned()),
+            extra_env: Vec::new(),
         }
+    }
+
+    /// Set one more environment variable for every spawned binary (e.g. `ACTRADER_SLIPPAGE`).
+    pub fn with_env(mut self, name: &str, value: &str) -> Self {
+        self.extra_env.push((name.to_owned(), value.to_owned()));
+        self
     }
 
     /// Point the spawned binary at another model provider address (a scripted stub).
@@ -84,6 +94,11 @@ impl Home {
             Some(key) => cmd.env("ACTRADER_AI_API_KEY", key),
             None => cmd.env_remove("ACTRADER_AI_API_KEY"),
         };
+        cmd.env_remove("ACTRADER_SLIPPAGE")
+            .env_remove("ACTRADER_EVENT_MOVE");
+        for (name, value) in &self.extra_env {
+            cmd.env(name, value);
+        }
         cmd
     }
 

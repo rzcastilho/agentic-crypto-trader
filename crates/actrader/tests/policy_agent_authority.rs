@@ -263,7 +263,7 @@ impl Rig {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
                 (envelope.kind != actrader::audit::envelope::EntryKind::RiskEvent).then(|| {
-                    assert_eq!(envelope.v, 3);
+                    assert_eq!(envelope.v, 4);
                     decode_decision_v3(&envelope).unwrap()
                 })
             })
@@ -344,6 +344,7 @@ fn holding(cost: &str, peak: &str) -> InstanceRiskState {
         quantity: dec("1"),
         cost_basis: dec(cost),
         stop_price: dec("900"),
+        ..OpenPosition::default()
     });
     risk.peak_equity = dec(peak);
     risk

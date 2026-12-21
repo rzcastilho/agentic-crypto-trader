@@ -19,8 +19,9 @@ use super::RECORD_FORMAT_V1;
 use super::checkpoint::Checkpoint;
 use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
 use super::record::{
-    Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, RECORD_FORMAT_V2,
-    RECORD_FORMAT_V3, RecordError, RiskEventEntry,
+    Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
+    EXECUTION_ENVELOPE_VERSION, ExecutionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3,
+    RECORD_FORMAT_V4, RecordError, RiskEventEntry,
 };
 use super::verify::record_id_at;
 use crate::clock::Clock;
@@ -340,6 +341,18 @@ impl TrailWriter {
         self
     }
 
+    /// Route every write through whatever `wrap` builds around the real sink. Tests only: it
+    /// lets a test fail one chosen write.
+    #[must_use]
+    pub fn with_sink_wrapper(
+        mut self,
+        wrap: impl FnOnce(Box<dyn TrailSink>) -> Box<dyn TrailSink>,
+    ) -> Self {
+        let inner = std::mem::replace(&mut self.sink, Box::new(Detached));
+        self.sink = wrap(inner);
+        self
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -391,6 +404,29 @@ impl TrailWriter {
         self.head.last_close = Some(close);
         let receipt = AppendReceipt::from_append(appended.seq);
         Ok((appended, receipt))
+    }
+
+    /// Append one Decision Record of the current format (`v = 4`): the cycle's decision with its
+    /// policy evaluations and the event-cycle fields. The receipt comes back only once the entry
+    /// is durable and the checkpoint is replaced (FR-009).
+    pub fn append_decision_v4(
+        &mut self,
+        record: &DecisionRecordV4,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        let json = record.to_json().map_err(TrailError::Rejected)?;
+        let close = record.base.base.candle_close_time;
+        self.check_decision_order(close, RECORD_FORMAT_V4)?;
+        let appended = self.append_entry(RECORD_FORMAT_V4, EntryKind::Decision, json)?;
+        self.head.last_close = Some(close);
+        let receipt = AppendReceipt::from_append(appended.seq);
+        Ok((appended, receipt))
+    }
+
+    /// Append one `execution` entry (`v = 1`). Durable (and checkpointed) on return; on error
+    /// nothing more is accepted, so the caller does not act on what it failed to record.
+    pub fn append_execution(&mut self, entry: &ExecutionEntry) -> Result<Appended, TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        self.append_entry(EXECUTION_ENVELOPE_VERSION, EntryKind::Execution, json)
     }
 
     /// Append one `risk_event` entry (`v = 1`).
@@ -575,7 +611,12 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         return Err(unreadable("its last entry does not match its hash"));
     }
     let last_close = match envelope.kind {
-        EntryKind::Decision if envelope.v >= 3 => {
+        EntryKind::Decision if envelope.v >= 4 => {
+            DecisionRecordV4::from_json(envelope.entry_bytes())
+                .ok()
+                .map(|r| r.base.base.candle_close_time)
+        }
+        EntryKind::Decision if envelope.v == 3 => {
             DecisionRecordV3::from_json(envelope.entry_bytes())
                 .ok()
                 .map(|r| r.base.candle_close_time)
@@ -588,7 +629,7 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         EntryKind::Decision => serde_json::from_str::<DecisionRecord>(envelope.entry_bytes())
             .ok()
             .map(|r| r.candle_close_time),
-        EntryKind::Correction | EntryKind::RiskEvent => None,
+        EntryKind::Correction | EntryKind::RiskEvent | EntryKind::Execution => None,
     };
     Ok(ChainHead {
         count: envelope.seq,

@@ -4,8 +4,8 @@
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::resolve::{
-    Layer, NOT_STARTED, RawSettings, consistency_errors, load_layers, parse_or_collect, resolve,
-    value_errors,
+    Layer, NOT_STARTED, RawSettings, consistency_errors, load_layers, parse_or_collect,
+    process_environment_layers, resolve, value_errors,
 };
 use crate::config::{ResolvedConfig, Source};
 use crate::domain::interval::Interval;
@@ -41,6 +41,8 @@ pub enum Command {
     Risk(RiskArgs),
     /// Check an Instance's audit trail and report the first sign of tampering
     Verify(VerifyArgs),
+    /// List an Instance's simulated positions with their orders and fills
+    Trades(TradesArgs),
     /// Read the Decision Records of an Instance
     Record {
         #[command(subcommand)]
@@ -77,6 +79,15 @@ pub struct ListArgs {
 pub struct StatusArgs {
     /// Instance identifier, as shown by `actrader list`
     pub id: String,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TradesArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub instance: String,
     /// Print one JSON document instead of text
     #[arg(long)]
     pub json: bool,
@@ -148,6 +159,12 @@ pub struct StartArgs {
     /// Risk limit override as KEY=VALUE; repeatable
     #[arg(long, value_name = "KEY=VALUE")]
     pub limit: Vec<String>,
+    /// Simulated slippage as a percentage, 0% to below 5% (default 0.1%)
+    #[arg(long, value_name = "PCT", allow_hyphen_values = true)]
+    pub slippage: Option<String>,
+    /// Bid move that triggers an event cycle, 1% to 10% (default 3%)
+    #[arg(long, value_name = "PCT", allow_hyphen_values = true)]
+    pub event_move: Option<String>,
     /// Name of a profile in the account's `profiles` directory, layered over `config.toml`
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
@@ -194,7 +211,11 @@ impl StartArgs {
     /// Defaults, then `config.toml`, then the profile, then the command line, validated as a
     /// whole: every problem found is reported, and nothing is created before they are all clear.
     pub fn resolve(&self, paths: &Paths) -> Result<ResolvedConfig, AppError> {
-        let (layers, errors) = load_layers(paths, self.profile.as_deref());
+        let (mut layers, mut errors) = load_layers(paths, self.profile.as_deref());
+        // The environment sits above the files and below the command line.
+        let (env_layers, env_errors) = process_environment_layers();
+        layers.extend(env_layers);
+        errors.extend(env_errors);
         self.resolve_over(layers, errors)
     }
 
@@ -218,6 +239,8 @@ impl StartArgs {
             allocation: self.allocation.clone(),
             port: self.port.clone(),
             limits: self.limit.clone(),
+            slippage: self.slippage.clone(),
+            event_move: self.event_move.clone(),
         };
         let (layer, layer_errors) = raw.parse(&source);
         errors.extend(layer_errors);
@@ -251,6 +274,8 @@ mod tests {
             allocation: None,
             port: None,
             limit: Vec::new(),
+            slippage: None,
+            event_move: None,
             profile: None,
         }
     }

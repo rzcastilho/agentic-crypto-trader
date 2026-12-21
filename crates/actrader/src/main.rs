@@ -82,6 +82,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
             risk(&paths, &store, &args.id, args.json)
         }
         Command::Verify(args) => verify(&args.id, args.json),
+        Command::Trades(args) => trades(&args.instance, args.json),
         Command::Record {
             command: cli::RecordCommand::Show(args),
         } => record_show(&args.instance, args.record_id.as_deref(), args.json),
@@ -127,28 +128,37 @@ fn record_show(instance: &str, record_id: Option<&str>, json: bool) -> Result<()
         }
     };
     let mut found = None;
+    let mut execution = Vec::new();
     for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
         let Ok(envelope) = audit::formats::decode_envelope(line) else {
             continue;
         };
+        if envelope.kind == audit::envelope::EntryKind::Execution {
+            if let Ok(entry) = audit::formats::decode_execution(&envelope) {
+                execution.push(entry);
+            }
+            continue;
+        }
         if envelope.kind != audit::envelope::EntryKind::Decision {
             continue;
         }
-        let Ok(record) = audit::formats::decode_decision_v3(&envelope) else {
+        let Ok(record) = audit::formats::decode_decision_v4(&envelope) else {
             continue;
         };
-        if wanted.is_none_or(|w| w == record.base.record_id) {
+        let wanted_here = wanted.is_none_or(|w| w == record.base.base.record_id);
+        if wanted_here && (wanted.is_none() || found.is_none()) {
             found = Some((envelope.seq, envelope.v, record));
-        }
-        if wanted.is_some() && found.is_some() {
-            break;
         }
     }
     let (seq, format, record) = found.ok_or_else(none_yet)?;
+    let cycle_id = *record.base.base.record_id.as_uuid();
+    execution.retain(|entry| entry.cycle_id == Some(cycle_id));
     let text = if json {
-        output::record_show_json(&id.to_string(), seq, format, &record)
+        output::record_show_json(&id.to_string(), seq, format, &record.base)
     } else {
-        output::record_show_text(&id.to_string(), seq, format, &record)
+        let mut text = output::record_show_text(&id.to_string(), seq, format, &record.base);
+        text.push_str(&output::record_show_v4_text(&record, &execution));
+        text
     };
     print_stdout(&text);
     Ok(())
@@ -200,22 +210,78 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
                 .collect()
         })
         .unwrap_or_default();
+    // The simulated account is read from its sidecar; the trail stays the source of truth.
+    let bid = market
+        .as_ref()
+        .and_then(|view| view.book.as_ref())
+        .map(|book| book.bid);
+    let paper = output::PaperView::read(&paths.records_dir(&record.id), bid, record.state);
     print_stdout(&if json {
-        output::status_json_halts(
-            &record,
-            market.as_ref(),
-            audit.as_ref(),
-            Some(&credential),
-            &halts,
+        output::with_paper_json(
+            &output::status_json_halts(
+                &record,
+                market.as_ref(),
+                audit.as_ref(),
+                Some(&credential),
+                &halts,
+            ),
+            paper.as_ref(),
         )
     } else {
-        output::status_text_halts(
+        output::status_text_paper(
             &record,
             market.as_ref(),
             audit.as_ref(),
             Some(&credential),
             &halts,
+            paper.as_ref(),
         )
+    });
+    Ok(())
+}
+
+/// `trades`: read-only, any lifecycle state; rebuilt from the audit trail (contracts/cli.md). A
+/// trail that does not verify is still shown, with a warning on stderr.
+fn trades(instance: &str, json: bool) -> Result<(), AppError> {
+    let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+    let unknown = || {
+        AppError::runtime(
+            format!("no Instance \"{instance}\""),
+            "nothing read",
+            "run actrader list",
+        )
+    };
+    let id = instance
+        .parse::<actrader::ids::InstanceId>()
+        .map_err(|_| unknown())?;
+    if !paths.record_file(&id).is_file() {
+        return Err(unknown());
+    }
+    let trail = paths.trail_file(&id);
+    let folded = audit::trades::fold_trail(&trail).map_err(|e| {
+        AppError::runtime(
+            format!("cannot read {}: {e}", trail.display()),
+            "nothing was changed",
+            "check the file and that you own the state directory",
+        )
+    })?;
+    if trail.is_file() {
+        let report = audit::verify::verify(&id, &trail, &paths.checkpoint_file(&id), None);
+        if !report.passed() {
+            let at = report
+                .failure
+                .as_ref()
+                .and_then(|f| f.position)
+                .map_or_else(String::new, |p| format!(" at entry {p}"));
+            eprintln!(
+                "warning: the audit trail of {id} does not verify{at}; run `actrader verify {id}`"
+            );
+        }
+    }
+    print_stdout(&if json {
+        output::trades_json(&id.to_string(), &folded)
+    } else {
+        output::trades_text(&folded)
     });
     Ok(())
 }
@@ -387,12 +453,25 @@ fn resume(paths: &Paths, store: &Store, args: &cli::ResumeArgs) -> Result<(), Ap
 fn stop(store: &Store, id: &str) -> Result<(), AppError> {
     let id = cli::parse_id(id)?;
     let line = match store.stop(&id, STOP_TIMEOUT)? {
-        StopOutcome::Stopped(r) => output::stop_line(&r),
+        StopOutcome::Stopped(r) => stop_line_of(&r),
         StopOutcome::AlreadyStopped(r) => output::already_stopped_line(&r),
         StopOutcome::NotRunning(r) => output::not_running_line(&r),
     };
     print_stdout(&line);
     Ok(())
+}
+
+/// The line for an Instance that just stopped: it names a simulated position left open.
+fn stop_line_of(record: &actrader::store::Record) -> String {
+    let paper = Paths::resolve(std::env::var_os("ACTRADER_HOME"))
+        .ok()
+        .and_then(|paths| {
+            output::PaperView::read(&paths.records_dir(&record.id), None, record.state)
+        });
+    match paper {
+        Some(paper) => output::stop_line_with_position(record, &paper),
+        None => output::stop_line(record),
+    }
 }
 
 /// The bound on loading the market at start: 60 seconds unless a test shortens it.
@@ -447,6 +526,6 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
     }
     let cause = started.wait_for_stop().await;
     let record = started.stop(cause).await?;
-    print_stdout(&output::stop_line(&record));
+    print_stdout(&stop_line_of(&record));
     Ok(())
 }

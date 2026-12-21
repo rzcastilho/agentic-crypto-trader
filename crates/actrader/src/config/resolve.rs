@@ -6,6 +6,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use super::ai::AiLayer;
+use super::execution::{self, ExecKey};
 use super::file;
 use super::limits::{self, LimitKey, LimitValue, Syntax};
 use super::{
@@ -156,6 +157,12 @@ pub fn resolve(pair: Pair, interval: Interval, layers: &[Layer]) -> ResolvedConf
         if let Some(v) = s.port {
             config.port = Some(stamp(v, &layer.source));
         }
+        if let Some(v) = s.slippage {
+            config.slippage = stamp(v, &layer.source);
+        }
+        if let Some(v) = s.event_move {
+            config.event_move = stamp(v, &layer.source);
+        }
         for (&key, &value) in &s.limits {
             config.limits[key as usize] = stamp(value, &layer.source);
         }
@@ -193,6 +200,8 @@ pub struct RawSettings {
     pub allocation: Option<String>,
     pub port: Option<String>,
     pub limits: Vec<String>,
+    pub slippage: Option<String>,
+    pub event_move: Option<String>,
 }
 
 impl RawSettings {
@@ -222,9 +231,68 @@ impl RawSettings {
                     .filter_map(|arg| parse_limit_arg(arg, source, &mut errors))
                     .collect(),
                 ai: AiLayer::default(),
+                slippage: self
+                    .slippage
+                    .as_deref()
+                    .and_then(|t| parse_exec_param(ExecKey::Slippage, t, source, &mut errors)),
+                event_move: self
+                    .event_move
+                    .as_deref()
+                    .and_then(|t| parse_exec_param(ExecKey::EventMove, t, source, &mut errors)),
             };
         (layer, errors)
     }
+}
+
+/// A percentage for `slippage` or `event_move`, as a fraction; the problem is collected.
+fn parse_exec_param(
+    key: ExecKey,
+    text: &str,
+    source: &Source,
+    errors: &mut Vec<AppError>,
+) -> Option<rust_decimal::Decimal> {
+    match execution::parse_percent(key, text) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            errors.push(refuse(key.key(), source, e));
+            None
+        }
+    }
+}
+
+/// The environment layers (`ACTRADER_SLIPPAGE`, `ACTRADER_EVENT_MOVE`), lowest precedence first,
+/// to sit above the files and below the command line. `get` reads one variable; an unset or
+/// empty variable sets nothing.
+pub fn environment_layers(get: impl Fn(&str) -> Option<String>) -> (Vec<Layer>, Vec<AppError>) {
+    let mut layers = Vec::new();
+    let mut errors = Vec::new();
+    for key in ExecKey::ALL {
+        let var = key.env_var();
+        let Some(text) = get(var).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let source = Source::Environment {
+            var: var.to_owned(),
+        };
+        let mut layer = SettingsLayer::default();
+        let value = parse_exec_param(key, &text, &source, &mut errors);
+        match key {
+            ExecKey::Slippage => layer.slippage = value,
+            ExecKey::EventMove => layer.event_move = value,
+        }
+        layers.push(Layer::new(source, layer));
+    }
+    (layers, errors)
+}
+
+/// [`environment_layers`] over the process environment.
+pub fn process_environment_layers() -> (Vec<Layer>, Vec<AppError>) {
+    environment_layers(|name| {
+        std::env::var_os(name).map(|v| {
+            v.into_string()
+                .unwrap_or_else(|v| v.to_string_lossy().into_owned())
+        })
+    })
 }
 
 /// `KEY=VALUE` from `--limit`; later repeats of a key win when collected into the layer's map.
@@ -289,6 +357,14 @@ pub fn value_errors(config: &ResolvedConfig) -> Vec<AppError> {
         let limit = config.limit(key);
         if let Err(e) = limits::check_bounds(key, limit.value) {
             errors.push(refuse(key.spec().label, &limit.source, e));
+        }
+    }
+    for (key, param) in [
+        (ExecKey::Slippage, &config.slippage),
+        (ExecKey::EventMove, &config.event_move),
+    ] {
+        if let Err(e) = execution::check_bounds(key, param.value) {
+            errors.push(refuse(key.key(), &param.source, e));
         }
     }
     errors
@@ -561,6 +637,7 @@ mod tests {
             allocation: Some("250.5".into()),
             port: Some("5050".into()),
             limits: vec!["risk_per_trade=0.5%".into(), "entries_per_day=6".into()],
+            ..raw()
         };
         let (layer, errors) = r.parse(&Source::CommandLine);
         assert!(errors.is_empty(), "{}", render_all(&errors));

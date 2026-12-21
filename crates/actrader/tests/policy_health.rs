@@ -351,6 +351,7 @@ fn the_health_rules_never_reject_an_exit() {
                 quantity: dec("2"),
                 cost_basis: dec("200"),
                 stop_price: dec("98"),
+                ..OpenPosition::default()
             });
         })
         .build();

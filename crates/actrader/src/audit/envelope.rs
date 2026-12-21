@@ -19,6 +19,8 @@ pub enum EntryKind {
     Correction,
     #[serde(rename = "risk_event")]
     RiskEvent,
+    /// A paper-execution event (feature 006); always envelope `v = 1`.
+    Execution,
 }
 
 impl EntryKind {
@@ -27,6 +29,7 @@ impl EntryKind {
             Self::Decision => "decision",
             Self::Correction => "correction",
             Self::RiskEvent => "risk_event",
+            Self::Execution => "execution",
         }
     }
 }

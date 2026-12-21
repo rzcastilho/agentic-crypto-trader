@@ -102,6 +102,29 @@ pub fn stop_line(record: &Record) -> String {
     )
 }
 
+/// The line `stop` adds when a simulated position stays open: as recorded, with its stop and
+/// target, and no longer monitored (spec Clarification).
+pub fn open_position_line(paper: &PaperView) -> Option<String> {
+    let position = paper.position.as_ref().filter(|p| p.is_open())?;
+    Some(format!(
+        "The simulated position ({} {}, stop {:.2}) remains open and is no longer monitored.\n",
+        position.quantity.normalize(),
+        paper.account.base_asset,
+        position.stop_price
+    ))
+}
+
+/// The line printed when an Instance finishes stopping while a simulated position is open.
+pub fn stop_line_with_position(record: &Record, paper: &PaperView) -> String {
+    match open_position_line(paper) {
+        Some(line) => format!(
+            "Instance {} is {} ({}).\n{line}",
+            record.id, record.state, record.state_reason
+        ),
+        None => stop_line(record),
+    }
+}
+
 /// The line printed when `stop` finds the Instance already Stopped.
 pub fn already_stopped_line(record: &Record) -> String {
     format!("Instance {} is already stopped.\n", record.id)
@@ -481,6 +504,19 @@ pub fn status_text_halts(
     credential: Option<&AiCredentialStatus>,
     halts: &[HaltView],
 ) -> String {
+    status_text_paper(record, market, audit, credential, halts, None)
+}
+
+/// `status` for people, with the simulated account's block between the market and the audit
+/// sections when the Instance has one (feature 006, contracts/cli.md).
+pub fn status_text_paper(
+    record: &Record,
+    market: Option<&MarketView>,
+    audit: Option<&AuditSummary>,
+    credential: Option<&AiCredentialStatus>,
+    halts: &[HaltView],
+    paper: Option<&PaperView>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Instance {}", record.id);
     let _ = writeln!(
@@ -502,6 +538,9 @@ pub fn status_text_halts(
     }
     if let Some(view) = market {
         out.push_str(&market_section(view));
+    }
+    if let Some(paper) = paper {
+        out.push_str(&paper_block(paper));
     }
     if let Some(audit) = audit {
         out.push_str(&audit_section(audit));
@@ -1049,6 +1088,74 @@ fn units(report_usage: Option<&crate::gateway::usage::ModelUsage>) -> String {
     }
 }
 
+/// The format 4 part of `record show` (contracts/cli.md): what triggered the cycle, which
+/// outcomes it allowed, why it was discarded, and what the Executor did with it, joined from the
+/// `execution` entries that carry the record's cycle id.
+pub fn record_show_v4_text(
+    stored: &crate::audit::record::DecisionRecordV4,
+    execution: &[crate::audit::execution_entry::ExecutionEntry],
+) -> String {
+    use crate::audit::execution_entry::{
+        ExecutionEvent, OrderOperation, OrderPurpose, OrderStatus,
+    };
+    use crate::audit::record::{AllowedOutcomes, Trigger};
+    let mut out = String::from("\n");
+    let trigger = match (stored.base.base.trigger, stored.event_reference_bid) {
+        (Trigger::Event, Some(bid)) => format!("event (reference bid {})", bid.normalize()),
+        (Trigger::Event, None) => "event".to_owned(),
+        (Trigger::Scheduled, _) => "scheduled".to_owned(),
+    };
+    let _ = writeln!(out, "Trigger:    {trigger}");
+    let allowed = match stored.allowed_outcomes {
+        AllowedOutcomes::All => "all",
+        AllowedOutcomes::PositionActionsOnly => "position actions only",
+    };
+    let _ = writeln!(out, "Allowed:    {allowed}");
+    if let Some(discard) = &stored.discard {
+        let figures = match (discard.requested, discard.held) {
+            (Some(r), Some(h)) => format!(" (requested {}, held {})", r.normalize(), h.normalize()),
+            (None, Some(h)) => format!(" (held {})", h.normalize()),
+            (Some(r), None) => format!(" (requested {})", r.normalize()),
+            (None, None) => String::new(),
+        };
+        let _ = writeln!(out, "Discarded:  {}{figures}", discard.reason);
+    }
+    let mut lines = Vec::new();
+    for entry in execution {
+        match &entry.event {
+            ExecutionEvent::OrderRequest(request)
+                if request.operation == OrderOperation::Place
+                    && request.order.purpose == OrderPurpose::Entry =>
+            {
+                lines.push(format!("order created {}", request.order.client_id));
+            }
+            ExecutionEvent::OrderUpdate(update)
+                if update.status == OrderStatus::Cancelled
+                    && update
+                        .reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("not filled")) =>
+            {
+                lines.push("entry not filled".to_owned());
+            }
+            ExecutionEvent::ActionRefused(refused) => {
+                lines.push(format!("refused ({})", refused.reason));
+            }
+            ExecutionEvent::ActionDiscarded(dropped) => {
+                lines.push(format!("discarded at execution ({})", dropped.reason));
+            }
+            _ => {}
+        }
+    }
+    if !lines.is_empty() {
+        out.push_str("Execution\n");
+        for line in lines {
+            let _ = writeln!(out, "  {}", escape_controls(&line));
+        }
+    }
+    out
+}
+
 /// The record as the Operator reads it (no colour; local times with the zone named).
 pub fn record_show_text(
     instance_id: &str,
@@ -1500,6 +1607,414 @@ fn truncation_text(truncation: &serde_json::Value) -> String {
     }
 }
 
+// ---- paper account and trades (feature 006, contracts/cli.md) -------------------------------
+
+/// What `status` shows of the simulated account, read from `paper_account.json`.
+pub struct PaperView {
+    pub account: crate::execution::PaperAccount,
+    pub position: Option<crate::execution::Position>,
+    pub open_orders: Vec<crate::execution::Order>,
+    pub last_event_cycle_at: Option<time::OffsetDateTime>,
+    pub unprotected_reason: Option<String>,
+    /// `quantity × (bid − average entry)` at the last published book; `None` without one.
+    pub unrealized: Option<rust_decimal::Decimal>,
+    /// How the Instance is watching the position.
+    pub monitoring: String,
+}
+
+impl PaperView {
+    /// `None` when the Instance has no sidecar or it cannot be read.
+    pub fn read(
+        records_dir: &std::path::Path,
+        bid: Option<rust_decimal::Decimal>,
+        state: InstanceState,
+    ) -> Option<Self> {
+        let file = crate::audit::paper_account_file::read(records_dir)
+            .ok()
+            .flatten()?;
+        let account = serde_json::from_value(file.account).ok()?;
+        let position: Option<crate::execution::Position> = match file.position {
+            Some(value) => Some(serde_json::from_value(value).ok()?),
+            None => None,
+        };
+        let open_orders = file
+            .open_orders
+            .into_iter()
+            .filter_map(|value| serde_json::from_value(value).ok())
+            .collect();
+        let position = position.filter(crate::execution::Position::is_open);
+        let unrealized = position
+            .as_ref()
+            .zip(bid)
+            .map(|(p, bid)| p.quantity * (bid - p.average_entry));
+        let monitoring = if state.is_terminal() || !file.monitored {
+            if position.is_some() {
+                "not monitored — Instance stopped; the simulated position remains open as recorded"
+            } else {
+                "not running"
+            }
+        } else {
+            "active"
+        };
+        Some(Self {
+            account,
+            position,
+            open_orders,
+            last_event_cycle_at: file.last_event_cycle_at,
+            unprotected_reason: file.unprotected_reason,
+            unrealized,
+            monitoring: monitoring.to_owned(),
+        })
+    }
+
+    /// What the live stop order still covers.
+    fn stop_cover(&self) -> rust_decimal::Decimal {
+        self.open_orders
+            .iter()
+            .filter(|o| o.purpose == crate::execution::OrderPurpose::ProtectiveStop)
+            .map(crate::execution::Order::remaining)
+            .sum()
+    }
+}
+
+fn signed(value: rust_decimal::Decimal) -> String {
+    let text = money(value);
+    if value.is_sign_negative() || value.is_zero() {
+        text
+    } else {
+        format!("+{text}")
+    }
+}
+
+/// The block appended to `status`: the simulated account and its position.
+pub fn paper_block(paper: &PaperView) -> String {
+    let quote = &paper.account.quote_asset;
+    let base = &paper.account.base_asset;
+    let mut out =
+        String::from("Paper account (simulated — internal simulator, no exchange orders)\n");
+    let _ = writeln!(
+        out,
+        "  Cash            {} {quote} free, {} {quote} reserved",
+        money(paper.account.cash_free),
+        paper.account.cash_reserved.normalize()
+    );
+    match &paper.position {
+        Some(p) => {
+            let _ = writeln!(
+                out,
+                "  Position        open — {} {base} @ {} avg entry",
+                p.quantity.normalize(),
+                p.average_entry.round_dp(8).normalize()
+            );
+            let target = p
+                .target_price
+                .map_or_else(|| "none".to_owned(), |t| t.to_string());
+            let _ = writeln!(
+                out,
+                "  Stop / target   {} / {target}   (stop covers {})",
+                p.stop_price,
+                paper.stop_cover().normalize()
+            );
+            if let Some(reason) = &paper.unprotected_reason {
+                let _ = writeln!(
+                    out,
+                    "  Protection      UNPROTECTED — {reason}; action required: restore audit-trail writes, then review the open position"
+                );
+            }
+            let unrealized = paper.unrealized.map_or_else(
+                || "unknown (no book)".to_owned(),
+                |u| format!("{} {quote}", signed(u)),
+            );
+            let _ = writeln!(out, "  Unrealized      {unrealized}");
+        }
+        None => {
+            let _ = writeln!(out, "  Position        none");
+        }
+    }
+    let purposes: Vec<&str> = paper
+        .open_orders
+        .iter()
+        .map(|o| o.purpose.as_str())
+        .collect();
+    let _ = writeln!(
+        out,
+        "  Open orders     {}{}",
+        purposes.len(),
+        if purposes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", purposes.join(", "))
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  Residual dust   {} {base}",
+        paper.account.dust.normalize()
+    );
+    let _ = writeln!(
+        out,
+        "  Last event cycle {}",
+        paper
+            .last_event_cycle_at
+            .map_or_else(|| "none".to_owned(), crate::clock::format_rfc3339)
+    );
+    let _ = writeln!(out, "  Monitoring      {}\n", paper.monitoring);
+    out
+}
+
+/// The `paper` object of `status --json`; `null` when there is no account.
+pub fn paper_json(paper: Option<&PaperView>) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let Some(paper) = paper else {
+        return Value::Null;
+    };
+    let position = paper.position.as_ref().map(|p| {
+        json!({
+            "status": "open",
+            "quantity": p.quantity.to_string(),
+            "average_entry": p.average_entry.to_string(),
+            "stop_price": p.stop_price.to_string(),
+            "target_price": p.target_price.map(|t| t.to_string()),
+            "unrealized": paper.unrealized.map(|u| u.to_string()),
+            "opened_at": crate::clock::format_rfc3339(p.opened_at),
+        })
+    });
+    let open_orders: Vec<Value> = paper
+        .open_orders
+        .iter()
+        .map(|o| {
+            json!({
+                "client_id": o.client_id.to_string(),
+                "purpose": o.purpose.as_str(),
+                "status": o.status.as_str(),
+                "quantity": o.quantity.to_string(),
+                "stop_price": o.stop_price.map(|p| p.to_string()),
+                "limit_price": o.limit_price.map(|p| p.to_string()),
+            })
+        })
+        .collect();
+    json!({
+        "venue": "internal_simulator",
+        "cash_free": paper.account.cash_free.to_string(),
+        "cash_reserved": paper.account.cash_reserved.to_string(),
+        "quote_asset": paper.account.quote_asset,
+        "position": position,
+        "open_orders": open_orders,
+        "dust": paper.account.dust.to_string(),
+        "last_event_cycle_at": paper.last_event_cycle_at.map(crate::clock::format_rfc3339),
+        "monitored": paper.monitoring == "active",
+        "unprotected_reason": paper.unprotected_reason,
+    })
+}
+
+/// `status --json` with its `paper` object added to the one document.
+pub fn with_paper_json(status: &str, paper: Option<&PaperView>) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(status) else {
+        return status.to_owned();
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("paper".to_owned(), paper_json(paper));
+    }
+    let mut text = serde_json::to_string_pretty(&value).expect("views always serialise");
+    text.push('\n');
+    text
+}
+
+fn zero_or(value: rust_decimal::Decimal) -> String {
+    value.normalize().to_string()
+}
+
+/// `trades` for people (contracts/cli.md): newest position first, UTC times, no colour.
+pub fn trades_text(trades: &crate::audit::trades::Trades) -> String {
+    use crate::audit::execution_entry::OrderSide;
+    use crate::clock::format_rfc3339;
+    if trades.positions.is_empty() && trades.discarded.is_empty() {
+        return "No trades yet.\n".to_owned();
+    }
+    let (quote, base) = (&trades.quote_asset, &trades.base_asset);
+    let mut out = String::new();
+    for trade in &trades.positions {
+        let p = &trade.position;
+        let status = match (&p.exit_type, p.closed_at) {
+            (Some(exit), Some(_)) => format!("closed ({})", exit_label(exit)),
+            _ => "open".to_owned(),
+        };
+        let _ = write!(
+            out,
+            "Position {} {status} opened {}",
+            p.position_id,
+            format_rfc3339(p.opened_at)
+        );
+        if let Some(closed) = p.closed_at {
+            let _ = write!(out, " closed {}", format_rfc3339(closed));
+        }
+        out.push('\n');
+        let sells: Vec<_> = trade
+            .orders
+            .iter()
+            .filter(|o| o.order.side == OrderSide::Sell)
+            .flat_map(|o| &o.fills)
+            .collect();
+        let sold: rust_decimal::Decimal = sells.iter().map(|f| f.quantity).sum();
+        let exit_average = if sold.is_zero() {
+            "-".to_owned()
+        } else {
+            let value: rust_decimal::Decimal = sells.iter().map(|f| f.quantity * f.price).sum();
+            (value / sold).round_dp(8).normalize().to_string()
+        };
+        let bought: rust_decimal::Decimal = trade
+            .orders
+            .iter()
+            .filter(|o| o.order.side == OrderSide::Buy)
+            .flat_map(|o| &o.fills)
+            .map(|f| f.quantity)
+            .sum();
+        let _ = writeln!(
+            out,
+            "  Entry   avg {}   Exit avg {exit_average}   Qty {} {base}",
+            p.average_entry.round_dp(8).normalize(),
+            zero_or(bought)
+        );
+        if p.closed_at.is_some() {
+            let _ = writeln!(
+                out,
+                "  Gross   {} {quote}  Fees {} {quote}  Net {} {quote}  Gap risk {}",
+                p.gross_result.normalize(),
+                p.fees_quote.normalize(),
+                p.net_result.normalize(),
+                zero_or(p.gap_risk_quote)
+            );
+        }
+        if !p.decision_refs.is_empty() {
+            let refs: Vec<String> = p
+                .decision_refs
+                .iter()
+                .map(|r| format!("{} (seq {})", r.cycle_id, r.record_seq))
+                .collect();
+            let _ = writeln!(out, "  Decision records: {}", refs.join(", "));
+        }
+        out.push_str("  Orders\n");
+        for item in &trade.orders {
+            let o = &item.order;
+            let price = match (o.limit_price, o.stop_price) {
+                (Some(limit), _) => format!("limit {limit}"),
+                (None, Some(stop)) => format!("stop {stop}"),
+                (None, None) => "market".to_owned(),
+            };
+            let bound = o
+                .bound_price
+                .map_or_else(String::new, |b| format!(" (bound {b})"));
+            let _ = writeln!(
+                out,
+                "    {}  {:<15} {} {price}{bound}  qty {}  {}",
+                o.client_id,
+                enum_name(&o.purpose),
+                match o.side {
+                    OrderSide::Buy => "buy",
+                    OrderSide::Sell => "sell",
+                },
+                o.quantity.normalize(),
+                enum_name(&o.status)
+            );
+            for fill in &item.fills {
+                let liquidity = enum_name(&fill.liquidity);
+                let slip = if fill.slippage_quote.is_zero() {
+                    "slip 0".to_owned()
+                } else {
+                    format!(
+                        "slip {} {quote} ({}%)",
+                        sign_prefix(fill.slippage_quote),
+                        sign_prefix(
+                            (fill.slippage_fraction * rust_decimal::Decimal::ONE_HUNDRED)
+                                .round_dp(4)
+                        )
+                    )
+                };
+                let _ = writeln!(
+                    out,
+                    "             fill {} @ {} fee {} {} ({liquidity}) {slip} {}",
+                    fill.quantity.normalize(),
+                    fill.price,
+                    fill.fee.normalize(),
+                    fill.fee_asset,
+                    format_rfc3339(fill.observed_at)
+                );
+            }
+        }
+    }
+    if !trades.discarded.is_empty() {
+        out.push_str("Refused or discarded actions\n");
+        for d in &trades.discarded {
+            let held = match (d.requested, d.held) {
+                (Some(r), Some(h)) => {
+                    format!(" (requested {}, held {})", r.normalize(), h.normalize())
+                }
+                (None, Some(h)) => format!(" (held {})", h.normalize()),
+                _ => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "  {}  {} refused or discarded: {}{held}",
+                format_rfc3339(d.at),
+                d.action,
+                d.reason
+            );
+        }
+    }
+    out
+}
+
+fn sign_prefix(value: rust_decimal::Decimal) -> String {
+    if value.is_sign_negative() {
+        value.normalize().to_string()
+    } else {
+        format!("+{}", value.normalize())
+    }
+}
+
+/// The stored name of a unit-variant enum such as `protective_stop`.
+fn enum_name<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn exit_label(exit: &crate::audit::execution_entry::ExitType) -> String {
+    enum_name(exit)
+}
+
+/// `trades --json`: one document (contracts/cli.md).
+pub fn trades_json(instance: &str, trades: &crate::audit::trades::Trades) -> String {
+    use crate::clock::format_rfc3339;
+    use serde_json::json;
+    let positions: Vec<_> = trades
+        .positions
+        .iter()
+        .map(crate::audit::trades::TradePosition::to_value)
+        .collect();
+    let discarded: Vec<_> = trades
+        .discarded
+        .iter()
+        .map(|d| {
+            json!({
+                "at": format_rfc3339(d.at),
+                "action": d.action,
+                "reason": d.reason,
+                "requested": d.requested.map(|v| v.to_string()),
+                "held": d.held.map(|v| v.to_string()),
+                "cycle_id": d.cycle_id.map(|id| id.to_string()),
+            })
+        })
+        .collect();
+    document(&json!({
+        "instance": instance,
+        "simulated": true,
+        "positions": positions,
+        "discarded_actions": discarded,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,7 +2284,7 @@ mod tests {
         assert_eq!(i["exchange"], "binance");
         assert_eq!(i["stopped_at"], serde_json::Value::Null);
         let settings = i["settings"].as_array().unwrap();
-        assert_eq!(settings.len(), 30);
+        assert_eq!(settings.len(), 32);
         for s in settings {
             assert_eq!(s.as_object().unwrap().len(), 4);
             assert!(s["value"].is_string());

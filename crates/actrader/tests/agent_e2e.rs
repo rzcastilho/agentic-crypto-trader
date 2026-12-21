@@ -335,6 +335,7 @@ mod sc_003 {
             quantity: dec("2"),
             cost_basis: dec("200"),
             stop_price: dec("98"),
+            ..OpenPosition::default()
         }
     }
 

@@ -7,3 +7,5 @@ pub mod series;
 pub mod snapshot;
 pub mod state;
 pub mod warmup;
+
+pub use driver::MarketTick;

@@ -1,6 +1,7 @@
 //! Provenance and configuration types (data-model.md §3). Resolution itself lives in `resolve`.
 
 pub mod ai;
+pub mod execution;
 pub mod file;
 pub mod limits;
 pub mod resolve;
@@ -17,6 +18,7 @@ use crate::domain::interval::Interval;
 use crate::domain::mode::{Exchange, Mode};
 use crate::domain::pair::Pair;
 use crate::error::ValueError;
+use execution::{ExecKey, format_fraction};
 use limits::{LimitKey, LimitValue, effective_approval_expiry_default, format_limit};
 
 /// Where a resolved value came from.
@@ -32,6 +34,10 @@ pub enum Source {
         name: ProfileName,
         path: PathBuf,
     },
+    /// An environment variable (feature 006: `ACTRADER_SLIPPAGE`, `ACTRADER_EVENT_MOVE`).
+    Environment {
+        var: String,
+    },
     CommandLine,
 }
 
@@ -44,6 +50,7 @@ impl Source {
                 format!("account configuration ({})", path.display())
             }
             Self::Profile { name, path } => format!("profile {name} ({})", path.display()),
+            Self::Environment { var } => format!("environment ({var})"),
             Self::CommandLine => "command line".to_owned(),
         }
     }
@@ -256,6 +263,10 @@ pub struct SettingsLayer {
     pub limits: BTreeMap<LimitKey, LimitValue>,
     /// The `[ai]` table (feature 004).
     pub ai: ai::AiLayer,
+    /// Fraction of one (`0.001` for `0.1%`), feature 006.
+    pub slippage: Option<Decimal>,
+    /// Fraction of one (`0.03` for `3%`), feature 006.
+    pub event_move: Option<Decimal>,
 }
 
 /// One row of the `settings` view (`key`, `label`, `value`, `source`).
@@ -281,6 +292,10 @@ pub struct ResolvedConfig {
     pub limits: [Sourced<LimitValue>; 13],
     /// The `ai.*` settings (feature 004); none is a risk limit.
     pub ai: ai::AiConfig,
+    /// Simulated slippage as a fraction of one (`0.001` is 0.1%), feature 006.
+    pub slippage: Sourced<Decimal>,
+    /// Bid move that triggers an event cycle, as a fraction of one (`0.03` is 3%), feature 006.
+    pub event_move: Sourced<Decimal>,
 }
 
 impl ResolvedConfig {
@@ -302,6 +317,8 @@ impl ResolvedConfig {
             port: None,
             limits,
             ai: ai::AiConfig::default(),
+            slippage: Sourced::default_value(ExecKey::Slippage.default_fraction()),
+            event_move: Sourced::default_value(ExecKey::EventMove.default_fraction()),
         }
     }
 
@@ -309,7 +326,8 @@ impl ResolvedConfig {
         &self.limits[key as usize]
     }
 
-    /// Six settings, then the thirteen limits, each with display value and source.
+    /// Six settings, the thirteen limits, the ai keys, then slippage and event_move, each with
+    /// display value and source.
     pub fn settings(&self) -> Vec<SettingView> {
         let row = |key: &str, label: &str, value: String, source: &Source| SettingView {
             key: key.to_owned(),
@@ -364,6 +382,18 @@ impl ResolvedConfig {
             )
         }));
         rows.extend(self.ai.settings());
+        rows.push(row(
+            ExecKey::Slippage.key(),
+            ExecKey::Slippage.key(),
+            format_fraction(self.slippage.value),
+            &self.slippage.source,
+        ));
+        rows.push(row(
+            ExecKey::EventMove.key(),
+            ExecKey::EventMove.key(),
+            format_fraction(self.event_move.value),
+            &self.event_move.source,
+        ));
         rows
     }
 }
@@ -551,8 +581,9 @@ mod tests {
         );
         let limit_keys: Vec<_> = LimitKey::ALL.iter().map(|k| k.key()).collect();
         assert_eq!(&keys[6..19], limit_keys.as_slice());
-        assert!(keys[19..].iter().all(|k| k.starts_with("ai.")));
-        assert_eq!(rows.len(), 19 + 11);
+        assert!(keys[19..30].iter().all(|k| k.starts_with("ai.")));
+        assert_eq!(&keys[30..], ["slippage", "event_move"]);
+        assert_eq!(rows.len(), 19 + 11 + 2);
     }
 
     #[test]
@@ -597,6 +628,21 @@ mod tests {
             "profile tight (/c/profiles/tight.toml)"
         );
         assert_eq!(row("approval_expiry").value, "30m");
+        assert_eq!(row("slippage").value, "0.1%");
+        assert_eq!(row("slippage").source, Source::Default);
+        assert_eq!(row("event_move").value, "3%");
+    }
+
+    #[test]
+    fn environment_source_label_and_serialisation() {
+        let s = Source::Environment {
+            var: "ACTRADER_SLIPPAGE".into(),
+        };
+        assert_eq!(s.label(), "environment (ACTRADER_SLIPPAGE)");
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::json!({"kind": "environment", "var": "ACTRADER_SLIPPAGE"})
+        );
     }
 
     #[test]

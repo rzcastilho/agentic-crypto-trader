@@ -84,6 +84,16 @@ impl Approval {
         })
     }
 
+    /// An approval of `action` in `cycle_id`, for unit tests of code that only reads approvals.
+    #[cfg(test)]
+    pub(crate) fn for_test(cycle_id: Uuid, action: &Action) -> Self {
+        Self {
+            cycle_id,
+            action_digest: action_digest(action),
+            evaluation_id: format!("{cycle_id}:0"),
+        }
+    }
+
     pub fn cycle_id(&self) -> Uuid {
         self.cycle_id
     }

@@ -23,7 +23,8 @@ use crate::domain::pair::Pair;
 #[cfg(test)]
 use crate::exchange::TradingRules;
 use crate::exchange::{
-    CandleRange, ErrorCategory, ExchangeAdapter, ExchangeError, LiveFeed, MarketEvent,
+    BookTop, Candle, CandleRange, ErrorCategory, ExchangeAdapter, ExchangeError, LiveFeed,
+    MarketEvent,
 };
 use crate::market::health::{self, CLOCK_CHECK_EVERY};
 use crate::market::snapshot::{self, MarketView};
@@ -73,6 +74,22 @@ pub struct CandleClose {
     pub candles: std::collections::BTreeMap<Interval, super::agent_view::AgentSeries>,
 }
 
+/// One observation of the Instance's pair, in the order the driver saw it (006 research E4). The
+/// execution task follows these to fill resting orders and watch stops and targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarketTick {
+    /// A new best bid/ask.
+    Book(BookTop),
+    /// The forming candle of the Instance's own interval.
+    Forming(Candle),
+    /// A candle of the Instance's own interval closed.
+    Closed(Candle),
+    /// The data turned stale at `since`; resting orders are not evaluated on stale quotes.
+    Stale { since: OffsetDateTime },
+    /// The data is fresh again.
+    Fresh,
+}
+
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
     pub exchange: Exchange,
@@ -86,6 +103,10 @@ pub struct DriverConfig {
     pub sink: Option<SharedMarket>,
     /// Where each own-interval candle close is forwarded for the audit cycle runner.
     pub closes: Option<mpsc::UnboundedSender<CandleClose>>,
+    /// Where the Instance pair's book, forming and closed candles, and stale/fresh changes go, in
+    /// feed order. The driver awaits room, so nothing (a close above all) is ever dropped; a
+    /// consumer that never reads slows the driver. `None` sends nothing.
+    pub ticks: Option<mpsc::Sender<MarketTick>>,
     /// Where closed candles and best bid/ask observations are kept as they arrive (003 A15).
     pub market_store: Option<SharedMarketStore>,
     /// Where the driver task's events (operational log) go; `None` keeps the current dispatcher.
@@ -103,6 +124,7 @@ impl DriverConfig {
             load_timeout: LOAD_TIMEOUT,
             sink: None,
             closes: None,
+            ticks: None,
             market_store: None,
             dispatch: None,
         }
@@ -144,6 +166,14 @@ struct Shared {
     dirty: AtomicBool,
     /// What the last snapshot said, so each transition is logged once.
     logged: Mutex<Logged>,
+    /// Ticks waiting to be sent, and the staleness last announced.
+    outbox: Mutex<Outbox>,
+}
+
+#[derive(Default)]
+struct Outbox {
+    pending: Vec<MarketTick>,
+    stale: bool,
 }
 
 /// The conditions whose changes are worth a log line.
@@ -199,12 +229,101 @@ impl Shared {
 
     /// Fold `input` in; a change is written out by the next [`Shared::flush`] or heartbeat.
     fn apply(&self, input: MarketInput) -> Vec<Action> {
+        let observed = self.observed(&input);
         let actions = self.state().apply(input, self.now());
         if actions.contains(&Action::Persist) {
             self.dirty.store(true, Ordering::Relaxed);
         }
         self.keep_raw_data();
+        self.queue_ticks(observed, &actions);
         actions
+    }
+
+    /// Whether anyone listens for ticks.
+    fn ticking(&self) -> bool {
+        self.config.ticks.as_ref().is_some_and(|t| !t.is_closed())
+    }
+
+    /// The book and forming candle of the Instance's own interval that `input` carries.
+    fn observed(&self, input: &MarketInput) -> Vec<MarketTick> {
+        if !self.ticking() {
+            return Vec::new();
+        }
+        let forming = |candle: &Candle| {
+            (!candle.closed && candle.interval == self.config.interval)
+                .then(|| MarketTick::Forming(candle.clone()))
+        };
+        match input {
+            MarketInput::Event(MarketEvent::Book(book)) | MarketInput::PollBook(Ok(book)) => {
+                vec![MarketTick::Book(book.clone())]
+            }
+            MarketInput::Event(MarketEvent::Candle(candle)) => {
+                forming(candle).into_iter().collect()
+            }
+            MarketInput::PollCandles {
+                result: Ok(page), ..
+            } => page.candles.iter().filter_map(forming).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Line up, after the state took `input` in: what it carried, each candle it closed, and a
+    /// change of staleness.
+    fn queue_ticks(&self, observed: Vec<MarketTick>, actions: &[Action]) {
+        if !self.ticking() {
+            return;
+        }
+        let now = self.now();
+        let (closed, stale) = {
+            let state = self.state();
+            let closed: Vec<Candle> = actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::CandleClosed { close_time } => state
+                        .series(self.config.interval)?
+                        .closed()
+                        .iter()
+                        .rev()
+                        .find(|candle| candle.close_time == *close_time)
+                        .cloned(),
+                    _ => None,
+                })
+                .collect();
+            (closed, state.is_stale(now))
+        };
+        let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        outbox.pending.extend(observed);
+        outbox
+            .pending
+            .extend(closed.into_iter().map(MarketTick::Closed));
+        if stale != outbox.stale {
+            outbox.stale = stale;
+            outbox.pending.push(if stale {
+                MarketTick::Stale { since: now.wall }
+            } else {
+                MarketTick::Fresh
+            });
+        }
+    }
+
+    /// Send the queued ticks, in order. Waits for room rather than dropping one.
+    async fn send_ticks(&self) {
+        let Some(ticks) = &self.config.ticks else {
+            return;
+        };
+        let pending = std::mem::take(
+            &mut self
+                .outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending,
+        );
+        for tick in pending {
+            if ticks.send(tick).await.is_err() {
+                // The consumer has gone; `ticking` stops further queuing.
+                return;
+            }
+        }
     }
 
     /// Hand the raw market data the state now holds to the market store: every closed candle not
@@ -417,6 +536,7 @@ async fn load<E: ExchangeAdapter>(
         state: Mutex::new(state),
         dirty: AtomicBool::new(false),
         logged: Mutex::new(Logged::default()),
+        outbox: Mutex::new(Outbox::default()),
     });
     check_clock(&shared, exchange.as_ref()).await;
     for interval in shared.config.required_series() {
@@ -574,7 +694,12 @@ async fn dispatch<E: ExchangeAdapter>(
                 }));
             }
             Action::RecheckPairStatus => queue.extend(recheck_pair(shared, exchange).await),
-            Action::CandleClosed { close_time } => shared.forward_close(close_time),
+            Action::CandleClosed { close_time } => {
+                // The tick for this close goes first, so a consumer of both has the candle
+                // before the close that reports it.
+                shared.send_ticks().await;
+                shared.forward_close(close_time);
+            }
         }
     }
 }
@@ -589,6 +714,7 @@ async fn run<E: ExchangeAdapter>(
     mut timers: Timers,
 ) {
     dispatch(&shared, exchange.as_ref(), startup, &mut polling).await;
+    shared.send_ticks().await;
     loop {
         tokio::select! {
             _ = &mut stopped => {
@@ -651,6 +777,7 @@ async fn run<E: ExchangeAdapter>(
                 dispatch(&shared, exchange.as_ref(), actions, &mut polling).await;
             }
         }
+        shared.send_ticks().await;
     }
 }
 
@@ -1281,6 +1408,163 @@ mod tests {
         s.exchange.set_pair_trading(&pair(), true);
         pass(&s.clock, Duration::from_secs(300)).await;
         assert!(!not_trading(&driver.view()));
+        driver.stop().await;
+    }
+
+    fn forming_at(interval: Interval, open_time: OffsetDateTime) -> Candle {
+        let mut candle = candle_at(interval, open_time);
+        candle.closed = false;
+        candle
+    }
+
+    /// Everything on `ticks` right now.
+    fn drain(ticks: &mut mpsc::Receiver<MarketTick>) -> Vec<MarketTick> {
+        std::iter::from_fn(|| ticks.try_recv().ok()).collect()
+    }
+
+    fn with_history(s: &Setup) {
+        s.exchange
+            .set_history(&pair(), Interval::H1, closed_candles(Interval::H1, 250));
+        s.exchange
+            .set_history(&pair(), Interval::H4, closed_candles(Interval::H4, 205));
+    }
+
+    fn without_freshness(ticks: Vec<MarketTick>) -> Vec<MarketTick> {
+        ticks
+            .into_iter()
+            .filter(|t| !matches!(t, MarketTick::Stale { .. } | MarketTick::Fresh))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn market_ticks_arrive_in_feed_order() {
+        let mut s = setup();
+        with_history(&s);
+        let (tx, mut ticks) = mpsc::channel(64);
+        s.config.ticks = Some(tx);
+        let driver = MarketDriver::start(s.exchange.clone(), s.clock.clone(), s.config.clone())
+            .await
+            .unwrap();
+        pass(&s.clock, Duration::from_millis(10)).await;
+        drain(&mut ticks);
+
+        let first = book(99, 101);
+        let second = book(100, 102);
+        let forming = forming_at(Interval::H1, T0);
+        assert!(s.exchange.inject_event(MarketEvent::Book(first.clone())));
+        assert!(
+            s.exchange
+                .inject_event(MarketEvent::Candle(forming.clone()))
+        );
+        assert!(s.exchange.inject_event(MarketEvent::Book(second.clone())));
+        pass(&s.clock, Duration::from_millis(10)).await;
+        assert_eq!(
+            without_freshness(drain(&mut ticks)),
+            [
+                MarketTick::Book(first),
+                MarketTick::Forming(forming),
+                MarketTick::Book(second),
+            ]
+        );
+
+        // The own interval's candle closes; a candle of the longer interval is not announced.
+        let closed = candle_at(Interval::H1, T0);
+        assert!(
+            s.exchange
+                .inject_event(MarketEvent::Candle(forming_at(Interval::H4, T0)))
+        );
+        assert!(s.exchange.inject_event(MarketEvent::Candle(closed.clone())));
+        pass(&s.clock, Duration::from_secs(3600)).await;
+        assert_eq!(
+            without_freshness(drain(&mut ticks)),
+            [MarketTick::Closed(closed)]
+        );
+        driver.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_and_fresh_are_announced_once_per_change() {
+        let mut s = setup();
+        with_history(&s);
+        let (tx, mut ticks) = mpsc::channel(64);
+        s.config.ticks = Some(tx);
+        let driver = MarketDriver::start(s.exchange.clone(), s.clock.clone(), s.config.clone())
+            .await
+            .unwrap();
+        pass(&s.clock, Duration::from_millis(10)).await;
+        // No quote yet: the data starts out stale.
+        assert!(matches!(
+            drain(&mut ticks).as_slice(),
+            [MarketTick::Stale { .. }]
+        ));
+
+        assert!(s.exchange.inject_event(MarketEvent::Book(book(99, 101))));
+        pass(&s.clock, Duration::from_millis(10)).await;
+        assert_eq!(
+            drain(&mut ticks),
+            [MarketTick::Book(book(99, 101)), MarketTick::Fresh]
+        );
+
+        // A second quote changes nothing about freshness.
+        assert!(s.exchange.inject_event(MarketEvent::Book(book(99, 102))));
+        pass(&s.clock, Duration::from_millis(10)).await;
+        assert_eq!(drain(&mut ticks), [MarketTick::Book(book(99, 102))]);
+
+        // Without a quote the book goes stale after ten seconds.
+        s.exchange.inject_error(
+            Call::BookTop,
+            ExchangeError::new(ErrorCategory::TemporarilyUnavailable, "down"),
+            100,
+        );
+        pass(&s.clock, Duration::from_secs(12)).await;
+        let seen = drain(&mut ticks);
+        assert!(
+            matches!(seen.as_slice(), [MarketTick::Stale { since }] if *since > T0),
+            "{seen:?}"
+        );
+        driver.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_goes_to_the_close_channel_after_its_tick() {
+        let mut s = setup();
+        with_history(&s);
+        let (tx, mut ticks) = mpsc::channel(64);
+        let (closes_tx, mut closes) = mpsc::unbounded_channel();
+        s.config.ticks = Some(tx);
+        s.config.closes = Some(closes_tx);
+        let driver = MarketDriver::start(s.exchange.clone(), s.clock.clone(), s.config.clone())
+            .await
+            .unwrap();
+        pass(&s.clock, Duration::from_millis(10)).await;
+        drain(&mut ticks);
+        assert!(closes.try_recv().is_err());
+
+        let closed = candle_at(Interval::H1, T0);
+        assert!(s.exchange.inject_event(MarketEvent::Candle(closed.clone())));
+        pass(&s.clock, Duration::from_secs(3600)).await;
+        let close = closes.try_recv().expect("the close reached its channel");
+        assert_eq!(close.close_time, closed.close_time);
+        assert!(closes.try_recv().is_err(), "once");
+        assert!(drain(&mut ticks).contains(&MarketTick::Closed(closed)));
+        driver.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_tick_channel_closes_flow_as_before() {
+        let mut s = setup();
+        with_history(&s);
+        let (closes_tx, mut closes) = mpsc::unbounded_channel();
+        s.config.closes = Some(closes_tx);
+        let driver = MarketDriver::start(s.exchange.clone(), s.clock.clone(), s.config.clone())
+            .await
+            .unwrap();
+        assert!(
+            s.exchange
+                .inject_event(MarketEvent::Candle(candle_at(Interval::H1, T0)))
+        );
+        pass(&s.clock, Duration::from_secs(3600)).await;
+        assert!(closes.try_recv().is_ok());
         driver.stop().await;
     }
 }
