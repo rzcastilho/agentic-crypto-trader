@@ -422,6 +422,65 @@ pub fn status_text_full(
     audit: Option<&AuditSummary>,
     credential: Option<&AiCredentialStatus>,
 ) -> String {
+    status_text_halts(record, market, audit, credential, &[])
+}
+
+/// A halt as `status` and `risk` show it: the stored fields and what clears it, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HaltView {
+    pub rule: crate::policy::risk_state::HaltRule,
+    pub measured: String,
+    pub limit: String,
+    pub since: String,
+    pub resume: crate::policy::risk_state::ResumeCondition,
+    pub resume_text: String,
+}
+
+impl HaltView {
+    pub fn of(halt: &crate::policy::risk_state::Halt) -> Self {
+        Self {
+            rule: halt.rule,
+            measured: halt.measured.clone(),
+            limit: halt.limit.clone(),
+            since: crate::clock::format_rfc3339(halt.since),
+            resume: halt.resume,
+            resume_text: halt.resume.text().to_owned(),
+        }
+    }
+}
+
+/// One line per halt, as `status` shows them under the state (contracts/cli.md).
+pub fn halt_lines(id: &impl std::fmt::Display, halts: &[HaltView]) -> String {
+    use crate::policy::risk_state::ResumeCondition;
+    let mut out = String::new();
+    for halt in halts {
+        let how = match halt.resume {
+            ResumeCondition::Operator => {
+                format!(" (actrader resume {id} --acknowledge --reset-peak|--keep-peak)")
+            }
+            ResumeCondition::DailyReset => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "  halt {}  measured {}%  limit {}%  since {}  resumes: {}{how}",
+            halt.rule.as_str(),
+            halt.measured,
+            halt.limit,
+            halt.since,
+            halt.resume_text,
+        );
+    }
+    out
+}
+
+/// [`status_text_full`] with a line for each active halt under the state.
+pub fn status_text_halts(
+    record: &Record,
+    market: Option<&MarketView>,
+    audit: Option<&AuditSummary>,
+    credential: Option<&AiCredentialStatus>,
+    halts: &[HaltView],
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Instance {}", record.id);
     let _ = writeln!(
@@ -429,6 +488,7 @@ pub fn status_text_full(
         "State:     {} ({}) since {}",
         record.state, record.state_reason, record.state_changed_at
     );
+    out.push_str(&halt_lines(&record.id, halts));
     let _ = writeln!(out, "Started:   {}", record.started_at);
     let _ = writeln!(
         out,
@@ -638,6 +698,8 @@ struct StatusOutput<'a> {
     ai_credential: Option<&'a AiCredentialStatus>,
     /// Additive: control attempts ignored since the Instance started; zero when none.
     agent_warnings: AgentWarnings,
+    /// Additive: the policy halts in force, each with what clears it; empty when none.
+    active_halts: &'a [HaltView],
 }
 
 fn document<T: Serialize>(value: &T) -> String {
@@ -681,6 +743,17 @@ pub fn status_json_full(
     audit: Option<&AuditSummary>,
     credential: Option<&AiCredentialStatus>,
 ) -> String {
+    status_json_halts(record, market, audit, credential, &[])
+}
+
+/// [`status_json_full`] with the additive top-level `active_halts` array.
+pub fn status_json_halts(
+    record: &Record,
+    market: Option<&MarketView>,
+    audit: Option<&AuditSummary>,
+    credential: Option<&AiCredentialStatus>,
+    halts: &[HaltView],
+) -> String {
     document(&StatusOutput {
         instance: InstanceStatus {
             summary: InstanceSummary::of(record),
@@ -696,10 +769,238 @@ pub fn status_json_full(
         audit,
         ai_credential: credential,
         agent_warnings: audit.map(|a| a.agent_warnings.clone()).unwrap_or_default(),
+        active_halts: halts,
     })
 }
 
 // ---- `record show` (feature 004, contracts/cli.md) ----------------------------------------
+
+/// What `actrader risk` shows for one Instance (contracts/cli.md).
+pub struct RiskReport<'a> {
+    pub instance_id: String,
+    pub state: InstanceState,
+    /// The limits in force: the Instance's own settings.
+    pub limits: &'a crate::policy::input::PolicyLimits,
+    /// `None` until the Instance has run a risk evaluation.
+    pub risk_state: Option<&'a crate::policy::risk_state::InstanceRiskState>,
+    pub latest_evaluation: Option<&'a crate::policy::PolicyEvaluation>,
+}
+
+fn money(value: rust_decimal::Decimal) -> String {
+    format!("{:.2}", value.round_dp(2))
+}
+
+fn short(value: rust_decimal::Decimal) -> String {
+    value.round_dp(2).normalize().to_string()
+}
+
+fn limits_block(limits: &crate::policy::input::PolicyLimits) -> String {
+    use crate::config::limits::{LimitKey, format_limit};
+    let rows = [
+        (
+            "risk per trade",
+            format_limit(LimitKey::RiskPerTrade, limits.risk_per_trade),
+        ),
+        (
+            "position value cap",
+            format_limit(LimitKey::PositionValueCap, limits.position_value_cap),
+        ),
+        (
+            "minimum reward-to-risk",
+            format_limit(LimitKey::MinRewardToRisk, limits.min_reward_to_risk),
+        ),
+        (
+            "liquidity fraction",
+            format_limit(LimitKey::LiquidityFraction, limits.liquidity_fraction),
+        ),
+        ("entries per day", limits.entries_per_day.to_string()),
+        (
+            "Instance daily loss",
+            format_limit(LimitKey::InstanceDailyLoss, limits.instance_daily_loss),
+        ),
+        (
+            "Instance drawdown",
+            format_limit(LimitKey::InstanceDrawdown, limits.instance_drawdown),
+        ),
+        (
+            "spread limit",
+            format_limit(LimitKey::SpreadLimit, limits.spread_limit),
+        ),
+    ];
+    let mut out = String::from("Limits in force\n");
+    for (label, value) in rows {
+        let _ = writeln!(out, "  {label:<26}{value}");
+    }
+    out
+}
+
+fn risk_state_block(
+    state: Option<&crate::policy::risk_state::InstanceRiskState>,
+    limits: &crate::policy::input::PolicyLimits,
+) -> String {
+    let mut out = String::from("Risk state\n");
+    let Some(state) = state else {
+        out.push_str("  no risk evaluation yet\n");
+        return out;
+    };
+    let summary = state.summary();
+    let capital = summary.capital.map_or_else(|| "unknown".to_owned(), money);
+    let rows = [
+        ("capital", capital),
+        (
+            "equity",
+            format!(
+                "{}   peak {}   drawdown {}%",
+                money(summary.equity),
+                money(summary.peak_equity),
+                short(summary.drawdown_pct)
+            ),
+        ),
+        (
+            "result today",
+            format!(
+                "{}   ({}% of {} at start of day)",
+                money(summary.result_today),
+                short(summary.daily_loss_pct),
+                money(summary.capital_day_start)
+            ),
+        ),
+        (
+            "entries today",
+            format!("{} of {}", summary.entries_today, limits.entries_per_day),
+        ),
+        ("consecutive losses", summary.consecutive_losses.to_string()),
+        (
+            "cooldown",
+            summary.cooldown_until.map_or_else(
+                || "none".to_owned(),
+                |at| format!("until {}", crate::clock::format_rfc3339(at)),
+            ),
+        ),
+    ];
+    for (label, value) in rows {
+        let _ = writeln!(out, "  {label:<26}{value}");
+    }
+    out
+}
+
+fn halts_block(state: Option<&crate::policy::risk_state::InstanceRiskState>) -> String {
+    let mut out = String::from("Active halts\n");
+    let halts = state.map_or(&[][..], |s| &s.active_halts[..]);
+    if halts.is_empty() {
+        out.push_str("  none\n");
+    }
+    for halt in halts.iter().map(HaltView::of) {
+        let _ = writeln!(
+            out,
+            "  {}  measured {}%  limit {}%  since {}\n    resumes: {}",
+            halt.rule.as_str(),
+            halt.measured,
+            halt.limit,
+            halt.since,
+            halt.resume_text
+        );
+    }
+    out
+}
+
+fn evaluation_block(evaluation: Option<&crate::policy::PolicyEvaluation>) -> String {
+    use crate::policy::{ResultKind, Verdict};
+    let Some(evaluation) = evaluation else {
+        return "Latest evaluation  none yet\n".to_owned();
+    };
+    let verdict = match evaluation.verdict {
+        Verdict::Approved => "approved",
+        Verdict::Rejected => "rejected",
+    };
+    let mut out = format!(
+        "Latest evaluation  {}  {verdict}\n",
+        crate::clock::format_rfc3339(evaluation.evaluated_at)
+    );
+    let failed: Vec<_> = evaluation
+        .results
+        .iter()
+        .filter(|r| r.result == ResultKind::Fail)
+        .collect();
+    if failed.is_empty() {
+        let _ = writeln!(out, "  all {} rules passed", evaluation.results.len());
+    }
+    for result in failed {
+        let measured = match &result.unavailable {
+            Some(text) => text.clone(),
+            None if result.measured.is_empty() => "measured none".to_owned(),
+            None => format!(
+                "measured {}",
+                result
+                    .measured
+                    .iter()
+                    .map(|(name, value)| format!("{name} {value}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "  FAIL {}  {measured}  bound {}",
+            result.rule.as_str(),
+            result.limit
+        );
+    }
+    out
+}
+
+/// The `risk` view for a person: limits, risk state, halts, the latest evaluation, and what the
+/// guardrails do not cover, in the contract's fixed order.
+pub fn render_risk_human(report: &RiskReport<'_>) -> String {
+    let mut out = format!("Instance {}  {}\n", report.instance_id, report.state);
+    out.push_str(&limits_block(report.limits));
+    out.push_str(&risk_state_block(report.risk_state, report.limits));
+    out.push_str(&halts_block(report.risk_state));
+    out.push_str(&evaluation_block(report.latest_evaluation));
+    out.push_str("Not covered by these guardrails\n");
+    for sentence in crate::policy::explain::NOT_COVERED {
+        let _ = writeln!(out, "  - {sentence}");
+    }
+    escape_controls(&out)
+}
+
+/// The `risk` view as one JSON document on one line.
+pub fn render_risk_json(report: &RiskReport<'_>) -> String {
+    use serde_json::{Value, json};
+    let risk_state = report.risk_state.map(|state| {
+        let s = state.summary();
+        json!({
+            "capital": s.capital.map(|c| c.normalize().to_string()),
+            "equity": s.equity.normalize().to_string(),
+            "peak_equity": s.peak_equity.normalize().to_string(),
+            "drawdown_pct": short(s.drawdown_pct),
+            "result_today": s.result_today.normalize().to_string(),
+            "capital_day_start": s.capital_day_start.normalize().to_string(),
+            "daily_loss_pct": short(s.daily_loss_pct),
+            "entries_today": s.entries_today,
+            "consecutive_losses": s.consecutive_losses,
+            "cooldown_until": s.cooldown_until.map(crate::clock::format_rfc3339),
+            "position": serde_json::to_value(&state.position).unwrap_or(Value::Null),
+            "pending_entry": state.pending_entry,
+        })
+    });
+    let halts: Vec<HaltView> = report
+        .risk_state
+        .map(|s| s.active_halts.iter().map(HaltView::of).collect())
+        .unwrap_or_default();
+    let document = json!({
+        "instance_id": report.instance_id,
+        "state": report.state.to_string(),
+        "limits": report.limits.limits_map(),
+        "risk_state": risk_state,
+        "active_halts": halts,
+        "latest_evaluation": report
+            .latest_evaluation
+            .and_then(|e| serde_json::to_value(e).ok()),
+        "not_covered": crate::policy::explain::NOT_COVERED,
+    });
+    format!("{document}\n")
+}
 
 /// Control characters other than newline shown escaped, so stored agent or news text cannot
 /// drive the terminal (C0 and C1; research B17).
@@ -753,9 +1054,10 @@ pub fn record_show_text(
     instance_id: &str,
     seq: u64,
     format: u32,
-    record: &crate::audit::record::DecisionRecordV2,
+    stored: &crate::audit::record::DecisionRecordV3,
 ) -> String {
     use crate::audit::record::Outcome;
+    let record = &stored.base;
     let mut out = String::new();
     let line = |out: &mut String, text: String| {
         out.push_str(&escape_controls(&text));
@@ -785,9 +1087,15 @@ pub fn record_show_text(
         format!("Candle:     {}", local_at(record.candle_close_time)),
     );
     let outcome = match record.outcome {
-        Outcome::EntryProposed => {
+        Outcome::EntryProposed if record.pending_policy => {
             "entry proposed (pending policy check — not permitted, not executed)".to_owned()
         }
+        Outcome::EntryProposed => match stored.policy_evaluations.first().map(|e| e.verdict) {
+            Some(crate::policy::Verdict::Approved) => {
+                "entry proposed (approved by policy — not executed)".to_owned()
+            }
+            _ => "entry proposed (rejected by policy — not executed)".to_owned(),
+        },
         other => other.as_str().replace('_', " "),
     };
     line(&mut out, format!("Outcome:    {outcome}"));
@@ -1079,6 +1387,64 @@ pub fn record_show_text(
         &mut out,
         format!("Validation errors:          {validation}"),
     );
+    out.push('\n');
+    out.push_str(&render_policy_evaluation(stored));
+    out
+}
+
+/// The "Policy evaluation" block of `record show`: the verdict and one line per rule with its
+/// measured value, bound and explanation, or the note when nothing was evaluated (SC-006).
+pub fn render_policy_evaluation(stored: &crate::audit::record::DecisionRecordV3) -> String {
+    use crate::policy::{ResultKind, Verdict};
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&escape_controls(&text));
+        out.push('\n');
+    };
+    line("Policy evaluation".to_owned());
+    if stored.policy_evaluations.is_empty() {
+        let note = stored
+            .policy_note
+            .as_deref()
+            .unwrap_or("no policy evaluation recorded (written before the Policy Engine)");
+        line(format!("  {note}"));
+    }
+    for evaluation in &stored.policy_evaluations {
+        let verdict = match evaluation.verdict {
+            Verdict::Approved => "approved",
+            Verdict::Rejected => "rejected",
+        };
+        line(format!(
+            "  Verdict: {verdict}   Action: {}   Evaluated: {}",
+            evaluation.action.action_type.as_str(),
+            local_at(evaluation.evaluated_at),
+        ));
+        for result in &evaluation.results {
+            let mark = match result.result {
+                ResultKind::Pass => "PASS",
+                ResultKind::Fail => "FAIL",
+            };
+            let measured: Vec<String> = result
+                .measured
+                .iter()
+                .map(|(name, value)| format!("{name} {value}"))
+                .collect();
+            let measured = if measured.is_empty() {
+                "none".to_owned()
+            } else {
+                measured.join(", ")
+            };
+            line(format!(
+                "    {mark}  {:<20} measured: {measured}   bound: {}",
+                result.rule.as_str(),
+                result.limit,
+            ));
+            line(format!("          {}", result.explanation));
+        }
+        if let Some(note) = &evaluation.note {
+            line(format!("  Note: {note}"));
+        }
+    }
     out
 }
 
@@ -1087,13 +1453,13 @@ pub fn record_show_json(
     instance_id: &str,
     seq: u64,
     format: u32,
-    record: &crate::audit::record::DecisionRecordV2,
+    record: &crate::audit::record::DecisionRecordV3,
 ) -> String {
     let document = serde_json::json!({
         "instance_id": instance_id,
         "seq": seq,
         "format": format,
-        "record": record,
+        "record": record.to_value().unwrap_or(serde_json::Value::Null),
     });
     format!("{document}\n")
 }
@@ -1371,8 +1737,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         // 003 adds the `audit` sibling of `instance` and `market`; null without a record store.
         // 004 adds `ai_credential`; null when the credential was not looked up, and
-        // `agent_warnings`, always present (zero without a record store).
-        assert_eq!(v.as_object().unwrap().len(), 5);
+        // `agent_warnings`, always present (zero without a record store). 005 adds
+        // `active_halts`, always present (empty when no halt is in force).
+        assert_eq!(v.as_object().unwrap().len(), 6);
+        assert_eq!(v["active_halts"], serde_json::json!([]));
         assert_eq!(v["agent_warnings"]["ignored_control_attempts"]["count"], 0);
         assert!(v["agent_warnings"]["ignored_control_attempts"]["latest"].is_null());
         assert!(v["market"].is_null() && v["audit"].is_null() && v["ai_credential"].is_null());

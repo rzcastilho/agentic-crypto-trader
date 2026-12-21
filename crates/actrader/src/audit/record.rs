@@ -13,6 +13,10 @@ use super::RECORD_FORMAT_V1;
 use crate::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
 use crate::gateway::usage::{ModelUsage, UsageOutcome};
 use crate::ids::InstanceId;
+use crate::policy::PolicyEvaluation;
+use crate::policy::risk_state::{
+    HaltRule, PeakChoice, ResumeCondition, RiskEventKind, RiskStateSummary,
+};
 
 /// Fixed text for the agent fields while no agents exist (data-model.md §3).
 pub const NO_AGENTS: &str = "none (no agents in this version)";
@@ -322,6 +326,12 @@ impl Correction {
 /// Record format of `DecisionRecordV2`.
 pub const RECORD_FORMAT_V2: u32 = 2;
 
+/// The third record format (feature 005): format 2 plus the policy evaluations.
+pub const RECORD_FORMAT_V3: u32 = 3;
+
+/// `DecisionRecordV3.policy_note` for an outcome with nothing to evaluate.
+pub const NO_POLICY_EVALUATION: &str = "no policy evaluation: nothing to act on";
+
 /// `versions.strategy_profile` of this feature.
 pub const STRATEGY_PROFILE: &str = "trend_following@1";
 
@@ -612,6 +622,197 @@ fn decimal_field(field: &'static str, text: &str) -> Result<Decimal, RecordError
         .map_err(|_| RecordError::new(field, format!("\"{text}\" is not a decimal")))
 }
 
+/// One Decision Record, format 3 (`kind = "decision"`, envelope `v = 3`): every format 2 field
+/// (`base`, with `versions.record_format = 3` and `pending_policy = false`) plus the policy
+/// evaluations, a note when there was nothing to evaluate, and the risk state at evaluation time.
+///
+/// Stored as one flat JSON object. The three added fields are split off on read and the rest is
+/// read as a strict [`DecisionRecordV2`], so unknown fields stay an error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionRecordV3 {
+    pub base: DecisionRecordV2,
+    /// One per evaluated action; empty when nothing was acted on.
+    pub policy_evaluations: Vec<PolicyEvaluation>,
+    /// `Some(NO_POLICY_EVALUATION)` when `policy_evaluations` is empty.
+    pub policy_note: Option<String>,
+    pub risk_state: Option<RiskStateSummary>,
+}
+
+const V3_FIELDS: [&str; 3] = ["policy_evaluations", "policy_note", "risk_state"];
+
+impl DecisionRecordV3 {
+    /// The format 3 view of a format 1 or 2 record, as read: no evaluations, no note, no risk
+    /// state. Stored bytes are never rewritten.
+    pub fn upgrade(base: DecisionRecordV2) -> Self {
+        Self {
+            base,
+            policy_evaluations: Vec::new(),
+            policy_note: None,
+            risk_state: None,
+        }
+    }
+
+    /// A record about to be written: format 3, policy not pending.
+    pub fn new(
+        mut base: DecisionRecordV2,
+        policy_evaluations: Vec<PolicyEvaluation>,
+        policy_note: Option<String>,
+        risk_state: Option<RiskStateSummary>,
+    ) -> Self {
+        base.versions.record_format = RECORD_FORMAT_V3;
+        base.pending_policy = false;
+        Self {
+            base,
+            policy_evaluations,
+            policy_note,
+            risk_state,
+        }
+    }
+
+    /// The rules of contracts/trail-entries-v3.md on top of the format 2 ones.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        if self.base.versions.record_format != RECORD_FORMAT_V3 {
+            return Err(RecordError::new("versions.record_format", "must be 3"));
+        }
+        self.base.validate()?;
+        let acts = matches!(
+            self.base.outcome,
+            Outcome::EntryProposed | Outcome::PositionAction
+        );
+        if acts {
+            if self.policy_evaluations.is_empty() {
+                return Err(RecordError::new(
+                    "policy_evaluations",
+                    "an outcome with an action to evaluate needs at least one evaluation",
+                ));
+            }
+            if self.policy_note.is_some() {
+                return Err(RecordError::new(
+                    "policy_note",
+                    "must be absent when there is an evaluation",
+                ));
+            }
+        } else {
+            if !self.policy_evaluations.is_empty() {
+                return Err(RecordError::new(
+                    "policy_evaluations",
+                    "must be empty when there is nothing to act on",
+                ));
+            }
+            if self.policy_note.is_none() {
+                return Err(RecordError::new(
+                    "policy_note",
+                    "must say there was no evaluation when there is nothing to act on",
+                ));
+            }
+        }
+        for evaluation in &self.policy_evaluations {
+            evaluation
+                .validate()
+                .map_err(|e| RecordError::new("policy_evaluations", e.to_string()))?;
+            if evaluation.cycle_id != *self.base.record_id.as_uuid() {
+                return Err(RecordError::new(
+                    "policy_evaluations",
+                    "an evaluation names the cycle that holds it",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The flat JSON object: every format 2 field plus the three policy fields. No validation, so
+    /// it also shows a record upgraded on read.
+    pub fn to_value(&self) -> Result<Value, RecordError> {
+        let fail =
+            |e: serde_json::Error| RecordError::new("record", format!("cannot be serialised: {e}"));
+        let Value::Object(mut object) = serde_json::to_value(&self.base).map_err(fail)? else {
+            return Err(RecordError::new("record", "is not an object"));
+        };
+        object.insert(
+            "policy_evaluations".into(),
+            serde_json::to_value(&self.policy_evaluations).map_err(fail)?,
+        );
+        object.insert(
+            "policy_note".into(),
+            serde_json::to_value(&self.policy_note).map_err(fail)?,
+        );
+        object.insert(
+            "risk_state".into(),
+            serde_json::to_value(&self.risk_state).map_err(fail)?,
+        );
+        Ok(Value::Object(object))
+    }
+
+    /// Validate, then serialise to the compact JSON stored in the envelope.
+    pub fn to_json(&self) -> Result<String, RecordError> {
+        self.validate()?;
+        serde_json::to_string(&self.to_value()?)
+            .map_err(|e| RecordError::new("record", format!("cannot be serialised: {e}")))
+    }
+
+    /// Read a stored format 3 entry: the three added fields are required, everything else must
+    /// be a valid format 2 body.
+    pub fn from_json(text: &str) -> Result<Self, RecordError> {
+        let fail = |e: serde_json::Error| RecordError::new("record", e.to_string());
+        let Value::Object(mut object) = serde_json::from_str::<Value>(text).map_err(fail)? else {
+            return Err(RecordError::new("record", "is not an object"));
+        };
+        let mut take = |name: &'static str| {
+            object
+                .remove(name)
+                .ok_or_else(|| RecordError::new(name, "is missing"))
+        };
+        let [evaluations, note, risk] = V3_FIELDS.map(&mut take);
+        let record = Self {
+            policy_evaluations: serde_json::from_value(evaluations?).map_err(fail)?,
+            policy_note: serde_json::from_value(note?).map_err(fail)?,
+            risk_state: serde_json::from_value(risk?).map_err(fail)?,
+            base: serde_json::from_value(Value::Object(object)).map_err(fail)?,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+}
+
+/// What the Operator chose when resuming, for a `risk_event` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorAction {
+    /// `command_line`.
+    pub origin: String,
+    pub acknowledged: bool,
+    pub peak: PeakChoice,
+}
+
+/// A `risk_event` entry (v1): a halt tripped or cleared, a daily reset, a cancelled pending entry,
+/// an Operator resume or a refused one (contracts/trail-entries-v3.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskEventEntry {
+    pub event_id: InstanceId,
+    pub instance_id: InstanceId,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub event: RiskEventKind,
+    pub rule: Option<HaltRule>,
+    pub measured: Option<String>,
+    pub limit: Option<String>,
+    pub resume: Option<ResumeCondition>,
+    pub reason: String,
+    pub operator_action: Option<OperatorAction>,
+    pub state_before: String,
+    pub state_after: String,
+}
+
+impl RiskEventEntry {
+    /// Serialise to the compact JSON stored in the envelope.
+    pub fn to_json(&self) -> Result<String, RecordError> {
+        require_utc("at", self.at)?;
+        serde_json::to_string(self)
+            .map_err(|e| RecordError::new("record", format!("cannot be serialised: {e}")))
+    }
+}
+
 impl SizedTradeProposal {
     fn validate(&self) -> Result<(), RecordError> {
         if self.revision > 1 {
@@ -674,8 +875,11 @@ impl DecisionRecordV2 {
                 "must not be before candle_close_time",
             ));
         }
-        if self.versions.record_format != RECORD_FORMAT_V2 {
-            return Err(RecordError::new("versions.record_format", "must be 2"));
+        if !matches!(
+            self.versions.record_format,
+            RECORD_FORMAT_V2 | RECORD_FORMAT_V3
+        ) {
+            return Err(RecordError::new("versions.record_format", "must be 2 or 3"));
         }
         self.validate_outcome()?;
         self.validate_agents()?;
@@ -702,15 +906,22 @@ impl DecisionRecordV2 {
                 "must be true exactly when the outcome is skipped",
             ));
         }
-        if self.outcome == Outcome::PositionAction || self.position_action.is_some() {
+        let acts_on_position = self.outcome == Outcome::PositionAction;
+        if acts_on_position != self.position_action.is_some() {
+            return Err(RecordError::new(
+                "position_action",
+                "is present exactly when the outcome is position_action",
+            ));
+        }
+        if acts_on_position && self.versions.record_format != RECORD_FORMAT_V3 {
             return Err(RecordError::new(
                 "outcome",
-                "position_action is never written in this version",
+                "position_action is written only in a format 3 record",
             ));
         }
         let reason = self.outcome_reason.as_ref().map(|r| r.reason);
         let fits = match (self.outcome, reason) {
-            (Outcome::EntryProposed, None) => true,
+            (Outcome::EntryProposed | Outcome::PositionAction, None) => true,
             (Outcome::NoAction, Some(Reason::NoAction(_))) => true,
             (Outcome::Abandoned, Some(Reason::Abandoned(_))) => true,
             (Outcome::Skipped, Some(Reason::Skipped(why))) => Some(why) == self.skip_reason,
@@ -833,10 +1044,12 @@ impl DecisionRecordV2 {
             }
         }
         let entry = self.outcome == Outcome::EntryProposed;
-        if self.pending_policy != entry {
+        // Format 2 only proposed (policy pending); format 3 carries the evaluation itself.
+        let pending = entry && self.versions.record_format == RECORD_FORMAT_V2;
+        if self.pending_policy != pending {
             return Err(RecordError::new(
                 "pending_policy",
-                "must be true exactly when the outcome is entry_proposed",
+                "must be true exactly when a format 2 outcome is entry_proposed",
             ));
         }
         if entry {

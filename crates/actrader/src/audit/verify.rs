@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::checkpoint::{Checkpoint, CheckpointError};
-use super::envelope::GENESIS_PREV;
+use super::envelope::{EntryKind, GENESIS_PREV};
 use super::formats::{self, DecodeError};
 use crate::error::VerifyFailure;
 use crate::ids::InstanceId;
@@ -316,14 +316,17 @@ fn run(
             )));
         }
         // A trail moves forward through the formats, never back (contracts/trail-entry-v2.md).
-        if envelope.v < newest_version {
+        // A `risk_event` entry is always `v = 1` and may follow a newer decision.
+        if envelope.kind != EntryKind::RiskEvent && envelope.v < newest_version {
             return Err(Box::new(Failure::at(
                 FailureKind::OutOfOrderOrInserted,
                 position,
                 identity(),
             )));
         }
-        newest_version = envelope.v;
+        if envelope.kind != EntryKind::RiskEvent {
+            newest_version = envelope.v;
+        }
         let facts = formats::decode_entry(&envelope).map_err(|_| {
             Box::new(Failure::at(
                 FailureKind::UnreadableEntry,

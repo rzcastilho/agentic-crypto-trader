@@ -87,6 +87,11 @@ impl Paths {
         self.instances_dir().join(format!("{id}.stop"))
     }
 
+    /// The Operator's resume request for a halted Instance, read by the owner process.
+    pub fn resume_file(&self, id: &InstanceId) -> PathBuf {
+        self.instances_dir().join(format!("{id}.resume.json"))
+    }
+
     /// Market snapshot written by the Instance's owner process; replaced atomically, mode 0600
     /// (research M19).
     pub fn market_file(&self, id: &InstanceId) -> PathBuf {

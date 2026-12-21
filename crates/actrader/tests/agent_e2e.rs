@@ -301,3 +301,127 @@ fn a_close_runs_the_team_and_leaves_one_verifiable_record_and_nothing_else_chang
         assert!(after.contains_key(path), "{} disappeared", path.display());
     }
 }
+
+// ---- 005 / SC-003: the four guardrail scenarios, end to end --------------------------------
+//
+// Hermetic and fast (no boundary wait, no network): the engine decides the first three, and the
+// spawned binary shows the fourth from the risk sidecar an Instance leaves beside its trail.
+
+mod sc_003 {
+    use actrader::audit::risk_state_file;
+    use actrader::policy::input::{ActionType, HealthInputs};
+    use actrader::policy::risk_state::{
+        Halt, HaltRule, InstanceRiskState, OpenPosition, ResumeCondition,
+    };
+    use actrader::policy::rules::RuleId;
+    use actrader::policy::{ResultKind, Verdict, evaluate};
+
+    use crate::common::policy::{PolicyInput, T0, dec};
+    use crate::common::trail::{prepared_instance, records_path};
+    use crate::run;
+    use rust_decimal::Decimal;
+
+    fn failed(evaluation: &actrader::policy::PolicyEvaluation) -> Vec<RuleId> {
+        evaluation
+            .results
+            .iter()
+            .filter(|r| r.result == ResultKind::Fail)
+            .map(|r| r.rule)
+            .collect()
+    }
+
+    fn held() -> OpenPosition {
+        OpenPosition {
+            quantity: dec("2"),
+            cost_basis: dec("200"),
+            stop_price: dec("98"),
+        }
+    }
+
+    #[test]
+    fn a_too_tight_stop_is_rejected_naming_the_rule_the_value_and_the_bound() {
+        // ATR14 is 1 and the entry 100, so a stop at 99.7 sits 0.3 ATR away: below the 0.5 floor.
+        let evaluation = evaluate(&PolicyInput::new().stop(Some("99.7")).build());
+        assert_eq!(evaluation.verdict, Verdict::Rejected);
+        assert_eq!(failed(&evaluation), [RuleId::StopDistance]);
+        let result = &evaluation.results[evaluation
+            .results
+            .iter()
+            .position(|r| r.rule == RuleId::StopDistance)
+            .unwrap()];
+        assert_eq!(result.measured["stop_distance_atr"], "0.3");
+        assert_eq!(result.limit, "0.5–4");
+        assert!(result.explanation.contains("stop-distance"));
+    }
+
+    #[test]
+    fn a_full_exit_passes_with_stale_data_a_halt_and_no_atr() {
+        let mut exit = PolicyInput::new()
+            .action_type(ActionType::FullExit)
+            .risk(|r| {
+                r.position = Some(held());
+                r.active_halts.push(Halt {
+                    rule: HaltRule::InstanceDrawdown,
+                    measured: "12".to_owned(),
+                    limit: "8".to_owned(),
+                    since: T0,
+                    resume: ResumeCondition::Operator,
+                });
+            })
+            .build();
+        // A full exit names no quantity: it sells what the position holds.
+        exit.action.quantity = None;
+        exit.health = HealthInputs {
+            best_bid: exit.health.best_bid,
+            book_age: Some(std::time::Duration::from_secs(600)),
+            candle_missed: Some(true),
+            clock_offset_ms: Some(60_000),
+            ..Default::default()
+        };
+        let evaluation = evaluate(&exit);
+        assert_eq!(evaluation.verdict, Verdict::Approved);
+        assert!(failed(&evaluation).is_empty());
+    }
+
+    #[test]
+    fn the_fifth_entry_of_the_day_is_rejected_by_the_daily_entry_limit() {
+        let fourth = evaluate(&PolicyInput::new().risk(|r| r.entries_today = 3).build());
+        assert_eq!(fourth.verdict, Verdict::Approved);
+        let fifth = evaluate(&PolicyInput::new().risk(|r| r.entries_today = 4).build());
+        assert_eq!(fifth.verdict, Verdict::Rejected);
+        assert_eq!(failed(&fifth), [RuleId::EntriesPerDay]);
+    }
+
+    #[test]
+    fn a_three_percent_daily_loss_halts_and_the_risk_view_shows_why_and_when_it_ends() {
+        let (home, id) = prepared_instance(0);
+        let mut state = InstanceRiskState::fresh(Some(Decimal::from(1000)), T0);
+        state.realized_today = Decimal::from(-31);
+        state.active_halts.push(Halt {
+            rule: HaltRule::InstanceDailyLoss,
+            measured: "3.1".to_owned(),
+            limit: "3".to_owned(),
+            since: T0,
+            resume: ResumeCondition::DailyReset,
+        });
+        risk_state_file::write(&records_path(&home, &id), &state).unwrap();
+
+        // The halt refuses the next entry, by name.
+        let blocked = evaluate(&PolicyInput::new().risk(|r| *r = state.clone()).build());
+        assert_eq!(blocked.verdict, Verdict::Rejected);
+        assert!(failed(&blocked).contains(&RuleId::NoActiveHalt));
+
+        // The Operator sees the rule, the measured value, the limit and the resume condition.
+        let out = run(&home, &["risk", &id]);
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("instance-daily-loss  measured 3.1%  limit 3%"),
+            "{text}"
+        );
+        assert!(
+            text.contains("resumes: automatic at the daily reset, 00:00 universal time"),
+            "{text}"
+        );
+    }
+}

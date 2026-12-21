@@ -277,12 +277,12 @@ fn an_unreadable_entry_and_a_newer_format_are_told_apart_from_tampering() {
     }
     let (_dir, t) = built(10);
     common::trail::modify_line(&t.trail, 4, |l| {
-        l.replacen("\"v\":1", "\"v\":3", 1)
+        l.replacen("\"v\":1", "\"v\":4", 1)
             .replace("\"seq\":5,", "\"seq\":5,\"future\":true,")
     });
     let report = check(&t);
     assert_failure(&report, FailureKind::UnsupportedFormatVersion, 5);
-    assert_eq!(report.failure.unwrap().format_version, Some(3));
+    assert_eq!(report.failure.unwrap().format_version, Some(4));
 }
 
 #[test]

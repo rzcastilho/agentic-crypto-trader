@@ -71,9 +71,9 @@ fn the_fixture_is_unchanged_by_verification() {
 fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tampering() {
     let (_dir, trail, checkpoint) = copy_of_fixture();
     let id = instance_id(&trail);
-    // Entry 7 claims `v` = 3 and carries a field this program has never heard of.
+    // Entry 7 claims `v` = 4 and carries a field this program has never heard of.
     modify_line(&trail, 6, |l| {
-        l.replacen("\"v\":1", "\"v\":3", 1)
+        l.replacen("\"v\":1", "\"v\":4", 1)
             .replace("\"seq\":7,", "\"seq\":7,\"future\":true,")
     });
     let report = verify(&id, &trail, &checkpoint, None);
@@ -81,7 +81,7 @@ fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tamper
     let failure = report.failure.expect("a failure");
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
     assert_eq!(failure.position, Some(7));
-    assert_eq!(failure.format_version, Some(3));
+    assert_eq!(failure.format_version, Some(4));
     assert_eq!(report.entries_checked, 6);
 }
 

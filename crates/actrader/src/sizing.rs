@@ -125,10 +125,25 @@ fn check(input: &SizingInput) -> Result<(), SizingError> {
 
 /// Loss per unit if the stop fills, costs on both legs included.
 fn per_unit_risk(input: &SizingInput) -> Decimal {
-    let costs = input.fee_rate + input.slippage;
-    (input.reference_price - input.stop_price)
-        + input.reference_price * costs
-        + input.stop_price * costs
+    per_unit_loss(
+        input.reference_price,
+        input.stop_price,
+        input.fee_rate,
+        input.slippage,
+    )
+}
+
+/// `u`: the stop distance plus fees and slippage on the entry and on the stop fill. The one
+/// formula behind every per-unit risk, so a caller that checks a quantity it did not size (the
+/// Policy Engine) measures with the same figure.
+pub fn per_unit_loss(
+    reference_price: Decimal,
+    stop_price: Decimal,
+    fee_rate: Decimal,
+    slippage: Decimal,
+) -> Decimal {
+    let costs = fee_rate + slippage;
+    (reference_price - stop_price) + reference_price * costs + stop_price * costs
 }
 
 fn reward_to_risk(input: &SizingInput) -> String {

@@ -71,6 +71,16 @@ fn run(cli: Cli) -> Result<(), AppError> {
             status(&paths, &store, &args.id, args.json)
         }
         Command::Stop(args) => stop(&store()?, &args.id),
+        Command::Resume(args) => {
+            let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+            let store = Store::new(paths.clone(), Arc::new(SystemClock));
+            resume(&paths, &store, &args)
+        }
+        Command::Risk(args) => {
+            let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+            let store = Store::new(paths.clone(), Arc::new(SystemClock));
+            risk(&paths, &store, &args.id, args.json)
+        }
         Command::Verify(args) => verify(&args.id, args.json),
         Command::Record {
             command: cli::RecordCommand::Show(args),
@@ -124,10 +134,10 @@ fn record_show(instance: &str, record_id: Option<&str>, json: bool) -> Result<()
         if envelope.kind != audit::envelope::EntryKind::Decision {
             continue;
         }
-        let Ok(record) = audit::formats::decode_decision(&envelope) else {
+        let Ok(record) = audit::formats::decode_decision_v3(&envelope) else {
             continue;
         };
-        if wanted.is_none_or(|w| w == record.record_id) {
+        if wanted.is_none_or(|w| w == record.base.record_id) {
             found = Some((envelope.seq, envelope.v, record));
         }
         if wanted.is_some() && found.is_some() {
@@ -178,10 +188,34 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
             .ok()
             .map(|c| c.source),
     );
+    // Policy halts are read from the risk-state sidecar, never from the trail.
+    let halts: Vec<output::HaltView> = audit::risk_state_file::read(&paths.records_dir(&record.id))
+        .ok()
+        .flatten()
+        .map(|state| {
+            state
+                .active_halts
+                .iter()
+                .map(output::HaltView::of)
+                .collect()
+        })
+        .unwrap_or_default();
     print_stdout(&if json {
-        output::status_json_full(&record, market.as_ref(), audit.as_ref(), Some(&credential))
+        output::status_json_halts(
+            &record,
+            market.as_ref(),
+            audit.as_ref(),
+            Some(&credential),
+            &halts,
+        )
     } else {
-        output::status_text_full(&record, market.as_ref(), audit.as_ref(), Some(&credential))
+        output::status_text_halts(
+            &record,
+            market.as_ref(),
+            audit.as_ref(),
+            Some(&credential),
+            &halts,
+        )
     });
     Ok(())
 }
@@ -244,6 +278,110 @@ fn verify(id: &str, json: bool) -> Result<(), AppError> {
             Err(err)
         }
     }
+}
+
+/// `risk`: read-only; the sidecar, the lifecycle file and the tail of the trail, in any state.
+fn risk(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppError> {
+    use actrader::config::limits::{LimitKey, Syntax, parse_limit};
+    use actrader::policy::input::PolicyLimits;
+    let record = store.get(&cli::parse_id(id)?)?;
+    let unreadable = |what: &str, e: std::io::Error| {
+        AppError::runtime(
+            format!("cannot read the {what} of Instance {}: {e}", record.id),
+            "nothing was changed",
+            "check the files under the Instance's records directory and that you own them",
+        )
+    };
+    // The limits in force are the Instance's own settings, as `start` stored them.
+    let limits = PolicyLimits::from_values(|key: LimitKey| {
+        record
+            .settings
+            .iter()
+            .find(|s| s.key == key.key())
+            .and_then(|s| parse_limit(key, &s.value, Syntax::CommandLine).ok())
+            .unwrap_or(key.spec().default)
+    });
+    let state = audit::risk_state_file::read(&paths.records_dir(&record.id))
+        .map_err(|e| unreadable("risk state", e))?;
+    let latest = audit::latest::latest_evaluation(&paths.trail_file(&record.id))
+        .map_err(|e| unreadable("audit trail", e))?;
+    let report = output::RiskReport {
+        instance_id: record.id.to_string(),
+        state: record.state,
+        limits: &limits,
+        risk_state: state.as_ref(),
+        latest_evaluation: latest.as_ref(),
+    };
+    print_stdout(&if json {
+        output::render_risk_json(&report)
+    } else {
+        output::render_risk_human(&report)
+    });
+    Ok(())
+}
+
+/// `resume`: validate the flags (exit 2), the Instance (3), that it is running with a drawdown
+/// halt (1), then write the request the running Instance applies at its next risk evaluation.
+fn resume(paths: &Paths, store: &Store, args: &cli::ResumeArgs) -> Result<(), AppError> {
+    use actrader::policy::risk_state::{HaltRule, PeakChoice};
+    let usage = |problem: &str, fix: &str| AppError::invalid(problem, "nothing was changed", fix);
+    if !args.acknowledge {
+        return Err(usage(
+            "--acknowledge is required to resume after a drawdown halt",
+            "add --acknowledge to confirm you have read the halt",
+        ));
+    }
+    let peak = match (args.reset_peak, args.keep_peak) {
+        (true, true) => {
+            return Err(usage(
+                "--reset-peak and --keep-peak cannot be used together",
+                "choose one of --reset-peak or --keep-peak",
+            ));
+        }
+        (false, false) => {
+            return Err(usage(
+                "one of --reset-peak or --keep-peak is required",
+                "add --reset-peak or --keep-peak",
+            ));
+        }
+        (true, false) => PeakChoice::Reset,
+        (false, true) => PeakChoice::Keep,
+    };
+    let id = cli::parse_id(&args.id)?;
+    let record = store.get(&id)?;
+    let not_running = || {
+        AppError::runtime(
+            format!("Instance {id} is not running"),
+            "nothing was changed",
+            "start the Instance again; a halt does not survive its end",
+        )
+    };
+    if record.state.is_terminal() {
+        return Err(not_running());
+    }
+    let halted_by_drawdown = actrader::audit::risk_state_file::read(&paths.records_dir(&id))
+        .ok()
+        .flatten()
+        .is_some_and(|state| {
+            state
+                .active_halts
+                .iter()
+                .any(|h| h.rule == HaltRule::InstanceDrawdown)
+        });
+    if !halted_by_drawdown {
+        return Err(AppError::runtime(
+            format!("Instance {id} has no drawdown halt to resume"),
+            "nothing was changed",
+            "a daily-loss halt ends by itself at 00:00 universal time, and the audit-write halt is not cleared by resume; see `actrader status`",
+        ));
+    }
+    if !store.request_resume(&record, peak)? {
+        return Err(not_running());
+    }
+    print_stdout(&format!(
+        "resume requested for {id}; applied at the next risk evaluation\n"
+    ));
+    Ok(())
 }
 
 fn stop(store: &Store, id: &str) -> Result<(), AppError> {

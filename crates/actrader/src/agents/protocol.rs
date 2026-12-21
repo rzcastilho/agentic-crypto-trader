@@ -74,6 +74,9 @@ pub struct CycleResult {
     pub proposals: Vec<SizedTradeProposal>,
     pub verdicts: Vec<RiskVerdict>,
     pub discrepancies: Vec<Discrepancy>,
+    /// The Strategist's exit or stop adjustment on an open position, as stated (outcome
+    /// `position_action` only).
+    pub position_action: Option<Value>,
 }
 
 /// Why one agent produced nothing usable.
@@ -298,6 +301,7 @@ fn finish(
         proposals,
         verdicts,
         discrepancies: Vec::new(),
+        position_action: None,
     }
 }
 
@@ -624,12 +628,28 @@ async fn decide(
             return finish_with(end, ledger, disagreement, vec![], vec![], discrepancies);
         }
         StrategistDecision::PositionAction(action) => {
-            // No position can exist in this feature: `hold` is a no-op, anything else is invalid.
+            let position_open = snapshot.position_open();
             let end = if action.kind == super::roles::PositionActionKind::Hold {
-                no_action(
-                    NoActionReason::HoldWithNoOpenPosition,
-                    "hold with no open position",
-                )
+                if position_open {
+                    no_action(
+                        NoActionReason::StrategistDeclined,
+                        "hold: keep the open position as it is",
+                    )
+                } else {
+                    no_action(
+                        NoActionReason::HoldWithNoOpenPosition,
+                        "hold with no open position",
+                    )
+                }
+            } else if position_open {
+                // An exit or a stop adjustment reduces exposure: it goes to the policy engine
+                // as stated, with no sizing and no Risk Manager step.
+                let stated = serde_json::to_value(&action).ok();
+                let end = (Outcome::PositionAction, None);
+                let mut result =
+                    finish_with(end, ledger, disagreement, vec![], vec![], discrepancies);
+                result.position_action = stated;
+                return result;
             } else {
                 no_action(
                     NoActionReason::InvalidPositionAction,

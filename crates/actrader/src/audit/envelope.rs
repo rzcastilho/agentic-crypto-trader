@@ -17,6 +17,8 @@ const DOMAIN: &str = "actrader-trail";
 pub enum EntryKind {
     Decision,
     Correction,
+    #[serde(rename = "risk_event")]
+    RiskEvent,
 }
 
 impl EntryKind {
@@ -24,6 +26,7 @@ impl EntryKind {
         match self {
             Self::Decision => "decision",
             Self::Correction => "correction",
+            Self::RiskEvent => "risk_event",
         }
     }
 }

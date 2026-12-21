@@ -195,12 +195,12 @@ fn a_v1_entry_after_a_v2_entry_fails_verify() {
 fn a_format_newer_than_two_is_a_version_problem() {
     let (_dir, trail, checkpoint) = copy_of("trail-v1-v2");
     modify_line(&trail, 6, |l| {
-        l.replacen("\"v\":2", "\"v\":3", 1)
+        l.replacen("\"v\":2", "\"v\":4", 1)
             .replace("\"seq\":7,", "\"seq\":7,\"future\":true,")
     });
     let report = check(&trail, &checkpoint);
     assert_failure(&report, FailureKind::UnsupportedFormatVersion, 7);
-    assert_eq!(report.failure.unwrap().format_version, Some(3));
+    assert_eq!(report.failure.unwrap().format_version, Some(4));
     assert_eq!(report.entries_checked, 6);
 }
 
