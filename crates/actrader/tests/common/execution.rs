@@ -191,7 +191,7 @@ pub fn px(text: &str) -> Decimal {
 
 use actrader::audit::trail::TrailWriter as Writer;
 use actrader::exchange::types::{FeeSchedule, FeeSource, TradingRules};
-use actrader::execution::task::{CycleTrigger, ExecutionHandle, HaltFn, SharedTrail, spawn};
+use actrader::execution::task::{CycleTrigger, ExecutionHandle, HaltFn, SharedTrail};
 use actrader::execution::{ExecutionConfig, FaultPlan};
 use actrader::market::MarketTick;
 use actrader::market::driver::CandleClose;
@@ -252,7 +252,20 @@ impl ExecRig {
         Self::start_full(|writer| writer, faults)
     }
 
+    /// As [`Self::start`], with an observer told of fills and position changes (feature 007).
+    pub fn start_observed(activity: Option<actrader::dashboard::activity::ActivitySink>) -> Self {
+        Self::start_inner(|writer| writer, FaultPlan::none(), activity)
+    }
+
     fn start_full(adjust: impl FnOnce(Writer) -> Writer, faults: FaultPlan) -> Self {
+        Self::start_inner(adjust, faults, None)
+    }
+
+    fn start_inner(
+        adjust: impl FnOnce(Writer) -> Writer,
+        faults: FaultPlan,
+        activity: Option<actrader::dashboard::activity::ActivitySink>,
+    ) -> Self {
         let harness = Harness::new();
         let dir = tempfile::tempdir().expect("temp dir");
         let writer = adjust(
@@ -276,7 +289,7 @@ impl ExecRig {
             recorded.lock().unwrap().push(reason.to_owned());
         });
         let risk = Arc::new(Mutex::new(InstanceRiskState::fresh(Some(dec("1000")), T0)));
-        let (handle, task) = spawn(
+        let (handle, task) = actrader::execution::task::spawn_observed(
             ExecutionConfig {
                 pair,
                 interval: INTERVAL,
@@ -295,6 +308,7 @@ impl ExecRig {
             ticks_in,
             closes_in,
             cycle_out,
+            activity,
         );
         Self {
             harness,

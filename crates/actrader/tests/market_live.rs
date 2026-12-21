@@ -167,10 +167,8 @@ fn the_dashboard_header_shows_last_received_and_fresh_or_stale() {
 
     let page = s.get("/");
     assert_eq!(page.header_field("pair"), "BTC/USDT on binance");
-    assert!(
-        page.body
-            .contains("<meta http-equiv=\"refresh\" content=\"5\">")
-    );
+    // The Instance view follows `/events`; it must not reload itself every few seconds.
+    assert!(!page.body.contains("http-equiv=\"refresh\""));
     assert!(page.header_field("data-state").starts_with("STALE"));
     assert_eq!(page.field("pair"), "BTC/USDT", "the 001 table is unchanged");
 

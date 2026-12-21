@@ -7,7 +7,7 @@ use crate::config::resolve::{
     Layer, NOT_STARTED, RawSettings, consistency_errors, load_layers, parse_or_collect,
     process_environment_layers, resolve, value_errors,
 };
-use crate::config::{ResolvedConfig, Source};
+use crate::config::{DashboardPort, ResolvedConfig, Source};
 use crate::domain::interval::Interval;
 use crate::domain::pair::Pair;
 use crate::error::{AppError, ValueError};
@@ -43,6 +43,8 @@ pub enum Command {
     Verify(VerifyArgs),
     /// List an Instance's simulated positions with their orders and fills
     Trades(TradesArgs),
+    /// Reopen a stopped Instance's dashboard from its stored records, read-only
+    Dashboard(DashboardArgs),
     /// Read the Decision Records of an Instance
     Record {
         #[command(subcommand)]
@@ -66,6 +68,32 @@ pub struct RecordShowArgs {
     /// Print one JSON document instead of text
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DashboardArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub instance_id: String,
+    /// Dashboard port, 1024-65535 (default: OS-assigned)
+    #[arg(long, allow_hyphen_values = true)]
+    pub port: Option<String>,
+}
+
+impl DashboardArgs {
+    /// The Instance and the port, validated before anything is read or bound (exit 2).
+    pub fn validate(&self) -> Result<(InstanceId, Option<DashboardPort>), AppError> {
+        let id = parse_id(&self.instance_id)?;
+        let port = self
+            .port
+            .as_deref()
+            .map(|text| {
+                text.parse::<DashboardPort>().map_err(|e: ValueError| {
+                    AppError::invalid(e.problem, "nothing was started", e.fix)
+                })
+            })
+            .transpose()?;
+        Ok((id, port))
+    }
 }
 
 #[derive(Debug, Args)]
