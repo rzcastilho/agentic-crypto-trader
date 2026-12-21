@@ -1,5 +1,6 @@
 //! Provenance and configuration types (data-model.md §3). Resolution itself lives in `resolve`.
 
+pub mod ai;
 pub mod file;
 pub mod limits;
 pub mod resolve;
@@ -253,6 +254,8 @@ pub struct SettingsLayer {
     pub allocation: Option<Allocation>,
     pub port: Option<DashboardPort>,
     pub limits: BTreeMap<LimitKey, LimitValue>,
+    /// The `[ai]` table (feature 004).
+    pub ai: ai::AiLayer,
 }
 
 /// One row of the `settings` view (`key`, `label`, `value`, `source`).
@@ -276,6 +279,8 @@ pub struct ResolvedConfig {
     pub port: Option<Sourced<DashboardPort>>,
     /// In `limits::LIMITS` table order.
     pub limits: [Sourced<LimitValue>; 13],
+    /// The `ai.*` settings (feature 004); none is a risk limit.
+    pub ai: ai::AiConfig,
 }
 
 impl ResolvedConfig {
@@ -296,6 +301,7 @@ impl ResolvedConfig {
             allocation: Sourced::default_value(Allocation::DEFAULT),
             port: None,
             limits,
+            ai: ai::AiConfig::default(),
         }
     }
 
@@ -357,6 +363,7 @@ impl ResolvedConfig {
                 &limit.source,
             )
         }));
+        rows.extend(self.ai.settings());
         rows
     }
 }
@@ -535,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_view_lists_six_settings_then_thirteen_limits_in_order() {
+    fn settings_view_lists_six_settings_then_thirteen_limits_then_the_ai_keys_in_order() {
         let rows = ResolvedConfig::with_defaults(pair(), Interval::H1).settings();
         let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(
@@ -543,8 +550,9 @@ mod tests {
             ["exchange", "pair", "interval", "mode", "allocation", "port"]
         );
         let limit_keys: Vec<_> = LimitKey::ALL.iter().map(|k| k.key()).collect();
-        assert_eq!(&keys[6..], limit_keys.as_slice());
-        assert_eq!(rows.len(), 19);
+        assert_eq!(&keys[6..19], limit_keys.as_slice());
+        assert!(keys[19..].iter().all(|k| k.starts_with("ai.")));
+        assert_eq!(rows.len(), 19 + 11);
     }
 
     #[test]

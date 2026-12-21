@@ -13,9 +13,14 @@ pub mod retention;
 pub mod summary;
 pub mod trail;
 pub mod verify;
+pub mod warnings;
 
-/// Version of the stored record format; written into every envelope (`Envelope.v`).
-pub const RECORD_FORMAT_VERSION: u32 = 1;
+/// Newest version of the stored record format; new decisions are written with it into the
+/// envelope (`Envelope.v`). Version 1 entries stay readable and verifiable.
+pub const RECORD_FORMAT_VERSION: u32 = 2;
+
+/// The first record format (feature 003): decision records without agents.
+pub const RECORD_FORMAT_V1: u32 = 1;
 
 use std::path::Path;
 use std::sync::Arc;

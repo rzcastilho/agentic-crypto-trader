@@ -7,16 +7,13 @@
 //!
 //! # Read-side upgrade path (FR-034, FR-035)
 //!
-//! `v1 → current`: the current format is v1, so [`decode_envelope`] and [`decode_entry`] hand
-//! back v1 entries as they are stored. When a v2 is introduced:
-//!
-//! 1. add a `mod entry_v2` next to `entry_v1` that decodes the v2 body;
-//! 2. have `entry_v1` convert what it reads into the current in-memory types (the upgrade on
-//!    read), and dispatch on `Envelope.v` in [`decode_envelope`] and [`decode_entry`];
-//! 3. raise `RECORD_FORMAT_VERSION`; trails already on disk are never rewritten, because the
-//!    hash chain covers their stored bytes;
-//! 4. keep the committed `tests/fixtures/audit/trail-v1/` fixture and its tests green: it is the
-//!    proof that an old trail still verifies. The fixture is never regenerated.
+//! `v1 → v2`: [`decode_envelope`] and [`decode_entry`] dispatch on `Envelope.v` to `entry_v1` or
+//! `entry_v2`; [`decode_decision`] gives a reader one in-memory type (`DecisionRecordV2`) for
+//! both, upgrading a v1 record on read. Trails already on disk are never rewritten, because the
+//! hash chain covers their stored bytes. The committed `tests/fixtures/audit/trail-v1/` fixture
+//! and its tests stay green: it is the proof that an old trail still verifies. It is never
+//! regenerated. When a v3 is introduced, repeat the pattern: a `mod entry_v3`, an upgrade in
+//! [`decode_decision`], and `RECORD_FORMAT_VERSION` raised.
 
 use std::fmt;
 
@@ -24,7 +21,7 @@ use serde::Deserialize;
 
 use super::RECORD_FORMAT_VERSION;
 use super::envelope::{EntryKind, Envelope};
-use super::record::{Correction, DecisionRecord};
+use super::record::{Correction, DecisionRecord, DecisionRecordV2};
 use crate::clock::format_rfc3339;
 
 /// Why a trail line cannot be decoded.
@@ -84,7 +81,25 @@ pub fn decode_envelope(line: &[u8]) -> Result<Envelope, DecodeError> {
 
 /// Decode the `entry` of an envelope whose hash and chain position already checked out.
 pub fn decode_entry(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
-    entry_v1::facts(envelope)
+    match envelope.v {
+        1 => entry_v1::facts(envelope),
+        _ => entry_v2::facts(envelope),
+    }
+}
+
+/// The decision of a `kind = "decision"` envelope as the current in-memory type: a v2 entry as
+/// stored, a v1 entry upgraded on read (no agents ran, empty lists, `ai_cost = "0"`). The stored
+/// bytes are never rewritten (research B16).
+pub fn decode_decision(envelope: &Envelope) -> Result<DecisionRecordV2, DecodeError> {
+    if envelope.kind != EntryKind::Decision {
+        return Err(DecodeError::Unreadable(
+            "the entry is not a decision".into(),
+        ));
+    }
+    match envelope.v {
+        1 => entry_v1::decision(envelope).map(|r| DecisionRecordV2::upgrade_v1(&r)),
+        _ => entry_v2::decision(envelope),
+    }
 }
 
 /// Best-effort `(record_id, written_at)` of an entry whose bytes cannot be trusted, for naming it
@@ -130,6 +145,12 @@ mod entry_v1 {
             .map_err(|e| DecodeError::Unreadable(format!("the entry is not an envelope: {e}")))
     }
 
+    pub(super) fn decision(envelope: &Envelope) -> Result<DecisionRecord, DecodeError> {
+        let r: DecisionRecord = serde_json::from_str(envelope.entry_bytes())
+            .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+        Ok(r)
+    }
+
     pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
         let bytes = envelope.entry_bytes();
         let unreadable =
@@ -155,6 +176,45 @@ mod entry_v1 {
     }
 }
 
+/// Decoder for record format 2 (data-model.md §10). A decision must also satisfy
+/// `DecisionRecordV2::validate`; a correction keeps the v1 shape.
+mod entry_v2 {
+    use super::{
+        Correction, DecisionRecordV2, DecodeError, EntryFacts, EntryKind, Envelope, format_rfc3339,
+    };
+
+    pub(super) fn decision(envelope: &Envelope) -> Result<DecisionRecordV2, DecodeError> {
+        let record: DecisionRecordV2 = serde_json::from_str(envelope.entry_bytes())
+            .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+        record
+            .validate()
+            .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+        Ok(record)
+    }
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        match envelope.kind {
+            EntryKind::Decision => {
+                let r = decision(envelope)?;
+                Ok(EntryFacts {
+                    record_id: r.record_id.to_string(),
+                    written_at: format_rfc3339(r.written_at),
+                    corrects: None,
+                })
+            }
+            EntryKind::Correction => {
+                let c: Correction = serde_json::from_str(envelope.entry_bytes())
+                    .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+                Ok(EntryFacts {
+                    record_id: c.record_id.to_string(),
+                    written_at: format_rfc3339(c.written_at),
+                    corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
+                })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,10 +229,10 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_reported_even_when_it_added_fields() {
-        let text = line(2, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
+        let text = line(3, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
         assert_eq!(
             decode_envelope(text.as_bytes()).unwrap_err(),
-            DecodeError::Unsupported { version: 2 }
+            DecodeError::Unsupported { version: 3 }
         );
     }
 

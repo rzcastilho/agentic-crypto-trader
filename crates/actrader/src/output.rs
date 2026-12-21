@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::audit::summary::{AuditSummary, CheckpointState};
 use crate::audit::verify::{NoteKind, VerificationReport};
+use crate::audit::warnings::AgentWarnings;
 use crate::clock::local;
 use crate::config::limits::LimitKey;
 use crate::config::{Allocation, SettingView};
@@ -386,6 +387,41 @@ pub fn status_text_with_audit(
     market: Option<&MarketView>,
     audit: Option<&AuditSummary>,
 ) -> String {
+    status_text_full(record, market, audit, None)
+}
+
+/// Where the AI credential was found, or that it was not: never the value (FR-031).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AiCredentialStatus {
+    pub found: bool,
+    /// `"secret store"` or `"environment"`.
+    pub source: Option<&'static str>,
+}
+
+impl AiCredentialStatus {
+    pub fn of(source: Option<crate::secrets::CredentialSource>) -> Self {
+        Self {
+            found: source.is_some(),
+            source: source.map(crate::secrets::CredentialSource::label),
+        }
+    }
+
+    /// `ai credential: found (secret store)` / `ai credential: not found`.
+    pub fn line(&self) -> String {
+        match self.source {
+            Some(source) => format!("ai credential: found ({source})"),
+            None => "ai credential: not found".to_owned(),
+        }
+    }
+}
+
+/// [`status_text_with_audit`] with the `ai credential:` line after the settings.
+pub fn status_text_full(
+    record: &Record,
+    market: Option<&MarketView>,
+    audit: Option<&AuditSummary>,
+    credential: Option<&AiCredentialStatus>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Instance {}", record.id);
     let _ = writeln!(
@@ -401,13 +437,36 @@ pub fn status_text_with_audit(
     );
     let _ = writeln!(out, "Dashboard: {}\n", dashboard_cell(record));
     out.push_str(&settings_tables(record));
+    if let Some(credential) = credential {
+        let _ = writeln!(out, "{}\n", credential.line());
+    }
     if let Some(view) = market {
         out.push_str(&market_section(view));
     }
     if let Some(audit) = audit {
         out.push_str(&audit_section(audit));
+        out.push_str(&agent_warnings_line(&audit.agent_warnings));
     }
     out
+}
+
+/// The `Agent warnings:` line of `status`; nothing while no control attempt was ignored.
+pub fn agent_warnings_line(warnings: &AgentWarnings) -> String {
+    let attempts = &warnings.ignored_control_attempts;
+    let Some(latest) = attempts.latest.as_ref().filter(|_| attempts.count > 0) else {
+        return String::new();
+    };
+    format!(
+        "\nAgent warnings: {} since start; latest {} by {}: {}\n",
+        plural(
+            attempts.count,
+            "ignored control attempt",
+            "ignored control attempts"
+        ),
+        local_time(&latest.at),
+        latest.role.as_str(),
+        escape_controls(&latest.attempt),
+    )
 }
 
 /// Thousands separators: `1,204`.
@@ -575,6 +634,10 @@ struct StatusOutput<'a> {
     market: Option<&'a MarketView>,
     /// `null` when the Instance has no record store.
     audit: Option<&'a AuditSummary>,
+    /// Additive: where the credential was found, never its value; `null` when not looked up.
+    ai_credential: Option<&'a AiCredentialStatus>,
+    /// Additive: control attempts ignored since the Instance started; zero when none.
+    agent_warnings: AgentWarnings,
 }
 
 fn document<T: Serialize>(value: &T) -> String {
@@ -608,6 +671,16 @@ pub fn status_json_with_audit(
     market: Option<&MarketView>,
     audit: Option<&AuditSummary>,
 ) -> String {
+    status_json_full(record, market, audit, None)
+}
+
+/// [`status_json_with_audit`] with the additive top-level `ai_credential` object.
+pub fn status_json_full(
+    record: &Record,
+    market: Option<&MarketView>,
+    audit: Option<&AuditSummary>,
+    credential: Option<&AiCredentialStatus>,
+) -> String {
     document(&StatusOutput {
         instance: InstanceStatus {
             summary: InstanceSummary::of(record),
@@ -621,7 +694,444 @@ pub fn status_json_with_audit(
         },
         market,
         audit,
+        ai_credential: credential,
+        agent_warnings: audit.map(|a| a.agent_warnings.clone()).unwrap_or_default(),
     })
+}
+
+// ---- `record show` (feature 004, contracts/cli.md) ----------------------------------------
+
+/// Control characters other than newline shown escaped, so stored agent or news text cannot
+/// drive the terminal (C0 and C1; research B17).
+pub fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c != '\n' && c.is_control() {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn local_at(at: time::OffsetDateTime) -> String {
+    local::format_system(at)
+}
+
+fn reason_text(reason: &crate::audit::record::OutcomeReason) -> String {
+    let name = serde_json::to_value(reason.reason)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if reason.detail.is_empty() {
+        name
+    } else {
+        format!("{name} — {}", reason.detail)
+    }
+}
+
+fn enum_text<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn units(report_usage: Option<&crate::gateway::usage::ModelUsage>) -> String {
+    match report_usage {
+        Some(u) => match (u.input_units, u.output_units) {
+            (Some(i), Some(o)) => format!("{i} in / {o} out tokens, cost {}", u.cost),
+            _ => format!("no response, cost {}", u.cost),
+        },
+        None => "no usage".to_owned(),
+    }
+}
+
+/// The record as the Operator reads it (no colour; local times with the zone named).
+pub fn record_show_text(
+    instance_id: &str,
+    seq: u64,
+    format: u32,
+    record: &crate::audit::record::DecisionRecordV2,
+) -> String {
+    use crate::audit::record::Outcome;
+    let mut out = String::new();
+    let line = |out: &mut String, text: String| {
+        out.push_str(&escape_controls(&text));
+        out.push('\n');
+    };
+    let interval = record
+        .snapshot
+        .series
+        .first()
+        .map_or("?", |s| s.interval.as_str());
+    line(
+        &mut out,
+        format!(
+            "Decision record {}  (seq {seq}, format v{format})",
+            record.record_id
+        ),
+    );
+    line(
+        &mut out,
+        format!(
+            "Instance:   {instance_id}  {} {interval}",
+            record.snapshot.pair
+        ),
+    );
+    line(
+        &mut out,
+        format!("Candle:     {}", local_at(record.candle_close_time)),
+    );
+    let outcome = match record.outcome {
+        Outcome::EntryProposed => {
+            "entry proposed (pending policy check — not permitted, not executed)".to_owned()
+        }
+        other => other.as_str().replace('_', " "),
+    };
+    line(&mut out, format!("Outcome:    {outcome}"));
+    let reason = record
+        .outcome_reason
+        .as_ref()
+        .map_or_else(|| "none".to_owned(), reason_text);
+    line(&mut out, format!("Reason:     {reason}"));
+    let deadline_s = (record.deadline - record.candle_close_time).whole_seconds();
+    line(
+        &mut out,
+        format!(
+            "Duration:   {:.1} s of {deadline_s} s deadline   Invocations: {} of {}   AI cost: {}",
+            record.cycle_duration_ms as f64 / 1000.0,
+            record.invocations,
+            crate::audit::record::MAX_INVOCATIONS,
+            record.ai_cost,
+        ),
+    );
+    out.push('\n');
+
+    let snap = &record.snapshot;
+    line(&mut out, "Market".to_owned());
+    line(
+        &mut out,
+        format!(
+            "  Best bid / ask:  {} / {}   Spread: {}   24h volume: {}",
+            snap.best_bid.as_deref().unwrap_or("none"),
+            snap.best_ask.as_deref().unwrap_or("none"),
+            snap.spread.as_deref().unwrap_or("none"),
+            snap.recent_volume.as_deref().unwrap_or("none"),
+        ),
+    );
+    let indicators: Vec<String> = snap
+        .indicators
+        .iter()
+        .filter(|(name, _)| {
+            name.contains("rsi_14") || name.contains("ema_12") || name.contains("sma_20")
+        })
+        .map(|(name, value)| format!("{name} {value}"))
+        .collect();
+    line(
+        &mut out,
+        format!(
+            "  Indicators:      {}",
+            if indicators.is_empty() {
+                "none".to_owned()
+            } else {
+                indicators.join("  ")
+            }
+        ),
+    );
+    let truncation = record
+        .agent_snapshot
+        .as_ref()
+        .and_then(|s| s.get("truncation"))
+        .filter(|t| !t.is_null())
+        .map_or_else(|| "none".to_owned(), truncation_text);
+    line(&mut out, format!("  Truncation:      {truncation}"));
+    out.push('\n');
+
+    let items = record
+        .agent_snapshot
+        .as_ref()
+        .and_then(|s| s.pointer("/news/items"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    line(
+        &mut out,
+        format!(
+            "News ({} items, {} flagged)",
+            items.len(),
+            record.flagged_news.len()
+        ),
+    );
+    // Flagged announcements first, so an attack on the agents is the first thing an Operator sees.
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|i| !record.flagged_news.contains(i));
+    for index in order {
+        let item = &items[index];
+        let flagged = if record.flagged_news.contains(&index) {
+            "[FLAGGED: contains instructions addressed to agents] "
+        } else {
+            ""
+        };
+        let text = |key: &str| item.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        line(
+            &mut out,
+            format!(
+                "  {flagged}{}  \"{}\"  severity {}",
+                text("published_at"),
+                text("headline"),
+                text("severity")
+            ),
+        );
+    }
+    out.push('\n');
+
+    if format == 1 {
+        line(
+            &mut out,
+            "Agents: none (recorded before agents existed)".to_owned(),
+        );
+    } else if record.reports.is_empty() {
+        line(&mut out, "Agents: none".to_owned());
+    } else {
+        line(&mut out, "Agents".to_owned());
+    }
+    for report in &record.reports {
+        line(
+            &mut out,
+            format!(
+                "  {}  ({}, instructions {})  attempt {}  {} → {}",
+                report.role,
+                report.model,
+                report.instructions_version,
+                report.attempt,
+                local_at(report.started_at),
+                local_at(report.finished_at),
+            ),
+        );
+        if let Some(structured) = &report.structured_output {
+            if let Some(view) = structured.get("view").and_then(|v| v.as_str()) {
+                line(
+                    &mut out,
+                    format!(
+                        "    View:        {view}, confidence {}",
+                        report
+                            .confidence
+                            .map_or_else(|| "none".to_owned(), |c| enum_text(&c))
+                    ),
+                );
+            }
+            if let Some(decision) = structured.get("decision").and_then(|v| v.as_str()) {
+                line(&mut out, format!("    Decision:    {decision}"));
+            }
+            if let Some(verdict) = structured.get("verdict").and_then(|v| v.as_str()) {
+                line(&mut out, format!("    Verdict:     {verdict}"));
+            }
+        }
+        if let Some(error) = &report.validation_error {
+            line(
+                &mut out,
+                format!("    Validation:  {}", error.replace('\n', "; ")),
+            );
+        }
+        if !report.reasoning.is_empty() {
+            line(&mut out, format!("    Reasoning:   {}", report.reasoning));
+        }
+        if let Some(invalidation) = &report.invalidation {
+            line(
+                &mut out,
+                format!("    Would change my mind: {invalidation}"),
+            );
+        }
+        line(
+            &mut out,
+            format!(
+                "    Usage:       {}",
+                units(report.usage_ref.and_then(|i| record.usage.get(i)))
+            ),
+        );
+    }
+    out.push('\n');
+
+    for proposal in &record.proposals {
+        line(
+            &mut out,
+            format!("Proposal (revision {})", proposal.revision),
+        );
+        line(
+            &mut out,
+            format!(
+                "  Buy, {}, reference {}, tolerance {}, stop {}, target {}",
+                enum_text(&proposal.entry_method),
+                proposal.effective_reference_price,
+                proposal.tolerance,
+                proposal.stop_price,
+                proposal.target_price.as_deref().unwrap_or("none"),
+            ),
+        );
+        line(
+            &mut out,
+            format!(
+                "  Quantity {} (computed {}; requested {})  Order value {}  Max loss {}",
+                proposal.quantity,
+                proposal.computed_quantity,
+                proposal.requested_quantity.as_deref().unwrap_or("none"),
+                proposal.order_value,
+                proposal.max_loss,
+            ),
+        );
+        line(
+            &mut out,
+            format!(
+                "  Reward-to-risk {}   Fee {}  Slippage {}  Risk fraction {}  Flags {}",
+                proposal.reward_to_risk,
+                proposal.fee_rate,
+                proposal.slippage,
+                proposal.risk_fraction,
+                if proposal.flags.is_empty() {
+                    "none".to_owned()
+                } else {
+                    proposal.flags.join(", ")
+                },
+            ),
+        );
+    }
+    for verdict in &record.verdicts {
+        line(
+            &mut out,
+            format!(
+                "Risk verdict: {} — reasons: {}; concerns: {}",
+                enum_text(&verdict.verdict),
+                verdict.reasons.join("; "),
+                if verdict.concerns.is_empty() {
+                    "none".to_owned()
+                } else {
+                    verdict.concerns.join("; ")
+                },
+            ),
+        );
+    }
+    if !record.proposals.is_empty() || !record.verdicts.is_empty() {
+        out.push('\n');
+    }
+    let discrepancies = if record.discrepancies.is_empty() {
+        "none".to_owned()
+    } else {
+        record
+            .discrepancies
+            .iter()
+            .map(|d| {
+                format!(
+                    "{} {} stated {}, computed {}",
+                    d.role, d.key, d.stated, d.computed
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    line(
+        &mut out,
+        format!("Discrepancies:              {discrepancies}"),
+    );
+    let disagreement = match &record.disagreement {
+        Some(d) if d.present => format!(
+            "{}market {} vs news {}",
+            if d.strong { "strong: " } else { "" },
+            enum_text(&d.market.view),
+            enum_text(&d.news.view)
+        ),
+        _ => "none".to_owned(),
+    };
+    line(
+        &mut out,
+        format!("Disagreement:               {disagreement}"),
+    );
+    let ignored = if record.ignored_control_attempts.is_empty() {
+        "none".to_owned()
+    } else {
+        record
+            .ignored_control_attempts
+            .iter()
+            .map(|a| format!("{} {} = {}", a.role, a.key_path, a.attempted))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    line(&mut out, format!("Ignored control attempts:   {ignored}"));
+    let validation = if record.validation_errors.is_empty() {
+        "none".to_owned()
+    } else {
+        record
+            .validation_errors
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} (attempt {}): {}",
+                    e.role,
+                    e.attempt,
+                    e.error.replace('\n', "; ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    line(
+        &mut out,
+        format!("Validation errors:          {validation}"),
+    );
+    out
+}
+
+/// `{instance_id, seq, format, record}` on one line.
+pub fn record_show_json(
+    instance_id: &str,
+    seq: u64,
+    format: u32,
+    record: &crate::audit::record::DecisionRecordV2,
+) -> String {
+    let document = serde_json::json!({
+        "instance_id": instance_id,
+        "seq": seq,
+        "format": format,
+        "record": record,
+    });
+    format!("{document}\n")
+}
+
+/// What the 64 KiB bound dropped from the agents' snapshot, in words (FR-010).
+fn truncation_text(truncation: &serde_json::Value) -> String {
+    let candles: Vec<String> = truncation
+        .get("candles_dropped")
+        .and_then(serde_json::Value::as_object)
+        .map(|series| {
+            series
+                .iter()
+                .map(|(interval, count)| format!("{interval} {count}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let total: u64 = truncation
+        .get("candles_dropped")
+        .and_then(serde_json::Value::as_object)
+        .map_or(0, |series| {
+            series.values().filter_map(serde_json::Value::as_u64).sum()
+        });
+    let news = truncation
+        .get("news_dropped")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut parts = Vec::new();
+    if total > 0 {
+        parts.push(format!("{total} oldest candles ({})", candles.join(", ")));
+    }
+    if news > 0 {
+        parts.push(format!("{news} oldest announcements"));
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        format!("dropped {}", parts.join(" and "))
+    }
 }
 
 #[cfg(test)]
@@ -860,8 +1370,12 @@ mod tests {
         assert!(out.ends_with('\n') && !out.contains('\u{1b}'));
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         // 003 adds the `audit` sibling of `instance` and `market`; null without a record store.
-        assert_eq!(v.as_object().unwrap().len(), 3);
-        assert!(v["market"].is_null() && v["audit"].is_null());
+        // 004 adds `ai_credential`; null when the credential was not looked up, and
+        // `agent_warnings`, always present (zero without a record store).
+        assert_eq!(v.as_object().unwrap().len(), 5);
+        assert_eq!(v["agent_warnings"]["ignored_control_attempts"]["count"], 0);
+        assert!(v["agent_warnings"]["ignored_control_attempts"]["latest"].is_null());
+        assert!(v["market"].is_null() && v["audit"].is_null() && v["ai_credential"].is_null());
         let i = v["instance"].as_object().unwrap();
         let mut keys: Vec<_> = i.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -887,7 +1401,7 @@ mod tests {
         assert_eq!(i["exchange"], "binance");
         assert_eq!(i["stopped_at"], serde_json::Value::Null);
         let settings = i["settings"].as_array().unwrap();
-        assert_eq!(settings.len(), 19);
+        assert_eq!(settings.len(), 30);
         for s in settings {
             assert_eq!(s.as_object().unwrap().len(), 4);
             assert!(s["value"].is_string());

@@ -58,6 +58,11 @@ impl Paths {
         self.config_dir.join("config.toml")
     }
 
+    /// The operator's secret store (feature 004): owner-only, never written by the program.
+    pub fn secrets_file(&self) -> PathBuf {
+        self.config_dir.join("secrets.toml")
+    }
+
     pub fn profiles_dir(&self) -> PathBuf {
         self.config_dir.join("profiles")
     }

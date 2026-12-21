@@ -101,6 +101,7 @@ fn close(hours: i64, history: i64) -> CandleClose {
         close_time: T0 + TimeDuration::hours(hours),
         view: state.view(now),
         series: state.audit_series(),
+        candles: Default::default(),
     }
 }
 
@@ -374,6 +375,7 @@ async fn a_started_instance_records_each_live_close_and_stops_cleanly() {
         ids: Arc::new(SequenceIdGenerator::new()),
         startup_pause: None,
         market_load_timeout: instance::MARKET_LOAD_TIMEOUT,
+        agents: None,
     };
     let config = ResolvedConfig::with_defaults(pair(), Interval::H1);
     let started = instance::start(&deps, exchange.clone(), &config, None)

@@ -15,8 +15,10 @@ clap = { version = "4", features = ["derive"] }
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 jiff = "0.2"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 rust_decimal = "1"
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

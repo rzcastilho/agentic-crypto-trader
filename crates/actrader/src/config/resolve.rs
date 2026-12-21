@@ -5,6 +5,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
+use super::ai::AiLayer;
 use super::file;
 use super::limits::{self, LimitKey, LimitValue, Syntax};
 use super::{
@@ -158,6 +159,7 @@ pub fn resolve(pair: Pair, interval: Interval, layers: &[Layer]) -> ResolvedConf
         for (&key, &value) in &s.limits {
             config.limits[key as usize] = stamp(value, &layer.source);
         }
+        config.ai.apply(&s.ai, &layer.source);
     }
     config
 }
@@ -219,6 +221,7 @@ impl RawSettings {
                     .iter()
                     .filter_map(|arg| parse_limit_arg(arg, source, &mut errors))
                     .collect(),
+                ai: AiLayer::default(),
             };
         (layer, errors)
     }

@@ -88,6 +88,7 @@ async fn rig() -> Rig {
         ids: Arc::new(SequenceIdGenerator::new()),
         startup_pause: None,
         market_load_timeout: instance::MARKET_LOAD_TIMEOUT,
+        agents: None,
     };
     let faults = AuditFaults::new();
     let config = ResolvedConfig::with_defaults(pair(), Interval::H1);

@@ -69,6 +69,8 @@ pub struct CandleClose {
     pub close_time: OffsetDateTime,
     pub view: MarketView,
     pub series: Vec<SeriesSnapshot>,
+    /// Every required series as the agents are shown it (feature 004).
+    pub candles: std::collections::BTreeMap<Interval, super::agent_view::AgentSeries>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,15 +175,25 @@ impl Shared {
         let Some(closes) = &self.config.closes else {
             return;
         };
-        let (view, series) = {
+        let (view, series, candles) = {
             let state = self.state();
-            (state.view(self.now()), state.audit_series())
+            let candles = state
+                .warm_up()
+                .required()
+                .iter()
+                .filter_map(|interval| {
+                    let closed = state.series(*interval)?.closed();
+                    Some((*interval, super::agent_view::AgentSeries::of(closed.iter())))
+                })
+                .collect();
+            (state.view(self.now()), state.audit_series(), candles)
         };
         // A runner that has gone (halted or stopping) simply stops hearing about closes.
         let _ = closes.send(CandleClose {
             close_time,
             view,
             series,
+            candles,
         });
     }
 

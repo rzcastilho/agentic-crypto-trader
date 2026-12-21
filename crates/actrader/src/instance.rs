@@ -39,6 +39,44 @@ pub struct Deps {
     pub startup_pause: Option<Duration>,
     /// How long loading the market may take before the start fails ([`MARKET_LOAD_TIMEOUT`]).
     pub market_load_timeout: Duration,
+    /// The model gateway and news source the cycle runner uses; `None` runs the placeholder
+    /// cycles of feature 003 (tests only: the binary always builds the production team).
+    pub agents: Option<crate::audit::cycle::AgentTeam>,
+}
+
+/// The production agent team: the Anthropic provider behind the gateway, the tier→model mapping
+/// and prices from the resolved `ai.*` settings. `url` is the `ACTRADER_ANTHROPIC_URL` override.
+pub fn production_agents(
+    credential: crate::secrets::AiCredential,
+    ai: &crate::config::ai::AiConfig,
+    url: Option<String>,
+    clock: Arc<dyn Clock>,
+) -> Result<crate::audit::cycle::AgentTeam, AppError> {
+    let provider =
+        crate::gateway::anthropic::AnthropicProvider::from_env(credential.into_secret(), url)?;
+    let gateway = crate::gateway::Gateway::new(
+        Arc::new(provider),
+        clock,
+        crate::gateway::GatewayConfig::from_ai(ai),
+    );
+    Ok(crate::audit::cycle::AgentTeam {
+        gateway: Arc::new(gateway),
+        news: production_news(),
+    })
+}
+
+/// Binance announcements, at `ACTRADER_ANNOUNCEMENTS_URL` when that is set. An override that is
+/// neither `https://` nor loopback is not used: the snapshot then says news is unavailable. The
+/// log line names the cause only, never an announcement.
+fn production_news() -> Arc<dyn crate::news::NewsSource> {
+    let url = std::env::var(crate::news::binance::URL_VAR).ok();
+    match crate::news::binance::BinanceAnnouncements::from_env(url) {
+        Ok(source) => Arc::new(source),
+        Err(error) => {
+            tracing::warn!(%error, "announcements source not used");
+            Arc::new(crate::news::NoNews)
+        }
+    }
 }
 
 /// Loading the trading rules and the warm-up history may take this long, rate-limit pauses
@@ -427,6 +465,10 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 Arc::clone(&audit_head),
             )
             .with_oplog(&oplog);
+            let runner = match &deps.agents {
+                Some(team) => runner.with_agents(team.clone()),
+                None => runner,
+            };
             let halting = Arc::clone(&owned);
             let halting_log = oplog.clone();
             let cycle = Some(CycleTask::spawn(runner, closed, move |error| {
@@ -577,6 +619,7 @@ mod tests {
             ids: Arc::new(SequenceIdGenerator::new()),
             startup_pause: None,
             market_load_timeout: MARKET_LOAD_TIMEOUT,
+            agents: None,
         }
     }
 

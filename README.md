@@ -13,6 +13,8 @@ actrader status <id> --json    # { "instance": {…}, "market": {…} | null }
 actrader stop <id>             # closes the live feed and releases every connection
 actrader verify <id>           # checks the Instance's audit trail; exit 0 intact, 1 failed
 actrader verify <id> --json    # one document, shaped by the verify-report schema
+actrader record show <id>      # the latest Decision Record: agents, proposal, verdicts, outcome
+actrader record show <id> --id <record-id> [--json]
 ```
 
 `start` refuses a pair the exchange does not list or does not trade on spot (exit 2, with the
@@ -85,10 +87,57 @@ with stage timings; `ACTRADER_LOG` only filters stderr. A failing log is a warni
 Raw best bid/ask observations are kept for a year; older whole days are replaced by one summary per
 candle of the Instance's interval. Closed candles and the trail are never compacted.
 
+## Agent team
+
+At every on-time candle close the Instance runs four agents through the model gateway: a market
+analyst and a news analyst (in parallel, blind to each other), then a strategist, then a risk
+manager. The system sizes any entry itself and the risk manager can only approve, reduce or veto
+it. The outcome is one Decision Record: `no_action`, `entry_proposed` (a proposal only — nothing is
+ever ordered in this version), `abandoned` or `skipped`. Read it with `actrader record show`.
+
+### Credential
+
+`start` needs a model provider credential and refuses to start without one (exit 1, nothing
+created). It is never a command-line option. It is read from, in order:
+
+1. `<home>/config/secrets.toml`, key `ai_provider_api_key`. The file must be owner-only
+   (`chmod 600`); a group- or world-readable file is refused without being read.
+2. The `ACTRADER_AI_API_KEY` environment variable.
+
+```toml
+# <home>/config/secrets.toml (mode 0600)
+ai_provider_api_key = "sk-ant-..."
+```
+
+`status` reports only where the credential came from, never its value.
+
+### `ai.*` settings
+
+An `[ai]` table in the account or profile configuration (the same layers as the other settings;
+`status` shows each value with its source). None is a risk limit and no agent can change them.
+
+```toml
+[ai]
+provider = "anthropic"                    # the only provider in this version
+
+[ai.model]
+standard = "claude-sonnet-5-5"            # analysts
+advanced = "claude-opus-5-5"              # strategist and risk manager
+
+[ai.tier]
+market_analyst = "standard"               # move a role to another tier
+
+[ai.price.standard]                       # per million tokens; unset prices make the cost "unknown"
+input_per_mtok = "3"
+output_per_mtok = "15"
+```
+
 ## Environment
 
 | Variable | Effect |
 |---|---|
+| `ACTRADER_AI_API_KEY` | model provider credential, used when `secrets.toml` has none |
+| `ACTRADER_ANTHROPIC_URL` | override the model API base URL; `https://`, or `http://` for loopback hosts only |
 | `ACTRADER_HOME` | put configuration in `<home>/config` and state in `<home>/state` |
 | `ACTRADER_BINANCE_REST_URL` | override the exchange REST base URL; `http://` only for loopback hosts |
 | `ACTRADER_BINANCE_STREAM_URL` | override the exchange stream base URL; `ws://` only for loopback hosts |
@@ -107,6 +156,8 @@ mise install
 mise run check       # fmt, clippy -D warnings, hermetic tests, release build
 mise run deny        # licences and advisories
 mise run test-live   # ignored tests against the real public endpoints (needs network)
+mise run test-live-ai  # ignored tests against the real model API (needs network and a credential)
+mise run test-e2e    # ignored spawned-binary agent test on loopback stubs (waits up to 5 minutes)
 mise run fixtures    # regenerate the indicator oracle fixtures (ignored generator test)
 mise run fixtures-audit  # write the v1 audit-trail fixture (refuses to overwrite)
 ```

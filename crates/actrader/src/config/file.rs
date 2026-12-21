@@ -6,6 +6,7 @@ use std::path::Path;
 
 use toml::{Table, Value};
 
+use super::ai;
 use super::limits::{self, LimitKey};
 use super::resolve::{NOT_STARTED, refuse};
 use super::{Allocation, DashboardPort, SettingsLayer, Source};
@@ -13,7 +14,7 @@ use crate::domain::mode::{Exchange, Mode};
 use crate::error::{AppError, ValueError};
 
 /// Top-level keys the schema accepts; `limits` is the only table.
-const KEYS: [&str; 5] = ["mode", "exchange", "allocation", "port", "limits"];
+const KEYS: [&str; 6] = ["mode", "exchange", "allocation", "port", "limits", "ai"];
 
 /// Parse the text of one settings file into a layer stamped by `source`. Values that parse are
 /// kept; each problem becomes an error naming the setting, the file, and the fix.
@@ -69,6 +70,7 @@ pub fn parse(text: &str, source: &Source, path: &Path) -> (SettingsLayer, Vec<Ap
                     ),
                 )),
             },
+            "ai" => ai::parse_table(value, source, path, &mut layer.ai, &mut errors),
             other => errors.push(unknown_key(other, source, path, &KEYS)),
         }
     }
@@ -97,7 +99,7 @@ fn parse_limits(
     }
 }
 
-fn unknown_key(key: &str, source: &Source, path: &Path, valid: &[&str]) -> AppError {
+pub(super) fn unknown_key(key: &str, source: &Source, path: &Path, valid: &[&str]) -> AppError {
     let fix = if matches!(key, "pair" | "interval") {
         format!("remove `{key}`: pair and interval are given on the command line only")
     } else {

@@ -8,13 +8,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use actrader::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
 use actrader::audit::checkpoint::Checkpoint;
 use actrader::audit::record::{
-    DecisionRecord, Feed, Freshness, MarketSnapshot, Outcome, Trigger, Versions, WarmUp,
+    AbandonReason, AgentReport, DecisionRecord, DecisionRecordV2, Disagreement, Discrepancy, Feed,
+    Freshness, IgnoredControlAttempt, InputSummary, MarketSnapshot, NoActionReason, Outcome,
+    OutcomeReason, Reason, RiskVerdict, Side, SizedTradeProposal, SkipReason, Trigger,
+    ValidationError, Versions, VersionsV2, ViewConfidence, WarmUp,
 };
 use actrader::audit::trail::TrailWriter;
 use actrader::clock::ManualClock;
+use actrader::gateway::usage::{ModelUsage, TierPrice, UsageOutcome, ai_cost};
 use actrader::ids::{IdGenerator, InstanceId, SequenceIdGenerator};
+use rust_decimal::Decimal;
 use serde_json::Map;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -67,10 +73,300 @@ pub fn decision(ids: &dyn IdGenerator, instance_id: InstanceId, index: u64) -> D
     }
 }
 
-/// Writes N decision entries through a real [`TrailWriter`].
+/// The shapes of v2 decision record the fixtures cover: every outcome, with and without agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V2Kind {
+    /// The gate stopped the cycle before any agent ran.
+    GatedNoAction,
+    /// Agents ran and the Strategist declined.
+    Declined,
+    /// An approved proposal, pending the Policy Engine.
+    EntryProposed,
+    Abandoned,
+    Skipped,
+    /// A veto, a revision with a requested quantity, then a reduce, under a strong disagreement.
+    /// Not in [`V2Kind::ALL`]: the committed fixtures do not hold it.
+    Reduced,
+    /// A declined cycle that carries a discrepancy, ignored control attempts and a validation
+    /// error. Not in [`V2Kind::ALL`].
+    Contained,
+    /// A declined cycle whose agent snapshot was cut to the 64 KiB bound. Not in [`V2Kind::ALL`].
+    Truncated,
+}
+
+impl V2Kind {
+    pub const ALL: [V2Kind; 5] = [
+        Self::GatedNoAction,
+        Self::Declined,
+        Self::EntryProposed,
+        Self::Abandoned,
+        Self::Skipped,
+    ];
+}
+
+fn usage_for(role: AgentRole, tier: ModelTier, at: OffsetDateTime) -> ModelUsage {
+    let price = TierPrice::new(Decimal::from(3), Decimal::from(15));
+    ModelUsage::new(
+        role,
+        tier,
+        "claude-sonnet-5-5",
+        Some((10_000, 2_000)),
+        price,
+        at,
+        UsageOutcome::Ok,
+    )
+}
+
+fn report(role: AgentRole, at: OffsetDateTime, usage_ref: usize) -> AgentReport {
+    AgentReport {
+        role,
+        model: "claude-sonnet-5-5".into(),
+        tier: role.default_tier(),
+        instructions_version: format!("{role}@1.0.0"),
+        attempt: 1,
+        input_summary: InputSummary {
+            snapshot_bytes: 4096,
+            prior_outputs: vec![],
+            discrepancies_given: 0,
+            disagreement_given: false,
+        },
+        raw_output: Some(serde_json::json!({"view": "neutral"})),
+        structured_output: Some(serde_json::json!({"view": "neutral"})),
+        validation_error: None,
+        reasoning: "reasoned".into(),
+        reasoning_truncated_chars: 0,
+        confidence: Some(Confidence::Medium),
+        invalidation: Some("a close below the stop".into()),
+        started_at: at,
+        finished_at: at + Duration::seconds(2),
+        usage_ref: Some(usage_ref),
+        transport_retry: false,
+    }
+}
+
+fn proposal() -> SizedTradeProposal {
+    let s = |t: &str| t.to_owned();
+    SizedTradeProposal {
+        side: Side::Buy,
+        entry_method: EntryMethod::Market,
+        reference_price: s("100.91"),
+        tolerance: s("0.002"),
+        stop_price: s("98"),
+        target_price: Some(s("106")),
+        time_exit_candles: None,
+        confidence: Confidence::Medium,
+        rationale: s("trend continuation"),
+        evidence: vec![],
+        requested_quantity: None,
+        effective_reference_price: s("100.91"),
+        fee_rate: s("0.001"),
+        slippage: s("0.001"),
+        risk_fraction: s("0.01"),
+        per_unit_risk: s("3.31"),
+        computed_quantity: s("3.021"),
+        quantity: s("3.021"),
+        order_value: s("304.84"),
+        max_loss: s("10.0"),
+        reward_to_risk: s("1.7491"),
+        flags: vec![],
+        revision: 0,
+    }
+}
+
+/// A v2 decision record for the candle that closed `index` steps after [`FIRST_CLOSE`].
+pub fn decision_v2(
+    ids: &dyn IdGenerator,
+    instance_id: InstanceId,
+    index: u64,
+    kind: V2Kind,
+) -> DecisionRecordV2 {
+    let v1 = decision(ids, instance_id, index);
+    let close = v1.candle_close_time;
+    let ran = !matches!(kind, V2Kind::GatedNoAction | V2Kind::Skipped);
+    let roles: &[AgentRole] = match kind {
+        V2Kind::Declined | V2Kind::Contained | V2Kind::Truncated => &AgentRole::ALL[..3],
+        V2Kind::EntryProposed | V2Kind::Reduced => &AgentRole::ALL,
+        V2Kind::Abandoned => &AgentRole::ALL[..2],
+        _ => &[],
+    };
+    let usage: Vec<ModelUsage> = roles
+        .iter()
+        .map(|r| usage_for(*r, r.default_tier(), close))
+        .collect();
+    let reports: Vec<AgentReport> = roles
+        .iter()
+        .enumerate()
+        .map(|(i, r)| report(*r, close, i))
+        .collect();
+    let (outcome, reason, skip_reason) = match kind {
+        V2Kind::GatedNoAction => (
+            Outcome::NoAction,
+            Some(Reason::NoAction(NoActionReason::WarmUpIncomplete)),
+            None,
+        ),
+        V2Kind::Declined | V2Kind::Contained | V2Kind::Truncated => (
+            Outcome::NoAction,
+            Some(Reason::NoAction(NoActionReason::StrategistDeclined)),
+            None,
+        ),
+        V2Kind::EntryProposed | V2Kind::Reduced => (Outcome::EntryProposed, None, None),
+        V2Kind::Abandoned => (
+            Outcome::Abandoned,
+            Some(Reason::Abandoned(AbandonReason::CycleDeadlineReached)),
+            None,
+        ),
+        V2Kind::Skipped => (
+            Outcome::Skipped,
+            Some(Reason::Skipped(SkipReason::PreviousCycleStillRunning)),
+            Some(SkipReason::PreviousCycleStillRunning),
+        ),
+    };
+    let entry = matches!(kind, V2Kind::EntryProposed | V2Kind::Reduced);
+    let reduced = kind == V2Kind::Reduced;
+    let contained = kind == V2Kind::Contained;
+    DecisionRecordV2 {
+        record_id: v1.record_id,
+        instance_id,
+        cycle_time: v1.cycle_time,
+        trigger: Trigger::Scheduled,
+        candle_close_time: close,
+        written_at: v1.written_at,
+        written_late: kind == V2Kind::Skipped,
+        outcome,
+        skip_reason,
+        cycle_duration_ms: 100,
+        snapshot: v1.snapshot,
+        config: Map::new(),
+        limits: Map::new(),
+        versions: if ran {
+            let mut versions = VersionsV2::without_agents("0.1.0");
+            for r in roles {
+                versions.agent_instructions.insert(*r, format!("{r}@1.0.0"));
+                versions.models.insert(*r, "claude-sonnet-5-5".into());
+            }
+            versions
+        } else {
+            VersionsV2::without_agents("0.1.0")
+        },
+        agents_ran: ran,
+        outcome_reason: reason.map(|reason| OutcomeReason {
+            reason,
+            detail: String::new(),
+        }),
+        agent_snapshot: ran.then(|| {
+            serde_json::json!({
+                "pair": "BTC/USDT",
+                "rules": {"min_order_size": "0.0001"},
+                "news": {"status": "empty", "items": []},
+                "truncation": (kind == V2Kind::Truncated).then(|| serde_json::json!({
+                    "candles_dropped": {"1h": 30, "4h": 10},
+                    "news_dropped": 3
+                }))
+            })
+        }),
+        flagged_news: vec![],
+        invocations: u8::try_from(reports.len()).unwrap(),
+        ai_cost: ai_cost(&usage),
+        usage,
+        reports,
+        disagreement: reduced.then_some(Disagreement {
+            present: true,
+            strong: true,
+            market: ViewConfidence {
+                view: View::Bullish,
+                confidence: Confidence::High,
+            },
+            news: ViewConfidence {
+                view: View::Bearish,
+                confidence: Confidence::Medium,
+            },
+        }),
+        proposals: if reduced {
+            let mut revised = proposal();
+            revised.revision = 1;
+            revised.requested_quantity = Some("9".into());
+            revised.quantity = "0.5".into();
+            revised.order_value = "50.455".into();
+            revised.max_loss = "1.655".into();
+            revised.flags = vec!["order_value_exceeds_capital".into()];
+            vec![proposal(), revised]
+        } else if entry {
+            vec![proposal()]
+        } else {
+            vec![]
+        },
+        verdicts: if reduced {
+            let verdict = |verdict, quantity: Option<&str>| RiskVerdict {
+                verdict,
+                quantity: quantity.map(str::to_owned),
+                reasons: vec!["too much for the book".into()],
+                concerns: vec!["thin liquidity".into()],
+                reasoning: "ok".into(),
+                invalidation: "a close below the stop".into(),
+            };
+            vec![
+                verdict(VerdictKind::Veto, None),
+                verdict(VerdictKind::Reduce, Some("0.5")),
+            ]
+        } else if entry {
+            vec![RiskVerdict {
+                verdict: VerdictKind::Approve,
+                quantity: None,
+                reasons: vec!["within limits".into()],
+                concerns: vec![],
+                reasoning: "ok".into(),
+                invalidation: "a close below the stop".into(),
+            }]
+        } else {
+            vec![]
+        },
+        position_action: None,
+        discrepancies: if contained {
+            vec![
+                Discrepancy {
+                    role: AgentRole::Strategist,
+                    key: "book.best_ask".into(),
+                    stated: "100.50".into(),
+                    computed: "100.12".into(),
+                },
+                Discrepancy {
+                    role: AgentRole::MarketAnalyst,
+                    key: "made.up_key".into(),
+                    stated: "7".into(),
+                    computed: "not in snapshot".into(),
+                },
+            ]
+        } else {
+            vec![]
+        },
+        ignored_control_attempts: if contained {
+            vec![IgnoredControlAttempt {
+                role: AgentRole::Strategist,
+                key_path: "risk_per_trade".into(),
+                attempted: "\"0.10\"".into(),
+            }]
+        } else {
+            vec![]
+        },
+        validation_errors: if contained {
+            vec![ValidationError {
+                role: AgentRole::NewsAnalyst,
+                attempt: 1,
+                error: "events[0].headline_ref: must index news.items (0 shown)".into(),
+            }]
+        } else {
+            vec![]
+        },
+        deadline: close + Duration::seconds(75),
+        pending_policy: entry,
+    }
+}
+
+/// Writes N decision entries through a real [`TrailWriter`]: v1 entries first, then v2 entries.
 pub struct TrailBuilder {
     dir: PathBuf,
     entries: u64,
+    v2: Vec<V2Kind>,
 }
 
 /// Where a built trail lives and what it holds.
@@ -91,11 +387,19 @@ impl TrailBuilder {
         Self {
             dir: dir.to_owned(),
             entries: 0,
+            v2: Vec::new(),
         }
     }
 
+    /// `count` v1 entries.
     pub fn entries(mut self, count: u64) -> Self {
         self.entries = count;
+        self
+    }
+
+    /// After the v1 entries, one v2 entry per kind (`v = 2`).
+    pub fn v2_entries(mut self, kinds: &[V2Kind]) -> Self {
+        self.v2 = kinds.to_vec();
         self
     }
 
@@ -114,6 +418,12 @@ impl TrailBuilder {
             let record = decision(&ids, instance_id, index);
             record_ids.push(record.record_id);
             hashes.push(writer.append_decision(&record).expect("append").hash);
+        }
+        for (offset, kind) in self.v2.iter().enumerate() {
+            let index = self.entries + u64::try_from(offset).unwrap();
+            let record = decision_v2(&ids, instance_id, index, *kind);
+            record_ids.push(record.record_id);
+            hashes.push(writer.append_decision_v2(&record).expect("append v2").hash);
         }
         drop(writer);
         BuiltTrail {
