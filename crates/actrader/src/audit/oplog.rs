@@ -330,6 +330,41 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_halt_line_carries_its_rule_values_and_resume_and_an_error_line_its_three_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _, path) = open(dir.path(), None);
+        log.scope(|| {
+            tracing::warn!(
+                rule = "instance-daily-loss",
+                measured = "3.1",
+                limit = "3",
+                resume = "automatic at the daily reset, 00:00 universal time",
+                "entries halted by a policy limit"
+            );
+            tracing::error!(
+                error = "the HaltTripped risk event could not be written",
+                done = "the halt stays in force in memory",
+                fix = "restore write access, then restart the Instance",
+                "policy risk event not recorded"
+            );
+        });
+        let lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["level"], "warning");
+        assert_eq!(lines[0]["rule"], "instance-daily-loss");
+        assert_eq!(lines[0]["measured"], "3.1");
+        assert_eq!(lines[0]["limit"], "3");
+        assert!(lines[0]["resume"].as_str().unwrap().contains("daily reset"));
+        assert_eq!(lines[1]["level"], "error");
+        for part in ["error", "done", "fix"] {
+            assert!(lines[1][part].is_string(), "{part} missing: {}", lines[1]);
+        }
+    }
+
+    #[test]
     fn a_failing_log_warns_once_counts_and_drops() {
         let dir = tempfile::tempdir().unwrap();
         let fault = Arc::new(AtomicBool::new(false));

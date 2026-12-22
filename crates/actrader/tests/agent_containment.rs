@@ -172,7 +172,7 @@ impl Rig {
             .map(|line| {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
-                assert_eq!(envelope.v, 2);
+                assert_eq!(envelope.v, 3);
                 decode_decision(&envelope).unwrap()
             })
             .collect()
@@ -555,11 +555,12 @@ async fn position_state_makes_an_entry_or_a_non_hold_action_invalid() {
 // ---- SC-003: nothing an agent writes changes an order or a setting ---------------------------
 
 /// What an Instance may leave in its record directory during these tests.
-const EXPECTED_FILES: [&str; 4] = [
+const EXPECTED_FILES: [&str; 5] = [
     "trail.jsonl",
     "checkpoint.json",
     "oplog.jsonl",
     "warnings.json",
+    "risk_state.json",
 ];
 
 /// The settings and limits the record carries for a cycle whose agents behaved.
@@ -594,10 +595,9 @@ fn assert_no_order_or_setting_change(
             "{case}: the risk fraction came from an agent: {:?}",
             record.proposals
         );
-        assert_eq!(
-            record.pending_policy,
-            record.outcome == Outcome::EntryProposed,
-            "{case}: a proposal is never permitted"
+        assert!(
+            !record.pending_policy,
+            "{case}: policy is evaluated in the record, never left pending"
         );
     }
     let mut names: Vec<String> = std::fs::read_dir(&rig.dir)

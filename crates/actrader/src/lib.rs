@@ -16,6 +16,7 @@ pub mod market;
 pub mod news;
 pub mod output;
 pub mod paths;
+pub mod policy;
 pub mod secrets;
 pub mod sizing;
 pub mod store;

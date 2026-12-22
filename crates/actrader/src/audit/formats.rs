@@ -12,8 +12,9 @@
 //! both, upgrading a v1 record on read. Trails already on disk are never rewritten, because the
 //! hash chain covers their stored bytes. The committed `tests/fixtures/audit/trail-v1/` fixture
 //! and its tests stay green: it is the proof that an old trail still verifies. It is never
-//! regenerated. When a v3 is introduced, repeat the pattern: a `mod entry_v3`, an upgrade in
-//! [`decode_decision`], and `RECORD_FORMAT_VERSION` raised.
+//! regenerated. `v2 → v3` (feature 005) repeats the pattern: `mod entry_v3` and an upgrade in
+//! [`decode_decision_v3`], which gives a v1/v2 decision empty policy fields. A `risk_event` entry
+//! (`v = 1`) is read by `entry_v3`.
 
 use std::fmt;
 
@@ -21,7 +22,9 @@ use serde::Deserialize;
 
 use super::RECORD_FORMAT_VERSION;
 use super::envelope::{EntryKind, Envelope};
-use super::record::{Correction, DecisionRecord, DecisionRecordV2};
+use super::record::{
+    Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, RiskEventEntry,
+};
 use crate::clock::format_rfc3339;
 
 /// Why a trail line cannot be decoded.
@@ -82,23 +85,34 @@ pub fn decode_envelope(line: &[u8]) -> Result<Envelope, DecodeError> {
 /// Decode the `entry` of an envelope whose hash and chain position already checked out.
 pub fn decode_entry(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
     match envelope.v {
+        1 if envelope.kind == EntryKind::RiskEvent => entry_v3::facts(envelope),
         1 => entry_v1::facts(envelope),
-        _ => entry_v2::facts(envelope),
+        2 => entry_v2::facts(envelope),
+        _ => entry_v3::facts(envelope),
     }
 }
 
-/// The decision of a `kind = "decision"` envelope as the current in-memory type: a v2 entry as
-/// stored, a v1 entry upgraded on read (no agents ran, empty lists, `ai_cost = "0"`). The stored
-/// bytes are never rewritten (research B16).
+/// The decision of a `kind = "decision"` envelope as the format 2 view: a v2 entry as stored, a
+/// v1 entry upgraded on read (no agents ran, empty lists, `ai_cost = "0"`), a v3 entry without its
+/// policy fields (see [`decode_decision_v3`]). The stored bytes are never rewritten (research B16).
 pub fn decode_decision(envelope: &Envelope) -> Result<DecisionRecordV2, DecodeError> {
+    decode_decision_v3(envelope).map(|r| r.base)
+}
+
+/// The decision of a `kind = "decision"` envelope as the current in-memory type: a v3 entry as
+/// stored, a v1 or v2 entry upgraded on read (empty `policy_evaluations`, `policy_note` and
+/// `risk_state` null; FR-036).
+pub fn decode_decision_v3(envelope: &Envelope) -> Result<DecisionRecordV3, DecodeError> {
     if envelope.kind != EntryKind::Decision {
         return Err(DecodeError::Unreadable(
             "the entry is not a decision".into(),
         ));
     }
     match envelope.v {
-        1 => entry_v1::decision(envelope).map(|r| DecisionRecordV2::upgrade_v1(&r)),
-        _ => entry_v2::decision(envelope),
+        1 => entry_v1::decision(envelope)
+            .map(|r| DecisionRecordV3::upgrade(DecisionRecordV2::upgrade_v1(&r))),
+        2 => entry_v2::decision(envelope).map(DecisionRecordV3::upgrade),
+        _ => entry_v3::decision(envelope),
     }
 }
 
@@ -172,6 +186,9 @@ mod entry_v1 {
                     corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
                 })
             }
+            EntryKind::RiskEvent => Err(DecodeError::Unreadable(
+                "a risk event is not a format 1 entry".into(),
+            )),
         }
     }
 }
@@ -211,6 +228,56 @@ mod entry_v2 {
                     corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
                 })
             }
+            EntryKind::RiskEvent => Err(DecodeError::Unreadable(
+                "a risk event is not a format 2 entry".into(),
+            )),
+        }
+    }
+}
+
+/// Decoder for record format 3 (contracts/trail-entries-v3.md): a decision is the format 2 body
+/// plus the policy fields; a correction keeps the v1 shape; a `risk_event` is read here too.
+mod entry_v3 {
+    use super::{
+        Correction, DecisionRecordV3, DecodeError, EntryFacts, EntryKind, Envelope, RiskEventEntry,
+        format_rfc3339,
+    };
+
+    pub(super) fn decision(envelope: &Envelope) -> Result<DecisionRecordV3, DecodeError> {
+        DecisionRecordV3::from_json(envelope.entry_bytes())
+            .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+    }
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        let unreadable =
+            |e: serde_json::Error| DecodeError::Unreadable(format!("the entry body: {e}"));
+        match envelope.kind {
+            EntryKind::Decision => {
+                let r = decision(envelope)?;
+                Ok(EntryFacts {
+                    record_id: r.base.record_id.to_string(),
+                    written_at: format_rfc3339(r.base.written_at),
+                    corrects: None,
+                })
+            }
+            EntryKind::Correction => {
+                let c: Correction =
+                    serde_json::from_str(envelope.entry_bytes()).map_err(unreadable)?;
+                Ok(EntryFacts {
+                    record_id: c.record_id.to_string(),
+                    written_at: format_rfc3339(c.written_at),
+                    corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
+                })
+            }
+            EntryKind::RiskEvent => {
+                let e: RiskEventEntry =
+                    serde_json::from_str(envelope.entry_bytes()).map_err(unreadable)?;
+                Ok(EntryFacts {
+                    record_id: e.event_id.to_string(),
+                    written_at: format_rfc3339(e.at),
+                    corrects: None,
+                })
+            }
         }
     }
 }
@@ -229,10 +296,10 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_reported_even_when_it_added_fields() {
-        let text = line(3, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
+        let text = line(4, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
         assert_eq!(
             decode_envelope(text.as_bytes()).unwrap_err(),
-            DecodeError::Unsupported { version: 3 }
+            DecodeError::Unsupported { version: 4 }
         );
     }
 

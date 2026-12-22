@@ -166,7 +166,7 @@ impl Rig {
             .map(|line| {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
-                assert_eq!(envelope.v, 2);
+                assert_eq!(envelope.v, 3);
                 decode_decision(&envelope).unwrap()
             })
             .collect()
@@ -234,7 +234,7 @@ async fn a_bullish_entry_approved_is_proposed_with_every_report_and_the_figures(
     let records = rig.records();
     assert_eq!(records.len(), 1, "exactly one outcome per close");
     let r = &records[0];
-    assert!(r.agents_ran && r.pending_policy && r.outcome_reason.is_none());
+    assert!(r.agents_ran && !r.pending_policy && r.outcome_reason.is_none());
     assert_eq!(r.invocations, 4);
     let roles: Vec<_> = r.reports.iter().map(|x| x.role).collect();
     assert_eq!(

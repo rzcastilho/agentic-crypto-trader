@@ -15,7 +15,9 @@ use actrader::audit::formats::decode_decision;
 use actrader::audit::record::{DecisionRecordV2, NoActionReason, Outcome, Reason};
 use actrader::audit::trail::TrailWriter;
 use actrader::clock::ManualClock;
-use actrader::config::ResolvedConfig;
+use actrader::config::limits::LimitKey;
+use actrader::config::resolve::{Layer, resolve, validation_errors};
+use actrader::config::{ResolvedConfig, SettingsLayer, Source};
 use actrader::domain::interval::Interval;
 use actrader::domain::mode::Exchange;
 use actrader::domain::pair::Pair;
@@ -29,6 +31,7 @@ use actrader::market::driver::CandleClose;
 use actrader::market::snapshot::BookView;
 use actrader::market::state::{MarketState, Now};
 use actrader::news::NoNews;
+use actrader::policy::input::PolicyLimits;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -114,6 +117,10 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_with(ResolvedConfig::with_defaults(pair(), Interval::H1))
+}
+
+fn rig_with(config: ResolvedConfig) -> Rig {
     let news: Arc<dyn actrader::news::NewsSource> = Arc::new(NoNews);
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(T0));
@@ -129,7 +136,6 @@ fn rig() -> Rig {
         GatewayConfig::default(),
     ));
     let instance_id: InstanceId = ids.next_id();
-    let config = ResolvedConfig::with_defaults(pair(), Interval::H1);
     let runner = CycleRunner::new(
         instance_id,
         writer,
@@ -161,7 +167,7 @@ impl Rig {
             .map(|line| {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
-                assert_eq!(envelope.v, 2);
+                assert_eq!(envelope.v, 3);
                 decode_decision(&envelope).unwrap()
             })
             .collect()
@@ -336,7 +342,7 @@ async fn a_reduce_recomputes_value_and_loss_and_the_entry_is_proposed() {
     rig.script(AgentRole::RiskManager, risk("reduce", Some("0.77777")));
     let record = run_one(&mut rig).await;
     assert_eq!(record.outcome, Outcome::EntryProposed);
-    assert!(record.pending_policy);
+    assert!(!record.pending_policy);
     let p = record.proposals.last().unwrap();
     assert_eq!(dec(&p.quantity), dec("0.77777"));
     assert_eq!(dec(&p.order_value), dec("77.777"));
@@ -607,4 +613,67 @@ async fn every_structurally_impossible_proposal_is_discarded_as_invalid() {
             "{name}"
         );
     }
+}
+
+fn configured(limit: LimitKey, value: Decimal) -> ResolvedConfig {
+    let mut settings = SettingsLayer::default();
+    settings.limits.insert(limit, value);
+    resolve(
+        pair(),
+        Interval::H1,
+        &[Layer::new(Source::CommandLine, settings)],
+    )
+}
+
+#[tokio::test]
+async fn sizing_uses_the_configured_risk_per_trade_not_a_constant_one_percent() {
+    let config = configured(LimitKey::RiskPerTrade, Decimal::new(5, 1));
+    assert!(validation_errors(&config).is_empty());
+    assert_eq!(
+        PolicyLimits::from_resolved(&config).risk_per_trade,
+        Decimal::new(5, 1)
+    );
+    let mut rig = rig_with(config);
+    analysts(&rig);
+    rig.script(AgentRole::Strategist, entry());
+    rig.script(AgentRole::RiskManager, risk("approve", None));
+    let record = run_one(&mut rig).await;
+    assert_eq!(record.outcome, Outcome::EntryProposed);
+    let p = &record.proposals[0];
+    assert_eq!(
+        dec(&p.risk_fraction),
+        Decimal::new(5, 3),
+        "0.5 % as a fraction"
+    );
+    let (quantity, _) = expected_quantity(&record);
+    assert_eq!(dec(&p.quantity), quantity);
+    let capital = dec(record.agent_snapshot.as_ref().unwrap()["capital"]
+        .as_str()
+        .unwrap());
+    assert!(
+        dec(&p.max_loss) <= capital * Decimal::new(5, 3),
+        "at most 0.5% of capital"
+    );
+}
+
+#[test]
+fn out_of_bounds_limits_are_rejected_and_the_defaults_stay_in_force() {
+    for (key, value) in [
+        (LimitKey::RiskPerTrade, Decimal::from(3)),
+        (LimitKey::RiskPerTrade, Decimal::new(5, 2)),
+        (LimitKey::LiquidityFraction, Decimal::from(6)),
+        (LimitKey::PositionValueCap, Decimal::from(5)),
+    ] {
+        let errors = validation_errors(&configured(key, value));
+        assert_eq!(errors.len(), 1, "{} = {value}", key.key());
+        let text = errors[0].render();
+        assert!(text.contains("outside the allowed range"), "{text}");
+        assert!(text.contains("no Instance was started"), "{text}");
+    }
+    let defaults =
+        PolicyLimits::from_resolved(&ResolvedConfig::with_defaults(pair(), Interval::H1));
+    assert_eq!(defaults.risk_per_trade, Decimal::ONE);
+    assert_eq!(defaults.position_value_cap, Decimal::ONE_HUNDRED);
+    assert_eq!(defaults.min_reward_to_risk, Decimal::new(15, 1));
+    assert_eq!(defaults.liquidity_fraction, Decimal::ONE);
 }

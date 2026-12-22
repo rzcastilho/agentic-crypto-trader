@@ -167,7 +167,7 @@ impl Rig {
             .map(|line| {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
-                assert_eq!(envelope.v, 2);
+                assert_eq!(envelope.v, 3);
                 decode_decision(&envelope).unwrap()
             })
             .collect()

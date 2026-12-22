@@ -14,6 +14,7 @@ use tempfile::TempDir;
 pub mod fake_announcements;
 pub mod fake_anthropic;
 pub mod fake_binance;
+pub mod policy;
 pub mod trail;
 
 /// The dummy credential spawned Instances run with (research B19).

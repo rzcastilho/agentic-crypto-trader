@@ -176,10 +176,23 @@ impl Started {
                     if self.owned.stop_requested() {
                         return StopCause::Operator;
                     }
+                    self.forward_resume_request();
                 }
                 _ = int.recv() => return StopCause::Signal,
                 _ = term.recv() => return StopCause::Signal,
             }
+        }
+    }
+
+    /// Hand the Operator's resume request, if one is on file, to the cycle runner, which applies
+    /// it at its next risk evaluation, and remove the file (FR-030).
+    fn forward_resume_request(&self) {
+        let Some(request) = self.owned.resume_request() else {
+            return;
+        };
+        self.owned.clear_resume_request();
+        if let Some(cycle) = &self.cycle {
+            cycle.resume(request.peak);
         }
     }
 
@@ -189,6 +202,7 @@ impl Started {
             if self.owned.stop_requested() {
                 return StopCause::Operator;
             }
+            self.forward_resume_request();
         }
     }
 
@@ -272,6 +286,43 @@ fn log_transition(oplog: &Oplog, from: InstanceState, to: InstanceState, reason:
             tracing::info!(from, to, reason, "instance state changed");
         }
     });
+}
+
+/// The runner's view of the lifecycle: a policy halt moves the Instance `Running → Halted`, and the
+/// end of the last one moves it back (FR-038). The reason is recorded with the transition.
+struct PolicyLifecycle {
+    owned: Arc<OwnedInstance>,
+    oplog: Oplog,
+}
+
+impl PolicyLifecycle {
+    fn move_to(&self, to: InstanceState, reason: &str) {
+        let from = self.owned.snapshot().state;
+        let moved = self
+            .owned
+            .persist_transition(to, reason)
+            .or_else(|persist| {
+                eprint!("{}", persist.render());
+                self.owned.publish_transition(to, reason)
+            });
+        match moved {
+            Ok(()) => log_transition(&self.oplog, from, to, reason),
+            Err(error) => {
+                // Stopping or gone: the stop in progress is the outcome.
+                tracing::warn!(error = %error.render(), "the Instance could not change state");
+            }
+        }
+    }
+}
+
+impl crate::audit::cycle::Lifecycle for PolicyLifecycle {
+    fn policy_halted(&self, reason: &str) {
+        self.move_to(InstanceState::Halted, reason);
+    }
+
+    fn policy_resumed(&self, reason: &str) {
+        self.move_to(InstanceState::Running, reason);
+    }
 }
 
 /// The trail could not be written: move to Halted (research A9). The reason goes to the lifecycle
@@ -464,7 +515,11 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 config,
                 Arc::clone(&audit_head),
             )
-            .with_oplog(&oplog);
+            .with_oplog(&oplog)
+            .with_lifecycle(Arc::new(PolicyLifecycle {
+                owned: Arc::clone(&owned),
+                oplog: oplog.clone(),
+            }));
             let runner = match &deps.agents {
                 Some(team) => runner.with_agents(team.clone()),
                 None => runner,

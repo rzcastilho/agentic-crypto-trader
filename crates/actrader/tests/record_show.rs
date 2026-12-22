@@ -28,6 +28,24 @@ fn prepared(v1: u64, kinds: &[V2Kind]) -> (Home, String, common::trail::BuiltTra
     (home, id, built)
 }
 
+/// Like [`prepared`], with `v3` v3 entries after the v2 ones.
+fn prepared_v3(v2: &[V2Kind], v3: &[V2Kind]) -> (Home, String, common::trail::BuiltTrail) {
+    let home = Home::new();
+    let started = home.start(&["BTC/USDT", "1h"]);
+    let id = started.id.clone();
+    let stop = home.command().args(["stop", &id]).output().unwrap();
+    assert_eq!(stop.status.code(), Some(0));
+    drop(started);
+    let scratch = tempfile::tempdir().unwrap();
+    let built = TrailBuilder::new(scratch.path())
+        .v2_entries(v2)
+        .v3_entries(v3)
+        .build();
+    std::fs::copy(&built.trail, trail_path(&home, &id)).unwrap();
+    std::fs::copy(&built.checkpoint, checkpoint_path(&home, &id)).unwrap();
+    (home, id, built)
+}
+
 fn show(home: &Home, args: &[&str]) -> Output {
     let mut command = home.command();
     command.args(["record", "show"]).args(args);
@@ -300,4 +318,90 @@ fn a_snapshot_that_fit_shows_no_truncation() {
     assert!(text.contains("Truncation:      none"), "{text}");
     let doc: Value = serde_json::from_str(&out(&show(&home, &[&id, "--json"]))).unwrap();
     assert!(doc["record"]["agent_snapshot"]["truncation"].is_null());
+}
+
+#[test]
+fn a_v3_record_prints_the_policy_evaluation_rule_by_rule() {
+    let (home, id, _) = prepared_v3(&[], &[V2Kind::EntryProposed]);
+    let output = show(&home, &[&id]);
+    assert_eq!(output.status.code(), Some(0), "{}", err(&output));
+    let text = out(&output);
+    assert!(text.contains("format v3)"), "{text}");
+    assert!(
+        text.contains("Outcome:    entry proposed (approved by policy — not executed)"),
+        "{text}"
+    );
+    assert!(text.contains("\nPolicy evaluation\n"), "{text}");
+    assert!(text.contains("Verdict: approved"), "{text}");
+    for rule in [
+        "action-type-known",
+        "stop-present",
+        "figures-consistent",
+        "stop-distance",
+    ] {
+        assert!(
+            text.lines()
+                .any(|l| l.trim_start().starts_with("PASS") && l.contains(rule)),
+            "no PASS line for {rule}: {text}"
+        );
+    }
+    assert!(
+        text.contains("measured: atr14 1, stop_distance_atr 2"),
+        "{text}"
+    );
+    assert!(text.contains("bound: 0.5–4"), "{text}");
+}
+
+#[test]
+fn a_failing_rule_is_shown_with_fail_its_measure_bound_and_explanation() {
+    use actrader::audit::record::DecisionRecordV3;
+    use actrader::policy::evaluate;
+    let ids = SequenceIdGenerator::new();
+    let base = common::trail::decision_v2(&ids, ids.next_id(), 0, V2Kind::EntryProposed);
+    let input = common::policy::PolicyInput::new()
+        .stop(Some("99.7"))
+        .cycle(*base.record_id.as_uuid())
+        .build();
+    let stored = DecisionRecordV3::new(base, vec![evaluate(&input)], None, None);
+    let text = actrader::output::render_policy_evaluation(&stored);
+    assert!(text.contains("Verdict: rejected"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.trim_start().starts_with("FAIL") && l.contains("stop-distance")),
+        "{text}"
+    );
+    assert!(text.contains("stop_distance_atr 0.3"), "{text}");
+    assert!(text.contains("bound: 0.5–4"), "{text}");
+    assert!(text.contains("it must be between 0.5× and 4×"), "{text}");
+}
+
+#[test]
+fn a_record_without_an_evaluation_says_why() {
+    let (home, id, _) = prepared_v3(&[], &[V2Kind::Declined]);
+    let text = out(&show(&home, &[&id]));
+    assert!(
+        text.contains("Policy evaluation\n  no policy evaluation: nothing to act on"),
+        "{text}"
+    );
+}
+
+#[test]
+fn json_adds_the_policy_fields_for_every_format() {
+    let (home, id, _) = prepared_v3(&[V2Kind::Declined], &[V2Kind::EntryProposed]);
+    let latest: Value = serde_json::from_str(&out(&show(&home, &[&id, "--json"]))).unwrap();
+    assert_eq!(latest["format"], 3);
+    let record = &latest["record"];
+    assert_eq!(record["pending_policy"], false);
+    assert_eq!(record["policy_evaluations"][0]["verdict"], "approved");
+    assert!(record["policy_note"].is_null());
+    assert!(record.get("risk_state").is_some());
+
+    // A record written before the Policy Engine reads with empty policy fields.
+    let (home, id, built) = prepared_v3(&[V2Kind::Declined], &[]);
+    let first = built.record_ids[0].to_string();
+    let doc: Value =
+        serde_json::from_str(&out(&show(&home, &[&id, "--id", &first, "--json"]))).unwrap();
+    assert_eq!(doc["record"]["policy_evaluations"], serde_json::json!([]));
+    assert!(doc["record"]["policy_note"].is_null());
+    assert!(doc["record"]["risk_state"].is_null());
 }

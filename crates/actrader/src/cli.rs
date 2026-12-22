@@ -35,6 +35,10 @@ pub enum Command {
     Status(StatusArgs),
     /// Stop a running Instance; stopping one that has ended is not an error
     Stop(StopArgs),
+    /// Resume a halted Instance after a drawdown halt, with the Operator's acknowledgement
+    Resume(ResumeArgs),
+    /// Show an Instance's limits, risk state, halts and what the guardrails do not cover
+    Risk(RiskArgs),
     /// Check an Instance's audit trail and report the first sign of tampering
     Verify(VerifyArgs),
     /// Read the Decision Records of an Instance
@@ -79,12 +83,36 @@ pub struct StatusArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct RiskArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct VerifyArgs {
     /// Instance identifier, as shown by `actrader list`
     pub id: String,
     /// Print one JSON document instead of text
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ResumeArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+    /// Confirm that the drawdown halt has been read and understood (required)
+    #[arg(long)]
+    pub acknowledge: bool,
+    /// Start tracking the drawdown peak from the current equity
+    #[arg(long)]
+    pub reset_peak: bool,
+    /// Keep the old peak; the halt trips again if equity falls below today's level
+    #[arg(long)]
+    pub keep_peak: bool,
 }
 
 #[derive(Debug, Args)]

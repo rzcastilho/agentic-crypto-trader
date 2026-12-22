@@ -367,6 +367,33 @@ pub struct TrailBuilder {
     dir: PathBuf,
     entries: u64,
     v2: Vec<V2Kind>,
+    v3: Vec<V2Kind>,
+}
+
+/// A v3 decision record for `kind`: an entry proposal carries a policy evaluation of the default
+/// (inside every limit) entry, every other outcome the "nothing to act on" note.
+pub fn decision_v3(
+    ids: &dyn IdGenerator,
+    instance_id: InstanceId,
+    index: u64,
+    kind: V2Kind,
+) -> actrader::audit::record::DecisionRecordV3 {
+    use actrader::audit::record::{DecisionRecordV3, NO_POLICY_EVALUATION};
+    let base = decision_v2(ids, instance_id, index, kind);
+    if matches!(kind, V2Kind::EntryProposed | V2Kind::Reduced) {
+        let input = super::policy::PolicyInput::new()
+            .cycle(*base.record_id.as_uuid())
+            .build();
+        let evaluation = actrader::policy::evaluate(&input);
+        DecisionRecordV3::new(base, vec![evaluation], None, None)
+    } else {
+        DecisionRecordV3::new(
+            base,
+            Vec::new(),
+            Some(NO_POLICY_EVALUATION.to_owned()),
+            None,
+        )
+    }
 }
 
 /// Where a built trail lives and what it holds.
@@ -388,7 +415,14 @@ impl TrailBuilder {
             dir: dir.to_owned(),
             entries: 0,
             v2: Vec::new(),
+            v3: Vec::new(),
         }
+    }
+
+    /// After the v2 entries, one v3 entry per kind (`v = 3`).
+    pub fn v3_entries(mut self, kinds: &[V2Kind]) -> Self {
+        self.v3 = kinds.to_vec();
+        self
     }
 
     /// `count` v1 entries.
@@ -424,6 +458,13 @@ impl TrailBuilder {
             let record = decision_v2(&ids, instance_id, index, *kind);
             record_ids.push(record.record_id);
             hashes.push(writer.append_decision_v2(&record).expect("append v2").hash);
+        }
+        for (offset, kind) in self.v3.iter().enumerate() {
+            let index = self.entries + (self.v2.len() + offset) as u64;
+            let record = decision_v3(&ids, instance_id, index, *kind);
+            record_ids.push(record.base.record_id);
+            let (appended, _) = writer.append_decision_v3(&record).expect("append v3");
+            hashes.push(appended.hash);
         }
         drop(writer);
         BuiltTrail {

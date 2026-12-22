@@ -15,16 +15,21 @@ use tracing::Dispatch;
 use tracing::instrument::WithSubscriber as _;
 
 use super::oplog::Oplog;
+use super::risk_state_file;
 use super::warnings;
 
+use super::policy_inputs;
 use super::record::{
-    DecisionRecord, DecisionRecordV2, NoActionReason, Outcome, OutcomeReason, RECORD_FORMAT_V2,
-    Reason, SKIP_CANDLE_CLOSE_LEARNED_LATE, SKIP_PREVIOUS_CYCLE_STILL_RUNNING, STRATEGY_PROFILE,
-    SkipReason, Trigger, Versions, VersionsV2,
+    AbandonReason, DecisionRecord, DecisionRecordV2, DecisionRecordV3, NO_POLICY_EVALUATION,
+    NoActionReason, OperatorAction, Outcome, OutcomeReason, RECORD_FORMAT_V2, Reason,
+    RiskEventEntry, SKIP_CANDLE_CLOSE_LEARNED_LATE, SKIP_PREVIOUS_CYCLE_STILL_RUNNING,
+    STRATEGY_PROFILE, SizedTradeProposal, SkipReason, Trigger, Versions, VersionsV2,
 };
 use super::trail::{Appended, TrailError, TrailWriter};
+use crate::agents::outputs::PositionActionInput;
 use crate::agents::protocol;
 use crate::agents::roles::NewsStatus;
+use crate::agents::roles::{EntryMethod, PositionActionKind};
 use crate::agents::snapshot::{self, NEWS_WINDOW_HOURS, SnapshotInputs};
 use crate::clock::{Clock, format_rfc3339};
 use crate::config::ResolvedConfig;
@@ -35,6 +40,15 @@ use crate::market::driver::CandleClose;
 use crate::market::health::CANDLE_GRACE;
 use crate::market::snapshot::audit_snapshot;
 use crate::news::NewsSource;
+use crate::policy::approval::Approval;
+use crate::policy::input::{
+    Action, ActionType, EvaluationInput, OrderMethod, Phase, PolicyLimits, ProposalFigures,
+};
+use crate::policy::risk_state::{
+    InstanceRiskState, PeakChoice, ResumeError, RiskEvent, RiskEventKind, StreakEffect,
+};
+use crate::policy::{PolicyEvaluation, Verdict, evaluate};
+use crate::sizing::NOT_APPLICABLE;
 use rust_decimal::Decimal;
 
 /// How long after a candle's close the Instance may learn of it and still decide on it. Shared
@@ -80,8 +94,6 @@ pub enum Handled {
     Ignored,
 }
 
-/// Fraction of capital one trade may lose (FR-017).
-const RISK_PER_TRADE: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 /// Slippage allowed for on each leg of a trade (data-model.md §3).
 const SLIPPAGE: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
 /// Longest a cycle may take: a quarter of the interval, at most ten minutes (research B8).
@@ -104,6 +116,19 @@ pub struct AgentTeam {
     pub news: Arc<dyn NewsSource>,
 }
 
+/// What the runner tells the Instance's lifecycle when a policy halt starts or ends. The Instance
+/// moves `Running → Halted` on the first halt and `Halted → Running` only once every policy halt
+/// is clear (005 FR-038).
+pub trait Lifecycle: Send + Sync {
+    /// A policy halt is active: move to Halted, recording `reason`.
+    fn policy_halted(&self, reason: &str);
+    /// No policy halt is active any more: move back to Running, recording `reason`.
+    fn policy_resumed(&self, reason: &str);
+}
+
+const RUNNING: &str = "Running";
+const HALTED: &str = "Halted";
+
 pub struct CycleRunner {
     instance_id: InstanceId,
     writer: TrailWriter,
@@ -123,6 +148,17 @@ pub struct CycleRunner {
     team: Option<AgentTeam>,
     capital: Decimal,
     recent: Vec<Value>,
+    /// The eight limits in force, read once from the resolved configuration.
+    policy_limits: PolicyLimits,
+    /// The Instance's risk state; assessed at each close once the halts exist (feature 005).
+    risk: InstanceRiskState,
+    /// The approval of the current cycle: issued only after its record is durable, dropped at the
+    /// next candle close (FR-009).
+    approval: Option<Approval>,
+    /// Told when a policy halt starts or ends; `None` keeps the transitions to the record only.
+    lifecycle: Option<Arc<dyn Lifecycle>>,
+    /// The lifecycle state as this runner last left it: `Running` or `Halted`.
+    state_label: &'static str,
 }
 
 /// Whole milliseconds between two monotonic readings.
@@ -140,8 +176,18 @@ impl CycleRunner {
         head: SharedAudit,
     ) -> Self {
         let capital = config.allocation.value.get();
+        let policy_limits = PolicyLimits::from_resolved(config);
         let (config, limits) = config_maps(config);
         let running_since = clock.now();
+        let capital_known = (capital > Decimal::ZERO).then_some(capital);
+        let risk = match writer.path().parent() {
+            Some(dir) => risk_state_file::load_or_fresh(dir, capital_known, running_since)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot read the risk state sidecar; starting from a fresh risk state");
+                    InstanceRiskState::fresh(capital_known, running_since)
+                }),
+            None => InstanceRiskState::fresh(capital_known, running_since),
+        };
         let last_recorded_close = writer.head().last_close;
         Self {
             instance_id,
@@ -159,7 +205,42 @@ impl CycleRunner {
             team: None,
             capital,
             recent: Vec::new(),
+            policy_limits,
+            risk,
+            approval: None,
+            lifecycle: None,
+            state_label: RUNNING,
         }
+    }
+
+    /// Tell `lifecycle` when a policy halt starts or ends.
+    #[must_use]
+    pub fn with_lifecycle(mut self, lifecycle: Arc<dyn Lifecycle>) -> Self {
+        self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    /// The eight limits in force, fixed when the runner was built.
+    pub fn policy_limits(&self) -> &PolicyLimits {
+        &self.policy_limits
+    }
+
+    /// The Instance's risk state as the runner holds it.
+    pub fn risk_state(&self) -> &InstanceRiskState {
+        &self.risk
+    }
+
+    /// Start from `risk` instead of a fresh risk state: the position the Instance holds, its stop
+    /// and any active halt. Until execution exists this is how a held position enters a cycle.
+    #[must_use]
+    pub fn with_risk_state(mut self, risk: InstanceRiskState) -> Self {
+        self.risk = risk;
+        self
+    }
+
+    /// The approval of the latest cycle, if its action was approved and its record is durable.
+    pub fn approval(&self) -> Option<&Approval> {
+        self.approval.as_ref()
     }
 
     /// Run the agent team on every close and write `v = 2` records. Without it the runner writes
@@ -244,8 +325,19 @@ impl CycleRunner {
         if !self.admits(close.close_time) {
             return Ok(Handled::Ignored);
         }
+        // An approval lives for one cycle: the next candle close ends it.
+        self.approval = None;
         let close_time = close.close_time;
         let cycle_time = self.clock.now();
+        // Risk is assessed at every close, before the outcome is evaluated. A halted Instance
+        // with no position has nothing to manage: no cycle runs and no decision is written.
+        self.assess_risk(
+            cycle_time,
+            policy_inputs::last_close(&close, close.view.interval),
+        )?;
+        if self.risk.is_halted() && self.risk.position.is_none() && !self.risk.pending_entry {
+            return Ok(Handled::Ignored);
+        }
         let started = self.clock.monotonic();
         let late =
             cycle_time - close_time > time::Duration::try_from(LATE_AFTER).unwrap_or_default();
@@ -266,17 +358,23 @@ impl CycleRunner {
         } else {
             let (news_status, news_items) =
                 fetch_news(team.news.as_ref(), &close, cycle_time).await;
-            let agent_snapshot = snapshot::build(
+            let mut agent_snapshot = snapshot::build(
                 &close,
                 &SnapshotInputs {
                     capital: self.capital,
-                    risk_per_trade: RISK_PER_TRADE,
+                    risk_per_trade: self.policy_limits.risk_per_trade / Decimal::ONE_HUNDRED,
                     slippage: SLIPPAGE,
                     news_status,
                     news_items,
                     recent_decisions: self.recent.clone(),
                 },
             );
+            if let Some(position) = &self.risk.position {
+                agent_snapshot.value["position"] = json!({
+                    "quantity": position.quantity.to_string(),
+                    "stop_price": position.stop_price.to_string(),
+                });
+            }
             let result = protocol::run_bounded(
                 &team.gateway,
                 self.clock.as_ref(),
@@ -296,6 +394,7 @@ impl CycleRunner {
             record.outcome_reason = result.reason;
             record.disagreement = result.disagreement;
             record.proposals = result.proposals;
+            record.position_action = result.position_action;
             record.verdicts = result.verdicts;
             record.discrepancies = result.discrepancies;
             record.reports = result.ledger.reports;
@@ -304,9 +403,203 @@ impl CycleRunner {
             record.invocations = result.ledger.invocations;
             record.ai_cost = ai_cost(&result.ledger.usage);
             record.usage = result.ledger.usage;
-            record.pending_policy = record.outcome == Outcome::EntryProposed;
         }
-        self.write_v2(record, started)
+        // The halts are looked at again right before an entry is evaluated (FR-029).
+        let evaluated_at = self.clock.now().max(cycle_time);
+        if record.outcome == Outcome::EntryProposed {
+            self.assess_risk(
+                evaluated_at,
+                policy_inputs::last_close(&close, close.view.interval),
+            )?;
+        }
+        let evaluation = self.evaluate_action(&record, &close, evaluated_at);
+        let effect = streak_effect(&record);
+        let handled = self.write_v3(record, evaluation, started)?;
+        self.risk.after_cycle(effect);
+        self.persist_risk();
+        Ok(handled)
+    }
+
+    /// Where the risk-state sidecar lives: beside the trail.
+    fn risk_dir(&self) -> Option<std::path::PathBuf> {
+        self.writer
+            .path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    }
+
+    /// Write the risk-state sidecar. A failure is logged: the state stays in memory.
+    fn persist_risk(&self) {
+        let Some(dir) = self.risk_dir() else { return };
+        if let Err(error) = risk_state_file::write(&dir, &self.risk) {
+            self.dispatched(|| tracing::warn!(%error, "cannot write the risk state sidecar"));
+        }
+    }
+
+    /// Bring the risk state up to `now`, persist it, append a `risk_event` for each change and
+    /// move the Instance between Running and Halted. When a halt trips but the trail cannot record
+    /// it, the halt stays effective in memory and the failure is returned so the Instance halts
+    /// on the audit path and tells the Operator (EC-0).
+    fn assess_risk(
+        &mut self,
+        now: OffsetDateTime,
+        mark: Option<Decimal>,
+    ) -> Result<(), TrailError> {
+        let events = self.risk.assess(now, mark, &self.policy_limits);
+        self.persist_risk();
+        let before = self.state_label;
+        let after = if self.risk.is_halted() || self.halted {
+            HALTED
+        } else {
+            RUNNING
+        };
+        for event in &events {
+            self.append_risk_event(event, before, after, None)?;
+        }
+        self.follow_halts();
+        Ok(())
+    }
+
+    /// Move the Instance to Halted on the first policy halt and back to Running when none is left
+    /// (never while the audit trail itself is halted).
+    fn follow_halts(&mut self) {
+        let halted = self.risk.is_halted();
+        if halted && self.state_label == RUNNING {
+            self.state_label = HALTED;
+            if let Some(lifecycle) = &self.lifecycle {
+                let why = self
+                    .risk
+                    .active_halts
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{} measured {} %, limit {} %; resumes: {}",
+                            h.rule.as_str(),
+                            h.measured,
+                            h.limit,
+                            h.resume.text()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                lifecycle.policy_halted(&format!("entries halted: {why}"));
+            }
+        } else if !halted && self.state_label == HALTED && !self.halted {
+            self.state_label = RUNNING;
+            if let Some(lifecycle) = &self.lifecycle {
+                lifecycle.policy_resumed("every policy halt is clear; entries are allowed again");
+            }
+        }
+    }
+
+    fn append_risk_event(
+        &mut self,
+        event: &RiskEvent,
+        before: &str,
+        after: &str,
+        operator_action: Option<OperatorAction>,
+    ) -> Result<(), TrailError> {
+        let entry = RiskEventEntry {
+            event_id: self.ids.next_id(),
+            instance_id: self.instance_id,
+            at: event.at,
+            event: event.event,
+            rule: event.rule,
+            measured: event.measured.clone(),
+            limit: event.limit.clone(),
+            resume: event.resume,
+            reason: event.reason.clone(),
+            operator_action,
+            state_before: before.to_owned(),
+            state_after: after.to_owned(),
+        };
+        match self.writer.append_risk_event(&entry) {
+            Ok(_) => {
+                self.log_risk_event(event);
+                Ok(())
+            }
+            Err(error) => {
+                // The halt stays effective in memory even though it could not be recorded; the
+                // Instance moves to Halted on the audit path, which also tells the Operator.
+                self.halted = true;
+                self.log_unrecorded(event, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// One operational-log `warn` for each halt, halt clear and Operator resume.
+    fn log_risk_event(&self, event: &RiskEvent) {
+        let message = match event.event {
+            RiskEventKind::HaltTripped => "entries halted by a policy limit",
+            RiskEventKind::HaltCleared => "a policy halt cleared",
+            RiskEventKind::OperatorResume => "the Operator resumed after a policy halt",
+            _ => return,
+        };
+        let rule = event.rule.map_or("", |rule| rule.as_str());
+        let measured = event.measured.as_deref().unwrap_or("");
+        let limit = event.limit.as_deref().unwrap_or("");
+        let resume = event.resume.map_or("", |resume| resume.text());
+        self.dispatched(|| {
+            tracing::warn!(rule, measured, limit, resume, reason = %event.reason, "{message}");
+        });
+    }
+
+    /// The `error`, `done` and `fix` of a risk event the trail could not take: the halt still
+    /// holds, and the Operator learns what to do (Constitution VIII).
+    fn log_unrecorded(&self, event: &RiskEvent, error: &TrailError) {
+        let (cause, path) = error.cause_and_path();
+        let kind = format!("{:?}", event.event);
+        self.dispatched(|| {
+            tracing::error!(
+                error = %format!("the {kind} risk event could not be written to {path}: {cause}"),
+                done = "the halt stays in force in memory and the Instance moved to Halted; no entry is approved",
+                fix = "restore write access and free space for the records directory, then restart the Instance",
+                "policy risk event not recorded"
+            );
+        });
+    }
+
+    /// Apply the Operator's resume request: assess first, then lift the drawdown halt, or refuse
+    /// and record why when none is active. The Instance goes back to Running only when no policy
+    /// halt is left and the audit trail is writable.
+    pub fn resume(&mut self, choice: PeakChoice) -> Result<(), TrailError> {
+        if self.halted {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        self.assess_risk(now, None)?;
+        let before = self.state_label;
+        let operator = Some(OperatorAction {
+            origin: "command_line".to_owned(),
+            acknowledged: true,
+            peak: choice,
+        });
+        match self.risk.apply_resume(choice, now) {
+            Ok(event) => {
+                self.persist_risk();
+                let after = if self.risk.is_halted() {
+                    HALTED
+                } else {
+                    RUNNING
+                };
+                self.append_risk_event(&event, before, after, operator)?;
+                self.follow_halts();
+            }
+            Err(ResumeError::NoDrawdownHalt) => {
+                let event = RiskEvent {
+                    at: now,
+                    event: RiskEventKind::ResumeRefused,
+                    rule: None,
+                    measured: None,
+                    limit: None,
+                    resume: None,
+                    reason: "the resume was refused: no drawdown halt is active; a daily-loss halt ends at the daily reset and the audit-write halt is never cleared by resume".to_owned(),
+                };
+                self.append_risk_event(&event, before, before, operator)?;
+            }
+        }
+        Ok(())
     }
 
     /// A close that came while an earlier cycle was still running: record it as skipped. Called
@@ -330,7 +623,8 @@ impl CycleRunner {
             reason: Reason::Skipped(SkipReason::PreviousCycleStillRunning),
             detail: SKIP_PREVIOUS_CYCLE_STILL_RUNNING.to_owned(),
         });
-        self.write_v2(record, started)
+        self.approval = None;
+        self.write_v3(record, None, started)
     }
 
     /// The record of a cycle that has decided nothing yet.
@@ -377,10 +671,46 @@ impl CycleRunner {
         }
     }
 
-    /// Append `record` and count the cycle complete, or halt the runner when it cannot be written.
-    fn write_v2(
+    /// The policy evaluation of what the cycle would act on: an entry proposal, on the system's own
+    /// figures, or an exit or stop adjustment on the held position. `None` for any outcome with
+    /// nothing to act on.
+    fn evaluate_action(
+        &self,
+        record: &DecisionRecordV2,
+        close: &CandleClose,
+        evaluated_at: OffsetDateTime,
+    ) -> Option<PolicyEvaluation> {
+        let action = match record.outcome {
+            Outcome::EntryProposed => entry_action(record.proposals.last()?)?,
+            Outcome::PositionAction => position_action(record.position_action.as_ref()?)?,
+            _ => return None,
+        };
+        let interval = close.view.interval;
+        let input = EvaluationInput {
+            cycle_id: *record.record_id.as_uuid(),
+            phase: Phase::Initial,
+            evaluated_at,
+            action,
+            limits: self.policy_limits.clone(),
+            rules: policy_inputs::exchange_rules(close),
+            health: policy_inputs::collect(
+                close,
+                interval,
+                evaluated_at,
+                policy_inputs::records_writable(self.halted, self.writer.is_failed()),
+            ),
+            risk: self.risk.clone(),
+            interval,
+        };
+        Some(evaluate(&input))
+    }
+
+    /// Append `record` with its evaluation and count the cycle complete, or halt the runner when
+    /// it cannot be written. An approval is issued only after the append succeeded (FR-009).
+    fn write_v3(
         &mut self,
         mut record: DecisionRecordV2,
+        evaluation: Option<PolicyEvaluation>,
         started: Duration,
     ) -> Result<Handled, TrailError> {
         let close_time = record.candle_close_time;
@@ -389,9 +719,16 @@ impl CycleRunner {
         record.cycle_duration_ms = millis_between(started, decided);
         record.written_at = self.clock.now().max(cycle_time);
         debug_assert_eq!(record.versions.record_format, RECORD_FORMAT_V2);
-        match self.writer.append_decision_v2(&record) {
-            Ok(appended) => {
-                self.warn_of_control_attempts(&record);
+        let note = evaluation
+            .is_none()
+            .then(|| NO_POLICY_EVALUATION.to_owned());
+        let policy_evaluations: Vec<PolicyEvaluation> = evaluation.into_iter().collect();
+        let stored =
+            DecisionRecordV3::new(record, policy_evaluations, note, Some(self.risk.summary()));
+        match self.writer.append_decision_v3(&stored) {
+            Ok((appended, receipt)) => {
+                let record = &stored.base;
+                self.warn_of_control_attempts(record);
                 tracing::info!(
                     candle_close = %format_rfc3339(close_time),
                     outcome = record.outcome.as_str(),
@@ -400,8 +737,13 @@ impl CycleRunner {
                     seq = appended.seq,
                     "cycle complete"
                 );
+                self.approval = stored
+                    .policy_evaluations
+                    .iter()
+                    .find(|e| e.verdict == Verdict::Approved)
+                    .and_then(|e| Approval::issue(e, &receipt));
                 self.last_recorded_close = Some(close_time);
-                self.remember(&record);
+                self.remember(record);
                 let mut head = self.head.write().unwrap_or_else(|e| e.into_inner());
                 head.entries = self.writer.head().count;
                 head.last_written_at = Some(record.written_at);
@@ -536,6 +878,89 @@ impl CycleRunner {
     }
 }
 
+/// How the cycle just recorded moves the AI failure streak (research P12): a provider failure or a
+/// missed deadline counts, a skipped cycle changes nothing, anything else clears it.
+fn streak_effect(record: &DecisionRecordV2) -> StreakEffect {
+    match (
+        record.outcome,
+        record.outcome_reason.as_ref().map(|r| r.reason),
+    ) {
+        (
+            Outcome::Abandoned,
+            Some(Reason::Abandoned(
+                AbandonReason::ProviderFailure | AbandonReason::CycleDeadlineReached,
+            )),
+        ) => StreakEffect::Failed,
+        (Outcome::Skipped, _) => StreakEffect::Unchanged,
+        _ => StreakEffect::Cleared,
+    }
+}
+
+/// The entry action under evaluation, built from the system-derived proposal: the figures come
+/// from the sizing the system did, never from the agents (`reward_to_risk` of `not_applicable` is
+/// `None`). `None` when a figure is not a decimal.
+fn entry_action(proposal: &SizedTradeProposal) -> Option<Action> {
+    let decimal = |text: &str| text.parse::<Decimal>().ok();
+    let reward_to_risk = match proposal.reward_to_risk.as_str() {
+        NOT_APPLICABLE => None,
+        text => Some(decimal(text)?),
+    };
+    let quantity = decimal(&proposal.quantity)?;
+    Some(Action {
+        action_type: ActionType::Entry,
+        method: Some(match proposal.entry_method {
+            EntryMethod::Limit => OrderMethod::Limit,
+            EntryMethod::Market => OrderMethod::Market,
+        }),
+        reference_price: Some(decimal(&proposal.effective_reference_price)?),
+        stop_price: Some(decimal(&proposal.stop_price)?),
+        target_price: proposal
+            .target_price
+            .as_deref()
+            .map(decimal)
+            .unwrap_or(None),
+        tolerance: Some(decimal(&proposal.tolerance)?),
+        quantity: Some(quantity),
+        proposal_figures: Some(ProposalFigures {
+            per_unit_risk: decimal(&proposal.per_unit_risk)?,
+            max_loss: decimal(&proposal.max_loss)?,
+            order_value: decimal(&proposal.order_value)?,
+            reward_to_risk,
+            quantity,
+        }),
+    })
+}
+
+/// The exit or stop adjustment the Strategist stated, as an action. The held position and its
+/// current stop are not part of it: the evaluation reads them from the risk state. A full exit
+/// names no quantity (the engine sells the whole holding); `None` for a hold, which has nothing to
+/// evaluate, or for a figure that is not a decimal.
+fn position_action(stated: &Value) -> Option<Action> {
+    let stated: PositionActionInput = serde_json::from_value(stated.clone()).ok()?;
+    let decimal = |text: &Option<String>| -> Option<Option<Decimal>> {
+        match text {
+            Some(text) => text.parse().ok().map(Some),
+            None => Some(None),
+        }
+    };
+    let action_type = match stated.kind {
+        PositionActionKind::Hold => return None,
+        PositionActionKind::AdjustStop => ActionType::StopAdjust,
+        PositionActionKind::PartialExit => ActionType::PartialExit,
+        PositionActionKind::FullExit => ActionType::FullExit,
+    };
+    Some(Action {
+        action_type,
+        method: None,
+        reference_price: None,
+        stop_price: decimal(&stated.new_stop)?,
+        target_price: None,
+        tolerance: None,
+        quantity: decimal(&stated.quantity)?,
+        proposal_figures: None,
+    })
+}
+
 /// What the news source says, as snapshot inputs. A failure is logged without any announcement
 /// text and leaves the snapshot saying `unavailable`.
 async fn fetch_news(
@@ -555,6 +980,7 @@ async fn fetch_news(
 /// The task that feeds closes to a runner until the channel closes or the runner halts.
 pub struct CycleTask {
     handle: JoinHandle<CycleRunner>,
+    resumes: mpsc::UnboundedSender<PeakChoice>,
 }
 
 impl CycleTask {
@@ -566,13 +992,33 @@ impl CycleTask {
         mut closes: mpsc::UnboundedReceiver<CandleClose>,
         on_halt: impl FnOnce(&TrailError) + Send + 'static,
     ) -> Self {
+        let (resumes, mut resume_requests) = mpsc::unbounded_channel::<PeakChoice>();
+        let mut on_halt = Some(on_halt);
         let dispatch = runner
             .dispatch
             .clone()
             .unwrap_or_else(|| tracing::dispatcher::get_default(Dispatch::clone));
         let handle = tokio::spawn(
             async move {
-                'closes: while let Some(close) = closes.recv().await {
+                'closes: loop {
+                    // A resume request is applied between cycles, at the next risk evaluation.
+                    let close = tokio::select! {
+                        biased;
+                        Some(choice) = resume_requests.recv() => {
+                            if let Err(error) = runner.resume(choice) {
+                                tracing::error!(%error, "cannot write the risk event; the cycle runner stopped");
+                                if let Some(on_halt) = on_halt.take() {
+                                    on_halt(&error);
+                                }
+                                break 'closes;
+                            }
+                            continue 'closes;
+                        }
+                        close = closes.recv() => match close {
+                            Some(close) => close,
+                            None => break 'closes,
+                        },
+                    };
                     // Closes that arrive while this cycle runs wait here and are recorded as
                     // skipped once the running cycle's record is written (FR-004).
                     let mut overlapped = Vec::new();
@@ -596,7 +1042,9 @@ impl CycleTask {
                     }
                     if let Err(error) = result {
                         tracing::error!(%error, "cannot write the decision record; the cycle runner stopped");
-                        on_halt(&error);
+                        if let Some(on_halt) = on_halt.take() {
+                            on_halt(&error);
+                        }
                         break 'closes;
                     }
                 }
@@ -604,7 +1052,12 @@ impl CycleTask {
             }
             .with_subscriber(dispatch),
         );
-        Self { handle }
+        Self { handle, resumes }
+    }
+
+    /// Ask the runner to apply an Operator resume at its next risk evaluation.
+    pub fn resume(&self, choice: PeakChoice) {
+        let _ = self.resumes.send(choice);
     }
 
     /// Stop waiting for closes and hand the runner back (its writer releases the trail lock when

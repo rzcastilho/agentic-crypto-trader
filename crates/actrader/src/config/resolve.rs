@@ -316,6 +316,14 @@ pub fn validate(config: &ResolvedConfig) -> Result<(), AppError> {
     AppError::combine(validation_errors(config))
 }
 
+impl crate::policy::input::PolicyLimits {
+    /// The eight limits the Policy Engine reads, taken from the resolved configuration. Parsing,
+    /// bounds and display of the limits are unchanged (feature 001).
+    pub fn from_resolved(config: &ResolvedConfig) -> Self {
+        Self::from_values(|key| config.limit(key).value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

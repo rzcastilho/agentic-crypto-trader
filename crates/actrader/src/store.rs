@@ -21,6 +21,7 @@ use crate::error::AppError;
 use crate::ids::{IdGenerator, InstanceId};
 use crate::market::snapshot::{self, MarketView};
 use crate::paths::{self, Paths};
+use crate::policy::risk_state::PeakChoice;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -80,11 +81,23 @@ fn storage_error(action: &str, path: &Path, cause: &io::Error) -> AppError {
     )
 }
 
+/// An Operator's request to resume a halted Instance (`<id>.resume.json`, contracts/cli.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeRequest {
+    pub format: u32,
+    pub peak: PeakChoice,
+    /// The Operator acknowledged the halt; a request without it is never applied.
+    pub acknowledged: bool,
+    pub requested_at: String,
+}
+
 /// An Instance record owned by this process: holds the exclusive lifecycle lock until dropped.
 pub struct OwnedInstance {
     shared: SharedRecord,
     record_path: PathBuf,
     stop_path: PathBuf,
+    resume_path: PathBuf,
     clock: Arc<dyn Clock>,
     /// Held for the process lifetime; the OS releases it on any exit (research R13).
     _lock: File,
@@ -163,6 +176,7 @@ impl OwnedInstance {
             shared: Arc::new(RwLock::new(record)),
             record_path,
             stop_path: paths.stop_file(&id),
+            resume_path: paths.resume_file(&id),
             clock,
             _lock: lock,
         })
@@ -217,6 +231,24 @@ impl OwnedInstance {
     /// Remove the stop marker once the request has been honoured.
     pub fn clear_stop_request(&self) {
         let _ = std::fs::remove_file(&self.stop_path);
+    }
+
+    /// The Operator's pending resume request, if one is on file. A file that cannot be read as a
+    /// resume request is removed and ignored: the Operator asks again.
+    pub fn resume_request(&self) -> Option<ResumeRequest> {
+        let bytes = std::fs::read(&self.resume_path).ok()?;
+        match serde_json::from_slice::<ResumeRequest>(&bytes) {
+            Ok(request) if request.acknowledged => Some(request),
+            _ => {
+                self.clear_resume_request();
+                None
+            }
+        }
+    }
+
+    /// Remove the resume request once it has been applied or refused.
+    pub fn clear_resume_request(&self) {
+        let _ = std::fs::remove_file(&self.resume_path);
     }
 }
 
@@ -454,6 +486,7 @@ impl Store {
                     apply_transition(&mut current, InstanceState::Failed, CRASH_REASON, now);
                     write_record(&path, &current)?;
                     let _ = std::fs::remove_file(self.paths.stop_file(&record.id));
+                    let _ = std::fs::remove_file(self.paths.resume_file(&record.id));
                 }
                 Ok(current)
             }
@@ -484,6 +517,29 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(read_error("write", &path, &e)),
         }
+        Ok(true)
+    }
+
+    /// Ask a live owner to resume from a drawdown halt by writing `<id>.resume.json`. Returns
+    /// `false` (and writes nothing) when the owner is already gone or the Instance already ended.
+    pub fn request_resume(&self, record: &Record, peak: PeakChoice) -> Result<bool, AppError> {
+        let path = self.paths.resume_file(&record.id);
+        let live = self
+            .refresh(record.clone())
+            .map_err(|e| read_error("check", &path, &e))?;
+        if live.state.is_terminal() {
+            return Ok(false);
+        }
+        let request = ResumeRequest {
+            format: 1,
+            peak,
+            acknowledged: true,
+            requested_at: format_rfc3339(self.clock.now()),
+        };
+        let mut bytes = serde_json::to_vec(&request).map_err(|e| read_error("write", &path, &e))?;
+        bytes.push(b'\n');
+        paths::write_private_file_atomic(&path, &bytes)
+            .map_err(|e| read_error("write", &path, &e))?;
         Ok(true)
     }
 
@@ -1080,9 +1136,9 @@ mod tests {
         let on_disk = read_record(&paths.record_file(&id)).unwrap();
         assert_eq!(on_disk.state, InstanceState::Running);
         assert!(
-            inst.publish_transition(InstanceState::Running, "no")
+            inst.publish_transition(InstanceState::Starting, "no")
                 .is_err(),
-            "Halted never resumes"
+            "Halted only returns to Running"
         );
     }
 }

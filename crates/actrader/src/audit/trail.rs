@@ -15,14 +15,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
+use super::RECORD_FORMAT_V1;
 use super::checkpoint::Checkpoint;
 use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
-use super::record::{Correction, DecisionRecord, DecisionRecordV2, RecordError};
+use super::record::{
+    Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, RECORD_FORMAT_V2,
+    RECORD_FORMAT_V3, RecordError, RiskEventEntry,
+};
 use super::verify::record_id_at;
-use super::{RECORD_FORMAT_V1, RECORD_FORMAT_VERSION};
 use crate::clock::Clock;
 use crate::error::AppError;
 use crate::ids::{IdGenerator, InstanceId};
+use crate::policy::approval::AppendReceipt;
 
 /// Chunk size when reading the tail of an existing trail.
 const TAIL_CHUNK: u64 = 64 * 1024;
@@ -367,10 +371,32 @@ impl TrailWriter {
         record: &DecisionRecordV2,
     ) -> Result<Appended, TrailError> {
         let json = record.to_json().map_err(TrailError::Rejected)?;
-        self.check_decision_order(record.candle_close_time, RECORD_FORMAT_VERSION)?;
-        let appended = self.append_entry(RECORD_FORMAT_VERSION, EntryKind::Decision, json)?;
+        self.check_decision_order(record.candle_close_time, RECORD_FORMAT_V2)?;
+        let appended = self.append_entry(RECORD_FORMAT_V2, EntryKind::Decision, json)?;
         self.head.last_close = Some(record.candle_close_time);
         Ok(appended)
+    }
+
+    /// Append one Decision Record of the current format (`v = 3`): the cycle's decision with its
+    /// policy evaluations. The receipt comes back only once the entry is durable and the
+    /// checkpoint is replaced, and is what an approval is issued against (FR-009).
+    pub fn append_decision_v3(
+        &mut self,
+        record: &DecisionRecordV3,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        let json = record.to_json().map_err(TrailError::Rejected)?;
+        let close = record.base.candle_close_time;
+        self.check_decision_order(close, RECORD_FORMAT_V3)?;
+        let appended = self.append_entry(RECORD_FORMAT_V3, EntryKind::Decision, json)?;
+        self.head.last_close = Some(close);
+        let receipt = AppendReceipt::from_append(appended.seq);
+        Ok((appended, receipt))
+    }
+
+    /// Append one `risk_event` entry (`v = 1`).
+    pub fn append_risk_event(&mut self, event: &RiskEventEntry) -> Result<Appended, TrailError> {
+        let json = event.to_json().map_err(TrailError::Rejected)?;
+        self.append_entry(1, EntryKind::RiskEvent, json)
     }
 
     fn check_decision_order(&self, close: OffsetDateTime, version: u32) -> Result<(), TrailError> {
@@ -471,7 +497,7 @@ impl TrailWriter {
             return Err(TrailError::io(&self.path, e));
         }
         self.head.count = seq;
-        self.head.last_version = version;
+        self.head.last_version = self.head.last_version.max(version);
         self.head.last_hash = envelope.hash.clone();
         let checkpointed = if self
             .checkpoint_fault
@@ -549,7 +575,12 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         return Err(unreadable("its last entry does not match its hash"));
     }
     let last_close = match envelope.kind {
-        EntryKind::Decision if envelope.v >= 2 => {
+        EntryKind::Decision if envelope.v >= 3 => {
+            DecisionRecordV3::from_json(envelope.entry_bytes())
+                .ok()
+                .map(|r| r.base.candle_close_time)
+        }
+        EntryKind::Decision if envelope.v == 2 => {
             serde_json::from_str::<DecisionRecordV2>(envelope.entry_bytes())
                 .ok()
                 .map(|r| r.candle_close_time)
@@ -557,7 +588,7 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         EntryKind::Decision => serde_json::from_str::<DecisionRecord>(envelope.entry_bytes())
             .ok()
             .map(|r| r.candle_close_time),
-        EntryKind::Correction => None,
+        EntryKind::Correction | EntryKind::RiskEvent => None,
     };
     Ok(ChainHead {
         count: envelope.seq,

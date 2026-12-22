@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 pub enum InstanceState {
     Starting,
     Running,
-    /// The audit trail could not be written (003 FR-022): nothing runs, the dashboard keeps serving.
+    /// A halt is active: the audit trail could not be written (003 FR-022), or a loss limit
+    /// tripped (005). Entries are blocked; the Instance returns to Running only when every
+    /// policy halt is cleared and the audit trail is writable again (005 FR-038).
     Halted,
     /// Unreachable in this version (FR-016).
     Killed,
@@ -52,7 +54,7 @@ impl InstanceState {
             (self, to),
             (Starting, Running | Failed | Stopping)
                 | (Running, Halted | Stopping | Failed)
-                | (Halted, Stopping | Failed)
+                | (Halted, Running | Stopping | Failed)
                 | (Stopping, Stopped | Failed)
         )
     }
@@ -69,12 +71,13 @@ mod tests {
     use super::*;
     use InstanceState::*;
 
-    const ALLOWED: [(InstanceState, InstanceState); 10] = [
+    const ALLOWED: [(InstanceState, InstanceState); 11] = [
         (Starting, Running),
         (Starting, Failed),
         (Starting, Stopping),
         (Running, Stopping),
         (Running, Halted),
+        (Halted, Running),
         (Halted, Stopping),
         (Halted, Failed),
         (Stopping, Stopped),
@@ -129,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn halted_is_reached_only_from_running_and_never_resumes() {
+    fn halted_is_reached_only_from_running_and_resumes_only_to_running() {
         for from in InstanceState::ALL {
             assert_eq!(
                 from.can_transition_to(Halted),
@@ -140,7 +143,8 @@ mod tests {
         assert!(Running.can_transition_to(Halted));
         assert!(Halted.can_transition_to(Stopping));
         assert!(Halted.can_transition_to(Failed));
-        assert!(!Halted.can_transition_to(Running));
+        assert!(Halted.can_transition_to(Running));
+        assert!(!Halted.can_transition_to(Starting));
         assert!(!Halted.can_transition_to(Stopped));
     }
 
