@@ -170,12 +170,14 @@ fn status_reports_state_times_and_settings_with_sources() {
     assert_eq!(i["stopped_at"], Value::Null);
     assert_eq!(i["dashboard_address"], s.url.as_str());
     let settings = i["settings"].as_array().unwrap();
-    assert_eq!(settings.len(), 19);
+    assert_eq!(settings.len(), 30);
     let alloc = settings.iter().find(|s| s["key"] == "allocation").unwrap();
     assert_eq!(alloc["source"]["kind"], "command_line");
-    // `market` (feature 002) and `audit` (feature 003) are the additive top-level keys;
-    // `instance` is unchanged.
-    assert_eq!(v.as_object().unwrap().len(), 3);
+    // `market` (feature 002), `audit` (feature 003), `ai_credential` and `agent_warnings`
+    // (feature 004) are the additive top-level keys; `instance` is unchanged.
+    assert_eq!(v.as_object().unwrap().len(), 5);
+    assert_eq!(v["agent_warnings"]["ignored_control_attempts"]["count"], 0);
+    assert_eq!(v["ai_credential"]["found"], true);
     assert!(v["audit"]["entries"].is_u64());
     assert_eq!(v["market"]["pair"], "BTC/USDT");
 }

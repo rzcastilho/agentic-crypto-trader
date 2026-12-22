@@ -15,11 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
-use super::RECORD_FORMAT_VERSION;
 use super::checkpoint::Checkpoint;
 use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
-use super::record::{Correction, DecisionRecord, RecordError};
+use super::record::{Correction, DecisionRecord, DecisionRecordV2, RecordError};
 use super::verify::record_id_at;
+use super::{RECORD_FORMAT_V1, RECORD_FORMAT_VERSION};
 use crate::clock::Clock;
 use crate::error::AppError;
 use crate::ids::{IdGenerator, InstanceId};
@@ -232,6 +232,9 @@ pub struct ChainHead {
     pub last_hash: String,
     /// `candle_close_time` of the newest decision entry, when known.
     pub last_close: Option<OffsetDateTime>,
+    /// Envelope version of the last entry; `0` for an empty trail. A trail never goes back to an
+    /// older version (contracts/trail-entry-v2.md).
+    pub last_version: u32,
 }
 
 impl ChainHead {
@@ -240,6 +243,7 @@ impl ChainHead {
             count: 0,
             last_hash: GENESIS_PREV.to_owned(),
             last_close: None,
+            last_version: 0,
         }
     }
 
@@ -345,21 +349,46 @@ impl TrailWriter {
         self.failed
     }
 
-    /// Append one Decision Record. Returns after the entry is durable and the checkpoint is
-    /// replaced; on any error nothing more is accepted.
+    /// Append one Decision Record of the first format (`v = 1`): a cycle that ran no agents,
+    /// as feature 003 wrote them. Kept for the 003 cycle runner until it writes
+    /// [`DecisionRecordV2`]; refused once the trail holds a `v = 2` entry.
     pub fn append_decision(&mut self, record: &DecisionRecord) -> Result<Appended, TrailError> {
         let json = record.to_json().map_err(TrailError::Rejected)?;
+        self.check_decision_order(record.candle_close_time, RECORD_FORMAT_V1)?;
+        let appended = self.append_entry(RECORD_FORMAT_V1, EntryKind::Decision, json)?;
+        self.head.last_close = Some(record.candle_close_time);
+        Ok(appended)
+    }
+
+    /// Append one Decision Record of the current format (`v = 2`). Returns after the entry is
+    /// durable and the checkpoint is replaced; on any error nothing more is accepted.
+    pub fn append_decision_v2(
+        &mut self,
+        record: &DecisionRecordV2,
+    ) -> Result<Appended, TrailError> {
+        let json = record.to_json().map_err(TrailError::Rejected)?;
+        self.check_decision_order(record.candle_close_time, RECORD_FORMAT_VERSION)?;
+        let appended = self.append_entry(RECORD_FORMAT_VERSION, EntryKind::Decision, json)?;
+        self.head.last_close = Some(record.candle_close_time);
+        Ok(appended)
+    }
+
+    fn check_decision_order(&self, close: OffsetDateTime, version: u32) -> Result<(), TrailError> {
+        if version < self.head.last_version {
+            return Err(TrailError::Rejected(RecordError {
+                field: "v",
+                message: "an entry cannot use an older record format than the one before it".into(),
+            }));
+        }
         if let Some(last) = self.head.last_close
-            && record.candle_close_time <= last
+            && close <= last
         {
             return Err(TrailError::Rejected(RecordError {
                 field: "candle_close_time",
                 message: "must be later than the previous decision entry's".into(),
             }));
         }
-        let appended = self.append_entry(EntryKind::Decision, json)?;
-        self.head.last_close = Some(record.candle_close_time);
-        Ok(appended)
+        Ok(())
     }
 
     /// Append one Correction: a new entry that points back at the earlier entry `corrects_seq`
@@ -405,19 +434,28 @@ impl TrailWriter {
             reason: reason.to_owned(),
         };
         let json = correction.to_json().map_err(TrailError::Rejected)?;
-        self.append_entry(EntryKind::Correction, json)
+        self.append_entry(
+            self.head.last_version.max(RECORD_FORMAT_V1),
+            EntryKind::Correction,
+            json,
+        )
     }
 
     /// Chain, write, sync, then checkpoint. Trail first, checkpoint second (data-model.md §5).
-    fn append_entry(&mut self, kind: EntryKind, json: String) -> Result<Appended, TrailError> {
+    fn append_entry(
+        &mut self,
+        version: u32,
+        kind: EntryKind,
+        json: String,
+    ) -> Result<Appended, TrailError> {
         if self.failed {
             return Err(TrailError::Poisoned {
                 path: self.path.clone(),
             });
         }
         let seq = self.head.next_seq();
-        let envelope = Envelope::seal(RECORD_FORMAT_VERSION, seq, kind, &self.head.last_hash, json)
-            .map_err(|e| {
+        let envelope =
+            Envelope::seal(version, seq, kind, &self.head.last_hash, json).map_err(|e| {
                 TrailError::Rejected(RecordError {
                     field: "entry",
                     message: e.to_string(),
@@ -433,6 +471,7 @@ impl TrailWriter {
             return Err(TrailError::io(&self.path, e));
         }
         self.head.count = seq;
+        self.head.last_version = version;
         self.head.last_hash = envelope.hash.clone();
         let checkpointed = if self
             .checkpoint_fault
@@ -510,6 +549,11 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         return Err(unreadable("its last entry does not match its hash"));
     }
     let last_close = match envelope.kind {
+        EntryKind::Decision if envelope.v >= 2 => {
+            serde_json::from_str::<DecisionRecordV2>(envelope.entry_bytes())
+                .ok()
+                .map(|r| r.candle_close_time)
+        }
         EntryKind::Decision => serde_json::from_str::<DecisionRecord>(envelope.entry_bytes())
             .ok()
             .map(|r| r.candle_close_time),
@@ -519,6 +563,7 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         count: envelope.seq,
         last_hash: envelope.hash,
         last_close,
+        last_version: envelope.v,
     })
 }
 

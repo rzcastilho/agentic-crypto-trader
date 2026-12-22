@@ -144,9 +144,12 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 fn outside_the_adapter() -> Vec<PathBuf> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let adapter = src.join("exchange").join("binance");
+    // Announcements are a news source, not market data: their Binance-specific parsing lives in
+    // `news/binance.rs` behind the `NewsSource` trait (research B11).
+    let announcements = src.join("news").join("binance.rs");
     let mut all = Vec::new();
     sources(&src, &mut all);
-    all.retain(|p| !p.starts_with(&adapter));
+    all.retain(|p| !p.starts_with(&adapter) && *p != announcements);
     all.sort();
     all
 }

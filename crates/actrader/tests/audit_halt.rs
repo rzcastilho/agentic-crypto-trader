@@ -90,6 +90,7 @@ async fn rig_failing_with(kind: std::io::ErrorKind) -> Rig {
         ids: Arc::new(SequenceIdGenerator::new()),
         startup_pause: None,
         market_load_timeout: instance::MARKET_LOAD_TIMEOUT,
+        agents: None,
     };
     let faults = AuditFaults {
         kind,

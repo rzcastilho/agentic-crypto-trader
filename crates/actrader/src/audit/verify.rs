@@ -252,6 +252,7 @@ fn run(
     let mut reader = BufReader::with_capacity(READ_BUFFER, &file);
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut prev = GENESIS_PREV.to_owned();
+    let mut newest_version = 0;
     loop {
         buf.clear();
         let read = reader
@@ -314,6 +315,15 @@ fn run(
                 identity(),
             )));
         }
+        // A trail moves forward through the formats, never back (contracts/trail-entry-v2.md).
+        if envelope.v < newest_version {
+            return Err(Box::new(Failure::at(
+                FailureKind::OutOfOrderOrInserted,
+                position,
+                identity(),
+            )));
+        }
+        newest_version = envelope.v;
         let facts = formats::decode_entry(&envelope).map_err(|_| {
             Box::new(Failure::at(
                 FailureKind::UnreadableEntry,

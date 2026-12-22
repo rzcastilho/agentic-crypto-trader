@@ -155,6 +155,24 @@ async fn handle(
     response
 }
 
+/// The stub's server time: the machine's clock plus the skew once [`FakeBinance::set_clock_skew`]
+/// was called, else the fixed fixture time.
+fn server_time_ms(shared: &Shared) -> i64 {
+    let skew = *shared.clock_skew_ms.lock().unwrap();
+    match skew {
+        Some(skew) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_millis() as i64;
+            now + skew
+        }
+        None => serde_json::from_str::<serde_json::Value>(TIME).unwrap()["serverTime"]
+            .as_i64()
+            .unwrap(),
+    }
+}
+
 /// Kline rows ending with the candle that is still forming at the stub's server time.
 fn klines(shared: &Shared, query: &HashMap<String, String>) -> String {
     let interval = query.get("interval").map_or("1h", String::as_str);
@@ -166,9 +184,7 @@ fn klines(shared: &Shared, query: &HashMap<String, String>) -> String {
         "1d" => 86_400_000,
         _ => 3_600_000,
     };
-    let now_ms = serde_json::from_str::<serde_json::Value>(TIME).unwrap()["serverTime"]
-        .as_i64()
-        .unwrap();
+    let now_ms = server_time_ms(shared);
     let forming = now_ms - now_ms.rem_euclid(span_ms);
     let closed = i64::from(
         shared
@@ -218,16 +234,14 @@ fn klines(shared: &Shared, query: &HashMap<String, String>) -> String {
 
 fn serve(shared: &Shared, path: &str, query: &HashMap<String, String>) -> String {
     match path {
-        TIME_PATH => match *shared.clock_skew_ms.lock().unwrap() {
-            Some(skew) => {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("after the epoch")
-                    .as_millis() as i64;
-                serde_json::json!({ "serverTime": now + skew }).to_string()
+        TIME_PATH => {
+            let skewed = shared.clock_skew_ms.lock().unwrap().is_some();
+            if skewed {
+                serde_json::json!({ "serverTime": server_time_ms(shared) }).to_string()
+            } else {
+                TIME.to_owned()
             }
-            None => TIME.to_owned(),
-        },
+        }
         BOOK_PATH => match &*shared.book.lock().unwrap() {
             Some((bid, ask)) => serde_json::json!({
                 "symbol": "BTCUSDT", "bidPrice": bid, "bidQty": "1", "askPrice": ask, "askQty": "1"
@@ -461,7 +475,8 @@ impl FakeBinance {
     }
 
     /// Answer the server-time request `skew_ms` milliseconds ahead of (negative: behind) the
-    /// machine's own clock.
+    /// machine's own clock. Kline history then ends at that time too, instead of the fixed
+    /// fixture time, so every series is fresh.
     pub fn set_clock_skew(&self, skew_ms: i64) {
         *self.shared.clock_skew_ms.lock().unwrap() = Some(skew_ms);
     }

@@ -614,7 +614,11 @@ mod tests {
         assert_eq!(json["transitions"][0]["from"], serde_json::Value::Null);
         assert_eq!(json["transitions"][0]["to"], "Starting");
         let settings = json["settings"].as_array().unwrap();
-        assert_eq!(settings.len(), 19, "six settings and thirteen limits");
+        assert_eq!(
+            settings.len(),
+            30,
+            "six settings, thirteen limits and eleven ai keys"
+        );
         for s in settings {
             for k in ["key", "label", "value", "source"] {
                 assert!(s.get(k).is_some(), "setting without {k}");

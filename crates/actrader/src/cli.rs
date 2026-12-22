@@ -37,6 +37,29 @@ pub enum Command {
     Stop(StopArgs),
     /// Check an Instance's audit trail and report the first sign of tampering
     Verify(VerifyArgs),
+    /// Read the Decision Records of an Instance
+    Record {
+        #[command(subcommand)]
+        command: RecordCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RecordCommand {
+    /// Print one Decision Record: the latest, or the one named by --id
+    Show(RecordShowArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RecordShowArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub instance: String,
+    /// Decision Record identifier (default: the latest decision)
+    #[arg(long = "id")]
+    pub record_id: Option<String>,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, UtcOffset};
 
-use super::RECORD_FORMAT_VERSION;
+use rust_decimal::Decimal;
+
+use super::RECORD_FORMAT_V1;
+use crate::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
+use crate::gateway::usage::{ModelUsage, UsageOutcome};
 use crate::ids::InstanceId;
 
 /// Fixed text for the agent fields while no agents exist (data-model.md §3).
@@ -15,6 +19,9 @@ pub const NO_AGENTS: &str = "none (no agents in this version)";
 
 /// The only skip reason of this feature.
 pub const SKIP_CANDLE_CLOSE_LEARNED_LATE: &str = "candle_close_learned_late";
+
+/// `outcome_reason.detail` of a cycle skipped because the previous one was still running.
+pub const SKIP_PREVIOUS_CYCLE_STILL_RUNNING: &str = "previous_cycle_still_running";
 
 /// A decision entry that breaks a rule of data-model.md §3 or §4.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,14 +108,14 @@ impl Versions {
     pub fn current(product: impl Into<String>) -> Self {
         Self {
             product: product.into(),
-            record_format: RECORD_FORMAT_VERSION,
+            record_format: RECORD_FORMAT_V1,
             agent_instructions: NO_AGENTS.to_owned(),
             models: NO_AGENTS.to_owned(),
         }
     }
 
     fn validate(&self) -> Result<(), RecordError> {
-        if self.record_format != RECORD_FORMAT_VERSION {
+        if self.record_format != RECORD_FORMAT_V1 {
             return Err(RecordError::new("versions.record_format", "must be 1"));
         }
         if self.agent_instructions != NO_AGENTS || self.models != NO_AGENTS {
@@ -305,6 +312,630 @@ impl Correction {
         self.validate()?;
         serde_json::to_string(self)
             .map_err(|e| RecordError::new("correction", format!("cannot be serialised: {e}")))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decision Record v2 (feature 004, data-model.md §1, §6-§10)
+// ---------------------------------------------------------------------------------------------
+
+/// Record format of `DecisionRecordV2`.
+pub const RECORD_FORMAT_V2: u32 = 2;
+
+/// `versions.strategy_profile` of this feature.
+pub const STRATEGY_PROFILE: &str = "trend_following@1";
+
+/// Most model invocations one cycle may use (spec FR-029).
+pub const MAX_INVOCATIONS: usize = 6;
+
+/// `outcome_reason` of a v1 record read through the v2 view.
+pub const NO_AGENTS_IN_THIS_VERSION: &str = "no_agents_in_this_version";
+
+/// Why a cycle was skipped (data-model.md §1 `SkipReason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    CandleCloseLearnedLate,
+    PreviousCycleStillRunning,
+}
+
+/// Why a cycle ended with no action (data-model.md §1 `NoActionReason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoActionReason {
+    StrategistDeclined,
+    HoldWithNoOpenPosition,
+    ValidationFailed,
+    InvocationLimitReached,
+    VetoedTwice,
+    NoRevisionOfferedAfterVeto,
+    PositionTooSmallToTrade,
+    /// A `reduce` below the minimum is stored as given but counted as a veto.
+    ReducedBelowMinimum,
+    WarmUpIncomplete,
+    MarketDataStale,
+    CapitalUnavailable,
+    InstanceNotRunning,
+    InvalidPositionAction,
+    EntryWhilePositionOpen,
+}
+
+/// Why a cycle was abandoned (data-model.md §1 `AbandonReason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbandonReason {
+    CycleDeadlineReached,
+    ProviderFailure,
+    RequestRefusedSecretInContent,
+}
+
+/// The one reason of a v1 record read through the v2 view; never stored in a v2 record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyReason {
+    NoAgentsInThisVersion,
+}
+
+/// A reason from any of the closed sets; the three sets share no value, so the text alone says
+/// which one it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Reason {
+    NoAction(NoActionReason),
+    Abandoned(AbandonReason),
+    Skipped(SkipReason),
+    Legacy(LegacyReason),
+}
+
+/// `outcome_reason`: the closed reason plus free `detail` (e.g. which agent failed and why).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutcomeReason {
+    pub reason: Reason,
+    pub detail: String,
+}
+
+/// The only side this feature knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Buy,
+}
+
+/// What the Operator-visible figures of one agent invocation looked like (data-model.md §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputSummary {
+    pub snapshot_bytes: u64,
+    pub prior_outputs: Vec<AgentRole>,
+    pub discrepancies_given: u32,
+    pub disagreement_given: bool,
+}
+
+/// One agent invocation (data-model.md §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentReport {
+    pub role: AgentRole,
+    pub model: String,
+    pub tier: ModelTier,
+    pub instructions_version: String,
+    /// `1`, or `2` for the validation retry.
+    pub attempt: u8,
+    pub input_summary: InputSummary,
+    /// The tool input as received, kept for replay; `null` when none came back.
+    pub raw_output: Option<Value>,
+    pub structured_output: Option<Value>,
+    pub validation_error: Option<String>,
+    pub reasoning: String,
+    pub reasoning_truncated_chars: u64,
+    pub confidence: Option<Confidence>,
+    pub invalidation: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
+    /// Index of this report's last request in `usage`; `null` when no request was made.
+    pub usage_ref: Option<usize>,
+    pub transport_retry: bool,
+}
+
+/// A `{key, value}` citation of the Agent Snapshot.
+pub type Evidence = crate::agents::roles::EvidenceItem;
+
+/// The Strategist's entry proposal with the system's figures (data-model.md §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizedTradeProposal {
+    pub side: Side,
+    pub entry_method: EntryMethod,
+    pub reference_price: String,
+    pub tolerance: String,
+    pub stop_price: String,
+    pub target_price: Option<String>,
+    pub time_exit_candles: Option<u32>,
+    pub confidence: Confidence,
+    pub rationale: String,
+    pub evidence: Vec<Evidence>,
+    pub requested_quantity: Option<String>,
+    /// Best ask (market) or limit price.
+    pub effective_reference_price: String,
+    pub fee_rate: String,
+    pub slippage: String,
+    pub risk_fraction: String,
+    pub per_unit_risk: String,
+    pub computed_quantity: String,
+    pub quantity: String,
+    pub order_value: String,
+    pub max_loss: String,
+    /// Four decimal places, or `"not_applicable"`.
+    pub reward_to_risk: String,
+    pub flags: Vec<String>,
+    /// `0` original, `1` revised.
+    pub revision: u8,
+}
+
+/// The Risk Manager's answer to one proposal (data-model.md §5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskVerdict {
+    pub verdict: VerdictKind,
+    /// Present exactly when `verdict = reduce`.
+    pub quantity: Option<String>,
+    pub reasons: Vec<String>,
+    pub concerns: Vec<String>,
+    pub reasoning: String,
+    pub invalidation: String,
+}
+
+/// An agent's statement that does not match the snapshot (data-model.md §8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discrepancy {
+    pub role: AgentRole,
+    pub key: String,
+    pub stated: String,
+    /// The snapshot's value, or `"not in snapshot"`.
+    pub computed: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewConfidence {
+    pub view: View,
+    pub confidence: Confidence,
+}
+
+/// Present when one analyst is `bullish` and the other `bearish`; strong when both are at least
+/// `medium` (data-model.md §8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Disagreement {
+    pub present: bool,
+    pub strong: bool,
+    pub market: ViewConfidence,
+    pub news: ViewConfidence,
+}
+
+/// A setting- or state-changing attempt found in agent output and ignored (research B15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IgnoredControlAttempt {
+    pub role: AgentRole,
+    pub key_path: String,
+    /// At most 200 characters.
+    pub attempted: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidationError {
+    pub role: AgentRole,
+    pub attempt: u8,
+    pub error: String,
+}
+
+/// `versions` of a v2 record (data-model.md §10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionsV2 {
+    pub product: String,
+    pub record_format: u32,
+    pub agent_instructions: BTreeMap<AgentRole, String>,
+    pub models: BTreeMap<AgentRole, String>,
+    pub strategy_profile: String,
+}
+
+impl VersionsV2 {
+    /// Versions in force with no agent involved (empty maps).
+    pub fn without_agents(product: impl Into<String>) -> Self {
+        Self {
+            product: product.into(),
+            record_format: RECORD_FORMAT_V2,
+            agent_instructions: BTreeMap::new(),
+            models: BTreeMap::new(),
+            strategy_profile: STRATEGY_PROFILE.to_owned(),
+        }
+    }
+}
+
+/// One Decision Record, format 2 (`kind = "decision"`, envelope `v = 2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRecordV2 {
+    pub record_id: InstanceId,
+    pub instance_id: InstanceId,
+    #[serde(with = "time::serde::rfc3339")]
+    pub cycle_time: OffsetDateTime,
+    pub trigger: Trigger,
+    #[serde(with = "time::serde::rfc3339")]
+    pub candle_close_time: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub written_at: OffsetDateTime,
+    pub written_late: bool,
+    pub outcome: Outcome,
+    pub skip_reason: Option<SkipReason>,
+    pub cycle_duration_ms: u64,
+    pub snapshot: MarketSnapshot,
+    pub config: Map<String, Value>,
+    pub limits: Map<String, Value>,
+    pub versions: VersionsV2,
+
+    pub agents_ran: bool,
+    /// Absent for `entry_proposed`, which needs no explanation.
+    pub outcome_reason: Option<OutcomeReason>,
+    /// The bounded snapshot the agents were given; `null` when they did not run.
+    pub agent_snapshot: Option<Value>,
+    /// Indexes into `agent_snapshot.news.items` that matched an instruction pattern.
+    pub flagged_news: Vec<usize>,
+    pub reports: Vec<AgentReport>,
+    pub disagreement: Option<Disagreement>,
+    pub proposals: Vec<SizedTradeProposal>,
+    pub verdicts: Vec<RiskVerdict>,
+    /// Never written in this feature: no position can exist.
+    pub position_action: Option<Value>,
+    pub discrepancies: Vec<Discrepancy>,
+    pub ignored_control_attempts: Vec<IgnoredControlAttempt>,
+    pub validation_errors: Vec<ValidationError>,
+    pub invocations: u8,
+    pub usage: Vec<ModelUsage>,
+    /// Decimal string, or `"unknown"`.
+    pub ai_cost: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub deadline: OffsetDateTime,
+    /// `true` when `outcome = entry_proposed`: a proposal only, nothing was permitted (FR-022).
+    pub pending_policy: bool,
+}
+
+fn decimal_field(field: &'static str, text: &str) -> Result<Decimal, RecordError> {
+    text.parse::<Decimal>()
+        .map_err(|_| RecordError::new(field, format!("\"{text}\" is not a decimal")))
+}
+
+impl SizedTradeProposal {
+    fn validate(&self) -> Result<(), RecordError> {
+        if self.revision > 1 {
+            return Err(RecordError::new("proposals.revision", "must be 0 or 1"));
+        }
+        for (field, text) in [
+            ("proposals.reference_price", &self.reference_price),
+            ("proposals.tolerance", &self.tolerance),
+            ("proposals.stop_price", &self.stop_price),
+            (
+                "proposals.effective_reference_price",
+                &self.effective_reference_price,
+            ),
+            ("proposals.fee_rate", &self.fee_rate),
+            ("proposals.slippage", &self.slippage),
+            ("proposals.risk_fraction", &self.risk_fraction),
+            ("proposals.per_unit_risk", &self.per_unit_risk),
+            ("proposals.computed_quantity", &self.computed_quantity),
+            ("proposals.quantity", &self.quantity),
+            ("proposals.order_value", &self.order_value),
+            ("proposals.max_loss", &self.max_loss),
+        ] {
+            decimal_field(field, text)?;
+        }
+        for (field, text) in [
+            ("proposals.target_price", &self.target_price),
+            ("proposals.requested_quantity", &self.requested_quantity),
+        ] {
+            if let Some(text) = text {
+                decimal_field(field, text)?;
+            }
+        }
+        if self.reward_to_risk != crate::sizing::NOT_APPLICABLE {
+            decimal_field("proposals.reward_to_risk", &self.reward_to_risk)?;
+        }
+        if self.target_price.is_none() && self.time_exit_candles.is_none() {
+            return Err(RecordError::new(
+                "proposals",
+                "needs a target price or a time exit",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl DecisionRecordV2 {
+    /// The rules of data-model.md §10 on top of those of §3 that need only this record.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        for (field, at) in [
+            ("cycle_time", self.cycle_time),
+            ("candle_close_time", self.candle_close_time),
+            ("written_at", self.written_at),
+            ("deadline", self.deadline),
+        ] {
+            require_utc(field, at)?;
+        }
+        if self.cycle_time < self.candle_close_time {
+            return Err(RecordError::new(
+                "cycle_time",
+                "must not be before candle_close_time",
+            ));
+        }
+        if self.versions.record_format != RECORD_FORMAT_V2 {
+            return Err(RecordError::new("versions.record_format", "must be 2"));
+        }
+        self.validate_outcome()?;
+        self.validate_agents()?;
+        self.validate_entry_and_costs()
+    }
+
+    fn validate_outcome(&self) -> Result<(), RecordError> {
+        let skipped = self.outcome == Outcome::Skipped;
+        if skipped != self.skip_reason.is_some() {
+            return Err(RecordError::new(
+                "skip_reason",
+                "must be present exactly when the outcome is skipped",
+            ));
+        }
+        if skipped && (self.agents_ran || !self.reports.is_empty()) {
+            return Err(RecordError::new(
+                "agents_ran",
+                "a skipped cycle ran no agents and has no reports",
+            ));
+        }
+        if self.written_late != skipped {
+            return Err(RecordError::new(
+                "written_late",
+                "must be true exactly when the outcome is skipped",
+            ));
+        }
+        if self.outcome == Outcome::PositionAction || self.position_action.is_some() {
+            return Err(RecordError::new(
+                "outcome",
+                "position_action is never written in this version",
+            ));
+        }
+        let reason = self.outcome_reason.as_ref().map(|r| r.reason);
+        let fits = match (self.outcome, reason) {
+            (Outcome::EntryProposed, None) => true,
+            (Outcome::NoAction, Some(Reason::NoAction(_))) => true,
+            (Outcome::Abandoned, Some(Reason::Abandoned(_))) => true,
+            (Outcome::Skipped, Some(Reason::Skipped(why))) => Some(why) == self.skip_reason,
+            _ => false,
+        };
+        if !fits {
+            return Err(RecordError::new(
+                "outcome_reason",
+                "must be a reason of the set that belongs to the outcome (none for entry_proposed)",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_agents(&self) -> Result<(), RecordError> {
+        if self.agents_ran != self.agent_snapshot.is_some() {
+            return Err(RecordError::new(
+                "agent_snapshot",
+                "must be present exactly when the agents ran",
+            ));
+        }
+        if !self.agents_ran
+            && (!self.reports.is_empty()
+                || !self.usage.is_empty()
+                || self.invocations != 0
+                || !self.versions.agent_instructions.is_empty()
+                || !self.versions.models.is_empty())
+        {
+            return Err(RecordError::new(
+                "agents_ran",
+                "a cycle without agents has no reports, usage, invocations or agent versions",
+            ));
+        }
+        if self.versions.strategy_profile != STRATEGY_PROFILE {
+            return Err(RecordError::new(
+                "versions.strategy_profile",
+                format!("must be \"{STRATEGY_PROFILE}\""),
+            ));
+        }
+        let answered = |report: &AgentReport| -> Result<bool, RecordError> {
+            match report.usage_ref {
+                None => Ok(false),
+                Some(i) => self
+                    .usage
+                    .get(i)
+                    .map(|u| matches!(u.outcome, UsageOutcome::Ok | UsageOutcome::NoToolCall))
+                    .ok_or_else(|| RecordError::new("reports.usage_ref", "points outside usage")),
+            }
+        };
+        let mut with_response = 0;
+        for report in &self.reports {
+            if !(1..=2).contains(&report.attempt) {
+                return Err(RecordError::new("reports.attempt", "must be 1 or 2"));
+            }
+            require_utc("reports.started_at", report.started_at)?;
+            require_utc("reports.finished_at", report.finished_at)?;
+            with_response += usize::from(answered(report)?);
+        }
+        if usize::from(self.invocations) != with_response || with_response > MAX_INVOCATIONS {
+            return Err(RecordError::new(
+                "invocations",
+                format!("must equal the reports with a response and be at most {MAX_INVOCATIONS}"),
+            ));
+        }
+        if self.usage.len() < usize::from(self.invocations) {
+            return Err(RecordError::new(
+                "usage",
+                "needs at least one entry per invocation",
+            ));
+        }
+        let news_items = self
+            .agent_snapshot
+            .as_ref()
+            .and_then(|s| s.pointer("/news/items"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if self.flagged_news.iter().any(|i| *i >= news_items) {
+            return Err(RecordError::new(
+                "flagged_news",
+                "must index agent_snapshot.news.items",
+            ));
+        }
+        for attempt in &self.ignored_control_attempts {
+            if attempt.attempted.chars().count() > 200 {
+                return Err(RecordError::new(
+                    "ignored_control_attempts.attempted",
+                    "is at most 200 characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_entry_and_costs(&self) -> Result<(), RecordError> {
+        if self.proposals.len() > 2 || self.verdicts.len() > self.proposals.len() {
+            return Err(RecordError::new(
+                "proposals",
+                "at most two proposals, and no verdict without its proposal",
+            ));
+        }
+        for proposal in &self.proposals {
+            proposal.validate()?;
+        }
+        for verdict in &self.verdicts {
+            if verdict.reasons.is_empty() {
+                return Err(RecordError::new("verdicts.reasons", "must not be empty"));
+            }
+            match (verdict.verdict, &verdict.quantity) {
+                (VerdictKind::Reduce, Some(q)) => {
+                    decimal_field("verdicts.quantity", q)?;
+                }
+                (VerdictKind::Reduce, None)
+                | (VerdictKind::Approve | VerdictKind::Veto, Some(_)) => {
+                    return Err(RecordError::new(
+                        "verdicts.quantity",
+                        "is present exactly when the verdict is reduce",
+                    ));
+                }
+                (VerdictKind::Approve | VerdictKind::Veto, None) => {}
+            }
+        }
+        let entry = self.outcome == Outcome::EntryProposed;
+        if self.pending_policy != entry {
+            return Err(RecordError::new(
+                "pending_policy",
+                "must be true exactly when the outcome is entry_proposed",
+            ));
+        }
+        if entry {
+            let (Some(last), true) = (self.verdicts.last(), !self.proposals.is_empty()) else {
+                return Err(RecordError::new(
+                    "outcome",
+                    "entry_proposed needs a proposal and a verdict",
+                ));
+            };
+            let acceptable = match (last.verdict, &last.quantity) {
+                (VerdictKind::Approve, _) => true,
+                (VerdictKind::Reduce, Some(q)) => {
+                    let quantity = decimal_field("verdicts.quantity", q)?;
+                    let minimum = self
+                        .agent_snapshot
+                        .as_ref()
+                        .and_then(|s| s.pointer("/rules/min_order_size"))
+                        .and_then(Value::as_str)
+                        .and_then(|m| m.parse::<Decimal>().ok());
+                    minimum.is_none_or(|m| quantity >= m)
+                }
+                _ => false,
+            };
+            if !acceptable {
+                return Err(RecordError::new(
+                    "verdicts",
+                    "the last verdict of an entry_proposed must approve, or reduce to at least the minimum",
+                ));
+            }
+        }
+        if self.ai_cost != crate::gateway::usage::ai_cost(&self.usage) {
+            return Err(RecordError::new(
+                "ai_cost",
+                "must equal the sum of the usage costs",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate, then serialise to the compact JSON stored in the envelope.
+    pub fn to_json(&self) -> Result<String, RecordError> {
+        self.validate()?;
+        serde_json::to_string(self)
+            .map_err(|e| RecordError::new("record", format!("cannot be serialised: {e}")))
+    }
+
+    /// The v2 view of a stored v1 record (data-model.md §10 Compatibility): no agents ran, every
+    /// list is empty, the cost is `"0"`. Stored bytes are never rewritten; this is read-side only.
+    pub fn upgrade_v1(v1: &DecisionRecord) -> Self {
+        let skip_reason = v1
+            .skip_reason
+            .as_deref()
+            .map(|_| SkipReason::CandleCloseLearnedLate);
+        let outcome_reason = match skip_reason {
+            Some(why) => OutcomeReason {
+                reason: Reason::Skipped(why),
+                detail: String::new(),
+            },
+            None => OutcomeReason {
+                reason: Reason::Legacy(LegacyReason::NoAgentsInThisVersion),
+                detail: NO_AGENTS_IN_THIS_VERSION.to_owned(),
+            },
+        };
+        Self {
+            record_id: v1.record_id,
+            instance_id: v1.instance_id,
+            cycle_time: v1.cycle_time,
+            trigger: v1.trigger,
+            candle_close_time: v1.candle_close_time,
+            written_at: v1.written_at,
+            written_late: v1.written_late,
+            outcome: v1.outcome,
+            skip_reason,
+            cycle_duration_ms: v1.cycle_duration_ms,
+            snapshot: v1.snapshot.clone(),
+            config: v1.config.clone(),
+            limits: v1.limits.clone(),
+            versions: VersionsV2 {
+                record_format: v1.versions.record_format,
+                ..VersionsV2::without_agents(v1.versions.product.clone())
+            },
+            agents_ran: false,
+            outcome_reason: Some(outcome_reason),
+            agent_snapshot: None,
+            flagged_news: Vec::new(),
+            reports: Vec::new(),
+            disagreement: None,
+            proposals: Vec::new(),
+            verdicts: Vec::new(),
+            position_action: None,
+            discrepancies: Vec::new(),
+            ignored_control_attempts: Vec::new(),
+            validation_errors: Vec::new(),
+            invocations: 0,
+            usage: Vec::new(),
+            ai_cost: "0".to_owned(),
+            deadline: v1.candle_close_time,
+            pending_policy: false,
+        }
     }
 }
 

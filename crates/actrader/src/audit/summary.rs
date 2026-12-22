@@ -12,6 +12,7 @@ use super::envelope::Envelope;
 use super::formats;
 use super::oplog;
 use super::perms;
+use super::warnings::{self, AgentWarnings};
 use crate::ids::InstanceId;
 use crate::paths::Paths;
 
@@ -50,6 +51,9 @@ pub struct AuditSummary {
     pub oplog_write_failures: u64,
     #[serde(serialize_with = "paths_only")]
     pub permission_warnings: Vec<perms::PermissionWarning>,
+    /// Shown as the top-level `agent_warnings` of `status --json`, not inside `audit`.
+    #[serde(skip)]
+    pub agent_warnings: AgentWarnings,
 }
 
 fn paths_only<S: serde::Serializer>(
@@ -130,5 +134,6 @@ pub fn summarise(paths: &Paths, id: &InstanceId) -> Option<AuditSummary> {
         location: records.display().to_string(),
         oplog_write_failures: oplog::published_failures(&paths.oplog_file(id)),
         permission_warnings,
+        agent_warnings: warnings::read(&records),
     })
 }

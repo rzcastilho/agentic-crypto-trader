@@ -11,8 +11,13 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+pub mod fake_announcements;
+pub mod fake_anthropic;
 pub mod fake_binance;
 pub mod trail;
+
+/// The dummy credential spawned Instances run with (research B19).
+pub const DUMMY_AI_KEY: &str = "sk-ant-test-dummy-credential";
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_actrader");
 
@@ -22,6 +27,10 @@ pub struct Home {
     /// Where the spawned binary finds the exchange's public REST endpoints.
     rest_url: String,
     stream_url: String,
+    /// Where the spawned binary finds the model provider (the loopback stub by default).
+    ai_url: String,
+    /// The credential in the spawned binary's environment; `None` leaves it unset.
+    ai_key: Option<String>,
 }
 
 impl Home {
@@ -30,7 +39,21 @@ impl Home {
             dir: tempfile::tempdir().expect("temp home"),
             rest_url: fake_binance::shared().url.clone(),
             stream_url: "ws://127.0.0.1:1".to_owned(),
+            ai_url: fake_anthropic::shared().url.clone(),
+            ai_key: Some(DUMMY_AI_KEY.to_owned()),
         }
+    }
+
+    /// Point the spawned binary at another model provider address (a scripted stub).
+    pub fn with_ai_url(mut self, url: impl Into<String>) -> Self {
+        self.ai_url = url.into();
+        self
+    }
+
+    /// Set (or, with `None`, leave unset) `ACTRADER_AI_API_KEY` for the spawned binary.
+    pub fn with_ai_key(mut self, key: Option<&str>) -> Self {
+        self.ai_key = key.map(str::to_owned);
+        self
     }
 
     /// Point the spawned binary at another exchange address (a scripted stub or a dead port).
@@ -54,7 +77,12 @@ impl Home {
         cmd.env("ACTRADER_HOME", self.path())
             .env("ACTRADER_BINANCE_REST_URL", &self.rest_url)
             .env("ACTRADER_BINANCE_STREAM_URL", &self.stream_url)
+            .env("ACTRADER_ANTHROPIC_URL", &self.ai_url)
             .env_remove("ACTRADER_LOG");
+        match &self.ai_key {
+            Some(key) => cmd.env("ACTRADER_AI_API_KEY", key),
+            None => cmd.env_remove("ACTRADER_AI_API_KEY"),
+        };
         cmd
     }
 

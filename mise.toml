@@ -37,13 +37,22 @@ run = "cargo deny --locked check"
 description = "Run the ignored live Binance tests (real public endpoints; needs network)"
 run = "cargo test -p actrader --test live_binance --locked -- --ignored"
 
+[tasks.test-e2e]
+description = "Run the ignored spawned-binary agent test (loopback stubs; waits up to 5 minutes for a 5m boundary)"
+run = "cargo test -p actrader --test agent_e2e --locked -- --ignored"
+
+[tasks.test-live-ai]
+description = "Run the ignored live Anthropic tests (real API; needs network and a credential)"
+env = { ACTRADER_LIVE_AI = "1" }
+run = "cargo test -p actrader --test live_anthropic --locked -- --ignored"
+
 [tasks.fixtures]
 description = "Regenerate the indicator oracle fixtures (ignored generator test)"
 run = "cargo test -p actrader --test indicator_oracle --locked -- --ignored generate_fixtures"
 
 [tasks.fixtures-audit]
-description = "Write the committed v1 audit-trail fixture (ignored generator; refuses to overwrite)"
-run = "cargo test -p actrader --test audit_fixture --locked -- --ignored generate_fixtures"
+description = "Write the committed v1→v2 audit-trail fixture (ignored generator; refuses to overwrite)"
+run = "cargo test -p actrader --test audit_fixture --locked -- --ignored generate_fixtures_v1_v2"
 
 [tasks.check]
 description = "Run every pull-request quality gate"

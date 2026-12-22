@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use actrader::audit::verify::{FailureKind, VerifyResult, verify};
 use actrader::ids::InstanceId;
-use common::trail::{TrailBuilder, modify_line, read_lines};
+use common::trail::{TrailBuilder, V2Kind, modify_line, read_lines};
 
 /// Entries in the committed fixture.
 const FIXTURE_ENTRIES: u64 = 12;
@@ -71,9 +71,9 @@ fn the_fixture_is_unchanged_by_verification() {
 fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tampering() {
     let (_dir, trail, checkpoint) = copy_of_fixture();
     let id = instance_id(&trail);
-    // Entry 7 claims `v` = 2 and carries a field this program has never heard of.
+    // Entry 7 claims `v` = 3 and carries a field this program has never heard of.
     modify_line(&trail, 6, |l| {
-        l.replacen("\"v\":1", "\"v\":2", 1)
+        l.replacen("\"v\":1", "\"v\":3", 1)
             .replace("\"seq\":7,", "\"seq\":7,\"future\":true,")
     });
     let report = verify(&id, &trail, &checkpoint, None);
@@ -81,7 +81,7 @@ fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tamper
     let failure = report.failure.expect("a failure");
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
     assert_eq!(failure.position, Some(7));
-    assert_eq!(failure.format_version, Some(2));
+    assert_eq!(failure.format_version, Some(3));
     assert_eq!(report.entries_checked, 6);
 }
 
@@ -98,4 +98,28 @@ fn generate_fixtures() {
     );
     std::fs::create_dir_all(&dir).unwrap();
     TrailBuilder::new(&dir).entries(FIXTURE_ENTRIES).build();
+}
+
+/// The mixed fixture: v1 entries, then v2 entries covering every outcome (contracts/trail-entry-v2.md).
+pub const MIXED_V1_ENTRIES: u64 = 4;
+
+pub fn mixed_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit/trail-v1-v2")
+}
+
+/// Writes the committed mixed fixture. Run by `mise run fixtures-audit`; refuses to overwrite.
+#[test]
+#[ignore = "writes the committed fixture"]
+fn generate_fixtures_v1_v2() {
+    let dir = mixed_fixture_dir();
+    assert!(
+        !dir.join("trail.jsonl").exists(),
+        "{} is committed and must never be rewritten",
+        dir.display()
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    TrailBuilder::new(&dir)
+        .entries(MIXED_V1_ENTRIES)
+        .v2_entries(&V2Kind::ALL)
+        .build();
 }

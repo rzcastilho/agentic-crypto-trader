@@ -1,3 +1,4 @@
+pub mod agent_view;
 pub mod driver;
 pub mod health;
 pub mod indicators;
