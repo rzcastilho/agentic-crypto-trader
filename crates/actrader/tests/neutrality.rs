@@ -179,6 +179,26 @@ fn no_exchange_specific_text_outside_the_adapter() {
 }
 
 #[test]
+fn the_audit_module_is_scanned_and_names_no_exchange_specifics() {
+    // 003 US1 (T027): the audit trail sits outside the adapter, so it must stay exchange-neutral.
+    let files: Vec<_> = outside_the_adapter()
+        .into_iter()
+        .filter(|p| p.components().any(|c| c.as_os_str() == "audit"))
+        .collect();
+    for name in ["cycle.rs", "record.rs", "trail.rs", "mod.rs"] {
+        assert!(
+            files.iter().any(|p| p.ends_with(name)),
+            "the scan must cover audit/{name}"
+        );
+    }
+    for file in files {
+        let text = fs::read_to_string(&file).expect("read audit source file");
+        let leaks = violations(&text);
+        assert!(leaks.is_empty(), "{}: {leaks:?}", file.display());
+    }
+}
+
+#[test]
 fn the_adapter_directory_does_hold_the_exchange_specifics() {
     // Guards the scan itself: if the adapter held nothing, the exclusion would prove nothing.
     let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/exchange/binance");

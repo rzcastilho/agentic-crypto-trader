@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use actrader::audit::verify::{Note, NoteKind};
+use actrader::audit::{self, perms};
 use actrader::cli::{self, Cli, Command};
 use actrader::clock::{Clock, SystemClock};
 use actrader::config::ResolvedConfig;
@@ -16,12 +18,10 @@ use actrader::output;
 use actrader::paths::Paths;
 use actrader::store::{STOP_TIMEOUT, StopOutcome, Store};
 use clap::Parser;
-use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
-    let filter = EnvFilter::try_from_env("ACTRADER_LOG").unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(audit::oplog::stderr_filter())
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
@@ -64,8 +64,13 @@ fn run(cli: Cli) -> Result<(), AppError> {
             runtime.block_on(start(paths, config))
         }
         Command::List(args) => list(&store()?, args.json),
-        Command::Status(args) => status(&store()?, &args.id, args.json),
+        Command::Status(args) => {
+            let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+            let store = Store::new(paths.clone(), Arc::new(SystemClock));
+            status(&paths, &store, &args.id, args.json)
+        }
         Command::Stop(args) => stop(&store()?, &args.id),
+        Command::Verify(args) => verify(&args.id, args.json),
     }
 }
 
@@ -93,15 +98,76 @@ fn list(store: &Store, json: bool) -> Result<(), AppError> {
     Ok(())
 }
 
-fn status(store: &Store, id: &str, json: bool) -> Result<(), AppError> {
+fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppError> {
     let record = store.get(&cli::parse_id(id)?)?;
     let market = store.market(&record);
+    let audit = audit::summary::summarise(paths, &record.id);
     print_stdout(&if json {
-        output::status_json(&record, market.as_ref())
+        output::status_json_with_audit(&record, market.as_ref(), audit.as_ref())
     } else {
-        output::status_text(&record, market.as_ref())
+        output::status_text_with_audit(&record, market.as_ref(), audit.as_ref())
     });
     Ok(())
+}
+
+/// How often `verify` reports progress on a terminal; the contract promises at most 10 seconds.
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn verify(id: &str, json: bool) -> Result<(), AppError> {
+    let id = cli::parse_id(id)?;
+    let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+    Store::new(paths.clone(), Arc::new(SystemClock)).require_known(&id)?;
+
+    // Permissions first: warn and tighten, then read (FR-036). Tightening changes modes only.
+    let mut notes = Vec::new();
+    let mut warnings = perms::inspect(&paths.records_dir(&id));
+    warnings.extend(perms::inspect_path(&paths.checkpoint_file(&id)));
+    for w in warnings {
+        notes.push(Note {
+            kind: if w.tightened {
+                NoteKind::PermissionTightened
+            } else {
+                NoteKind::PermissionWarning
+            },
+            entries: None,
+            path: Some(w.path.display().to_string()),
+            message: w.message,
+        });
+    }
+
+    let show_progress = !json && std::io::stderr().is_terminal();
+    let mut last_shown = std::time::Instant::now();
+    let mut progress = |checked: u64| {
+        if last_shown.elapsed() >= PROGRESS_EVERY {
+            last_shown = std::time::Instant::now();
+            eprintln!("checked {checked} entries…");
+        }
+    };
+    let mut report = audit::verify::verify(
+        &id,
+        &paths.trail_file(&id),
+        &paths.checkpoint_file(&id),
+        show_progress.then_some(&mut progress as &mut dyn FnMut(u64)),
+    );
+    report.notes.extend(notes);
+
+    if json {
+        print_stdout(&output::verify_json(&report));
+    }
+    match output::verify_failure(&report) {
+        None => {
+            if !json {
+                print_stdout(&output::verify_pass_text(&report));
+            }
+            Ok(())
+        }
+        Some(err) => {
+            if !json {
+                eprint!("{}", output::verify_warnings(&report));
+            }
+            Err(err)
+        }
+    }
 }
 
 fn stop(store: &Store, id: &str) -> Result<(), AppError> {
@@ -150,7 +216,10 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
     let mut started = instance::start(&deps, Arc::new(exchange), &config, None).await?;
     let snapshot = started.snapshot();
     if snapshot.state == InstanceState::Running {
-        print_stdout(&output::startup_summary(&snapshot));
+        print_stdout(&output::startup_summary(
+            &snapshot,
+            &started.records_dir(&deps.paths),
+        ));
         print_stdout(&output::market_summary(&started.market_view()));
     }
     let cause = started.wait_for_stop().await;

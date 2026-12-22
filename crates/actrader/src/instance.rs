@@ -5,12 +5,17 @@
 
 use std::net::{SocketAddr, TcpListener as StdListener};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::audit;
+use crate::audit::cycle::{AuditHead, CycleRunner, CycleTask, SharedAudit};
+use crate::audit::oplog::Oplog;
+use crate::audit::trail::TrailError;
 use crate::clock::Clock;
 use crate::config::ResolvedConfig;
 use crate::dashboard;
@@ -68,11 +73,19 @@ impl StopCause {
 
 /// A Running Instance: owns the record, the lock, and the serving task.
 pub struct Started {
-    owned: OwnedInstance,
+    owned: Arc<OwnedInstance>,
     address: SocketAddr,
     shutdown: oneshot::Sender<()>,
     server: JoinHandle<std::io::Result<()>>,
     market: MarketDriver,
+    /// Writes one Decision Record per closed candle; aborted on stop, which releases the trail.
+    cycle: Option<CycleTask>,
+    /// What the dashboard says about the trail.
+    audit: SharedAudit,
+    /// Compacts old bid/ask observations at start and every 24 hours; aborted on stop.
+    retention: JoinHandle<()>,
+    /// The Instance's operational log (`oplog.jsonl`).
+    oplog: Oplog,
     /// SIGINT and SIGTERM, registered before the Instance reports Running so no signal is missed.
     signals: Option<(Signal, Signal)>,
 }
@@ -84,6 +97,21 @@ impl Started {
 
     pub fn snapshot(&self) -> Record {
         self.owned.snapshot()
+    }
+
+    /// The Instance's record store directory (shown in the startup summary).
+    pub fn records_dir(&self, paths: &Paths) -> std::path::PathBuf {
+        paths.records_dir(&self.owned.snapshot().id)
+    }
+
+    /// Entries in the trail and when the last one was written, from memory.
+    pub fn audit_head(&self) -> AuditHead {
+        self.audit.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Operational-log lines that could not be written so far (FR-025).
+    pub fn oplog_write_failures(&self) -> u64 {
+        self.oplog.write_failures()
     }
 
     /// The market as the Operator sees it right now (rules, fees, and what is still missing).
@@ -129,16 +157,124 @@ impl Started {
     /// Stopping → release the port → Stopped → remove the stop marker; returns the final record.
     /// The lock is released only after the terminal state is on disk (the record is dropped last).
     pub async fn stop(self, cause: StopCause) -> Result<Record, AppError> {
-        self.owned
-            .persist_transition(InstanceState::Stopping, cause.stopping_reason())?;
+        transition(
+            &self.owned,
+            &self.oplog,
+            InstanceState::Stopping,
+            cause.stopping_reason(),
+        )?;
         self.market.stop().await;
+        self.retention.abort();
+        if let Some(cycle) = self.cycle {
+            cycle.finish().await;
+        }
         let _ = self.shutdown.send(());
         let _ = self.server.await;
-        self.owned
-            .persist_transition(InstanceState::Stopped, cause.stopped_reason())?;
+        transition(
+            &self.owned,
+            &self.oplog,
+            InstanceState::Stopped,
+            cause.stopped_reason(),
+        )?;
         self.owned.clear_stop_request();
         Ok(self.owned.snapshot())
     }
+}
+
+/// Switches that make the audit writes fail on demand (research A10). Tests only: nothing in the
+/// CLI builds one.
+#[derive(Debug, Clone)]
+pub struct AuditFaults {
+    /// While on, every trail append fails with `kind`.
+    pub trail: Arc<AtomicBool>,
+    pub kind: std::io::ErrorKind,
+    /// While on, replacing the checkpoint fails.
+    pub checkpoint: Arc<AtomicBool>,
+    /// While on, every operational-log line fails to write.
+    pub oplog: Arc<AtomicBool>,
+}
+
+impl AuditFaults {
+    /// Both switches off; trail failures report a full disk.
+    pub fn new() -> Self {
+        Self {
+            trail: Arc::default(),
+            kind: std::io::ErrorKind::StorageFull,
+            checkpoint: Arc::default(),
+            oplog: Arc::default(),
+        }
+    }
+}
+
+impl Default for AuditFaults {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Move to `to` on disk and say so in the operational log (error level for Halted and Failed).
+fn transition(
+    owned: &OwnedInstance,
+    oplog: &Oplog,
+    to: InstanceState,
+    reason: &str,
+) -> Result<(), AppError> {
+    let from = owned.snapshot().state;
+    owned.persist_transition(to, reason)?;
+    log_transition(oplog, from, to, reason);
+    Ok(())
+}
+
+fn log_transition(oplog: &Oplog, from: InstanceState, to: InstanceState, reason: &str) {
+    let (from, to) = (from.as_str(), to.as_str());
+    oplog.scope(|| {
+        if matches!(to, "Halted" | "Failed") {
+            tracing::error!(from, to, reason, "instance state changed");
+        } else {
+            tracing::info!(from, to, reason, "instance state changed");
+        }
+    });
+}
+
+/// The trail could not be written: move to Halted (research A9). The reason goes to the lifecycle
+/// record; if that cannot be written it still goes to the shared record the dashboard reads
+/// (FR-024). Either way the Operator sees it on stderr, and the process keeps serving.
+fn halt(owned: &OwnedInstance, oplog: &Oplog, error: &TrailError) {
+    let reason = error.halt_reason();
+    let (cause, path) = error.cause_and_path();
+    oplog.scope(|| {
+        tracing::error!(%cause, %path, "instance halted: audit trail could not be written");
+    });
+    eprint!(
+        "{}",
+        AppError::instance_halted(&reason_what(&reason)).render()
+    );
+    let from = owned.snapshot().state;
+    let moved = match owned.persist_transition(InstanceState::Halted, &reason) {
+        Ok(()) => true,
+        Err(persist) => {
+            eprint!("{}", persist.render());
+            match owned.publish_transition(InstanceState::Halted, &reason) {
+                Ok(()) => true,
+                Err(illegal) => {
+                    // Already stopping or gone: the stop in progress is the outcome.
+                    tracing::warn!(error = %illegal.render(), "the Instance could not be marked Halted");
+                    false
+                }
+            }
+        }
+    };
+    if moved {
+        log_transition(oplog, from, InstanceState::Halted, &reason);
+    }
+}
+
+/// The cause alone, without the "no further cycles" sentences that follow it in the reason.
+fn reason_what(reason: &str) -> String {
+    reason
+        .split_once(". No further cycles")
+        .map_or(reason, |(what, _)| what)
+        .to_owned()
 }
 
 /// Contracts/cli.md steps 2–4: the exchange answers, offers the interval, and lists the pair as
@@ -182,21 +318,66 @@ pub async fn start<E: ExchangeAdapter>(
     config: &ResolvedConfig,
     fault: Option<&str>,
 ) -> Result<Started, AppError> {
+    start_with_audit_faults(deps, exchange, config, fault, None).await
+}
+
+/// [`start`] with `audit_faults` wired into the trail writer so a test can make the audit writes
+/// fail while the Instance runs (research A10).
+pub async fn start_with_audit_faults<E: ExchangeAdapter>(
+    deps: &Deps,
+    exchange: Arc<E>,
+    config: &ResolvedConfig,
+    fault: Option<&str>,
+    audit_faults: Option<AuditFaults>,
+) -> Result<Started, AppError> {
     validate_market(exchange.as_ref(), &config.pair.value, config.interval.value).await?;
 
     let port = config.port.as_ref().map_or(0, |p| p.value.get());
     let (listener, address) = bind(port)?;
     let url = format!("http://{address}/");
-    let owned = OwnedInstance::create(
+    // The record store exists, with an empty trail and its checkpoint, before the Starting record.
+    let mut writer = None;
+    let owned = OwnedInstance::create_with(
         &deps.paths,
         Arc::clone(&deps.clock),
         deps.ids.as_ref(),
         config,
         Some(url),
+        |id| {
+            writer = Some(audit::create_record_store(
+                &deps.paths,
+                id,
+                Arc::clone(&deps.clock),
+            )?);
+            Ok(())
+        },
     )?;
+    let writer = writer.expect("the record store is created before the Starting record");
+    let writer = match audit_faults.clone() {
+        Some(faults) => writer
+            .with_failing_sink(faults.trail, faults.kind)
+            .with_checkpoint_fault(faults.checkpoint),
+        None => writer,
+    };
+    let owned = Arc::new(owned);
+    let oplog = Oplog::open(
+        &deps.paths.oplog_file(&owned.snapshot().id),
+        Arc::clone(&deps.clock),
+        owned.snapshot().id,
+        audit_faults
+            .as_ref()
+            .map(|faults| Arc::clone(&faults.oplog)),
+    );
 
     let sink = SharedMarket::default();
-    match serve(&owned, listener, fault, Arc::clone(&sink)) {
+    let audit_head = SharedAudit::default();
+    match serve(
+        &owned,
+        listener,
+        fault,
+        Arc::clone(&sink),
+        Arc::clone(&audit_head),
+    ) {
         Ok((shutdown, server)) => {
             let mut driver_config = DriverConfig::new(
                 config.exchange.value,
@@ -206,6 +387,13 @@ pub async fn start<E: ExchangeAdapter>(
             );
             driver_config.load_timeout = deps.market_load_timeout;
             driver_config.sink = Some(sink);
+            driver_config.dispatch = Some(oplog.dispatch());
+            let (closes, closed) = tokio::sync::mpsc::unbounded_channel();
+            driver_config.closes = Some(closes);
+            let market_dir = deps.paths.market_store_dir(&owned.snapshot().id);
+            driver_config.market_store =
+                Some(audit::market_store::MarketStore::open(&market_dir).shared());
+            let interval = config.interval.value;
             let market =
                 match MarketDriver::start(exchange, Arc::clone(&deps.clock), driver_config).await {
                     Ok(market) => market,
@@ -213,7 +401,7 @@ pub async fn start<E: ExchangeAdapter>(
                         let reason = load_failure_reason(&failure);
                         let _ = shutdown.send(());
                         let _ = server.await;
-                        owned.persist_transition(InstanceState::Failed, &reason)?;
+                        transition(&owned, &oplog, InstanceState::Failed, &reason)?;
                         return Err(AppError::runtime(
                             reason,
                             "the Instance was recorded as Failed; nothing is running",
@@ -227,20 +415,40 @@ pub async fn start<E: ExchangeAdapter>(
             }
             // A stop requested while Starting skips Running: the run loop stops it right away.
             if !owned.stop_requested() {
-                owned.persist_transition(InstanceState::Running, "startup complete")?;
+                transition(&owned, &oplog, InstanceState::Running, "startup complete")?;
             }
+            // Closes before this moment get no record (FR-005).
+            let runner = CycleRunner::new(
+                owned.snapshot().id,
+                writer,
+                Arc::clone(&deps.clock),
+                Arc::clone(&deps.ids),
+                config,
+                Arc::clone(&audit_head),
+            )
+            .with_oplog(&oplog);
+            let halting = Arc::clone(&owned);
+            let halting_log = oplog.clone();
+            let cycle = Some(CycleTask::spawn(runner, closed, move |error| {
+                halt(&halting, &halting_log, error);
+            }));
+            let retention = spawn_retention(market_dir, interval, Arc::clone(&deps.clock), &oplog);
             Ok(Started {
                 owned,
                 address,
                 shutdown,
                 server,
                 market,
+                cycle,
+                audit: audit_head,
+                retention,
+                oplog,
                 signals,
             })
         }
         Err(cause) => {
             let reason = format!("cannot start: {cause}");
-            owned.persist_transition(InstanceState::Failed, &reason)?;
+            transition(&owned, &oplog, InstanceState::Failed, &reason)?;
             Err(AppError::runtime(
                 reason,
                 "the Instance was recorded as Failed; nothing is running",
@@ -248,6 +456,47 @@ pub async fn start<E: ExchangeAdapter>(
             ))
         }
     }
+}
+
+/// How often old bid/ask observations are compacted while the Instance runs (FR-032).
+pub const COMPACTION_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Compact at once and then every [`COMPACTION_EVERY`], on the injected clock's time. Compaction
+/// reads and writes the market store only; it never opens the trail (FR-032). A failure is
+/// logged and tried again at the next run.
+fn spawn_retention(
+    market_dir: std::path::PathBuf,
+    interval: crate::domain::interval::Interval,
+    clock: Arc<dyn Clock>,
+    oplog: &Oplog,
+) -> JoinHandle<()> {
+    use tracing::instrument::WithSubscriber as _;
+    let task = async move {
+        let mut every = tokio::time::interval(COMPACTION_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let (dir, now) = (market_dir.clone(), clock.now());
+            let done =
+                tokio::task::spawn_blocking(move || audit::retention::compact(&dir, now, interval))
+                    .await;
+            match done {
+                Ok(Ok(done)) => tracing::info!(
+                    days_compacted = done.days_compacted,
+                    cutoff = %crate::clock::format_rfc3339(done.cutoff),
+                    "compaction complete"
+                ),
+                Ok(Err(error)) => tracing::warn!(
+                    path = %market_dir.display(),
+                    cause = %error,
+                    "storage warning: old bid/ask observations could not be compacted; \
+                     they stay as they are and compaction is tried again in 24 hours"
+                ),
+                Err(_) => {}
+            }
+        }
+    };
+    tokio::spawn(task.with_subscriber(oplog.dispatch()))
 }
 
 /// Why the market could not be loaded, in the words recorded as the Failed reason.
@@ -285,12 +534,13 @@ fn serve(
     listener: StdListener,
     fault: Option<&str>,
     market: SharedMarket,
+    audit: SharedAudit,
 ) -> Result<Serving, String> {
     if let Some(cause) = fault {
         return Err(cause.to_owned());
     }
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-    let app = dashboard::router(owned.shared(), market);
+    let app = dashboard::router(owned.shared(), market, audit);
     let (tx, rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -363,6 +613,7 @@ mod tests {
             .map(|e| e.unwrap().path())
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
             .filter(|p| !p.to_string_lossy().ends_with(".market.json"))
+            .filter(|p| !p.to_string_lossy().ends_with(".checkpoint.json"))
             .collect();
         assert_eq!(files.len(), 1);
         let path = files.remove(0);

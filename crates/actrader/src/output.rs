@@ -4,12 +4,16 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
+use crate::audit::summary::{AuditSummary, CheckpointState};
+use crate::audit::verify::{NoteKind, VerificationReport};
+use crate::clock::local;
 use crate::config::limits::LimitKey;
 use crate::config::{Allocation, SettingView};
 use crate::domain::interval::Interval;
 use crate::domain::mode::{Exchange, Mode};
 use crate::domain::pair::Pair;
 use crate::domain::state::InstanceState;
+use crate::error::{AppError, VerifyLocation};
 use crate::ids::InstanceId;
 use crate::market::snapshot::{
     BlockingReasonView, FeedStateView, MarketView, RulesView, StaleReasonView, WarmUpView,
@@ -66,7 +70,7 @@ fn settings_tables(record: &Record) -> String {
 }
 
 /// The startup summary printed once the Instance is Running.
-pub fn startup_summary(record: &Record) -> String {
+pub fn startup_summary(record: &Record, records_dir: &std::path::Path) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -75,8 +79,9 @@ pub fn startup_summary(record: &Record) -> String {
     );
     let _ = writeln!(
         out,
-        "Dashboard: {}\n",
-        record.dashboard_address.as_deref().unwrap_or("-")
+        "Dashboard: {}\nRecords:    {}\n",
+        record.dashboard_address.as_deref().unwrap_or("-"),
+        records_dir.display()
     );
     out.push_str(&settings_tables(record));
     let _ = write!(
@@ -372,6 +377,15 @@ pub fn market_section(view: &MarketView) -> String {
 
 /// `status` human output: the Instance, then the `Market` section when a snapshot exists.
 pub fn status_text(record: &Record, market: Option<&MarketView>) -> String {
+    status_text_with_audit(record, market, None)
+}
+
+/// [`status_text`] with the `Audit` section after `Market` when the Instance has a record store.
+pub fn status_text_with_audit(
+    record: &Record,
+    market: Option<&MarketView>,
+    audit: Option<&AuditSummary>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Instance {}", record.id);
     let _ = writeln!(
@@ -390,7 +404,120 @@ pub fn status_text(record: &Record, market: Option<&MarketView>) -> String {
     if let Some(view) = market {
         out.push_str(&market_section(view));
     }
+    if let Some(audit) = audit {
+        out.push_str(&audit_section(audit));
+    }
     out
+}
+
+/// Thousands separators: `1,204`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A stored UTC RFC 3339 time shown in the Operator's zone with the zone named (FR-019).
+fn local_time(utc: &str) -> String {
+    crate::clock::parse_rfc3339(utc).map_or_else(|_| utc.to_owned(), local::format_system)
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", grouped(n), if n == 1 { one } else { many })
+}
+
+/// The `Audit` section of `status` (contracts/cli.md).
+pub fn audit_section(audit: &AuditSummary) -> String {
+    let mut out = String::from("\nAudit:\n");
+    let _ = writeln!(out, "  Entries:      {}", grouped(audit.entries));
+    let _ = writeln!(
+        out,
+        "  Last entry:   {}",
+        audit
+            .last_entry_at
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), local_time)
+    );
+    let checkpoint = match audit.checkpoint.state {
+        CheckpointState::Ok => "ok".to_owned(),
+        CheckpointState::Behind => format!(
+            "behind trail by {}",
+            plural(audit.checkpoint.behind_by, "entry", "entries")
+        ),
+        CheckpointState::Ahead => format!(
+            "ahead of trail by {} (run `actrader verify`)",
+            plural(audit.checkpoint.behind_by, "entry", "entries")
+        ),
+        CheckpointState::Missing => "missing".to_owned(),
+    };
+    let _ = writeln!(out, "  Checkpoint:   {checkpoint}");
+    let _ = writeln!(out, "  Location:     {}", audit.location);
+    let _ = writeln!(out, "  Log failures: {}", audit.oplog_write_failures);
+    for warning in &audit.permission_warnings {
+        let _ = writeln!(out, "  warning: {}", warning.message);
+    }
+    out
+}
+
+/// `verify` on success: the human summary for stdout (contracts/cli.md).
+pub fn verify_pass_text(report: &VerificationReport) -> String {
+    let when = |at: &Option<String>| at.as_deref().map_or_else(|| "none".to_owned(), local_time);
+    let mut out = String::from("Audit trail intact\n");
+    let _ = writeln!(out, "Instance:   {}", report.instance_id);
+    let _ = writeln!(
+        out,
+        "Entries:    {} checked",
+        grouped(report.entries_checked)
+    );
+    let _ = writeln!(out, "First:      {}", when(&report.first_entry_at));
+    let _ = writeln!(out, "Last:       {}", when(&report.last_entry_at));
+    for note in &report.notes {
+        let _ = writeln!(out, "Note:       {}", note.message);
+    }
+    out
+}
+
+/// `verify --json`: the one document on stdout, for a pass and for a failure.
+pub fn verify_json(report: &VerificationReport) -> String {
+    document(report)
+}
+
+/// `verify` on failure: the three-part error (exit 1) naming the first failing entry. Permission
+/// notes are not part of it; they go to stderr as warnings (see [`verify_warnings`]).
+pub fn verify_failure(report: &VerificationReport) -> Option<AppError> {
+    let failure = report.failure.as_ref()?;
+    let at = failure.position.map(|position| VerifyLocation {
+        position,
+        record_id: failure.record_id.clone(),
+        at: failure.entry_time.as_deref().map(local_time),
+    });
+    Some(AppError::verify_finding(
+        &failure.to_verify_failure(),
+        at.as_ref(),
+    ))
+}
+
+/// Permission findings of a verify run, one `warning:` line each, for stderr in human mode.
+pub fn verify_warnings(report: &VerificationReport) -> String {
+    report
+        .notes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                NoteKind::PermissionTightened | NoteKind::PermissionWarning
+            )
+        })
+        .fold(String::new(), |mut out, n| {
+            let _ = writeln!(out, "warning: {}", n.message);
+            out
+        })
 }
 
 #[derive(Serialize)]
@@ -446,6 +573,8 @@ struct StatusOutput<'a> {
     instance: InstanceStatus<'a>,
     /// `null` when the Instance never reached the market stage.
     market: Option<&'a MarketView>,
+    /// `null` when the Instance has no record store.
+    audit: Option<&'a AuditSummary>,
 }
 
 fn document<T: Serialize>(value: &T) -> String {
@@ -470,6 +599,15 @@ pub fn list_json(records: &[Record], errors: &[RecordError]) -> String {
 
 /// `status --json`: the single document on stdout (`StatusOutput`).
 pub fn status_json(record: &Record, market: Option<&MarketView>) -> String {
+    status_json_with_audit(record, market, None)
+}
+
+/// [`status_json`] with the additive top-level `audit` object.
+pub fn status_json_with_audit(
+    record: &Record,
+    market: Option<&MarketView>,
+    audit: Option<&AuditSummary>,
+) -> String {
     document(&StatusOutput {
         instance: InstanceStatus {
             summary: InstanceSummary::of(record),
@@ -482,6 +620,7 @@ pub fn status_json(record: &Record, market: Option<&MarketView>) -> String {
             settings: &record.settings,
         },
         market,
+        audit,
     })
 }
 
@@ -520,9 +659,9 @@ mod tests {
     #[test]
     fn summary_follows_the_contract() {
         let r = record();
-        let text = startup_summary(&r);
+        let text = startup_summary(&r, std::path::Path::new("/h/state/records/x"));
         assert!(text.starts_with(&format!(
-            "Instance {} is Running (startup complete)\nDashboard: http://127.0.0.1:53817/\n\n",
+            "Instance {} is Running (startup complete)\nDashboard: http://127.0.0.1:53817/\nRecords:    /h/state/records/x\n\n",
             r.id
         )));
         for label in [
@@ -571,7 +710,7 @@ mod tests {
 
     #[test]
     fn summary_has_no_escape_codes() {
-        assert!(!startup_summary(&record()).contains('\u{1b}'));
+        assert!(!startup_summary(&record(), std::path::Path::new("/r")).contains('\u{1b}'));
     }
 
     #[test]
@@ -625,6 +764,27 @@ mod tests {
         );
         assert!(lines[2].ends_with("Failed   -"), "{text}");
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_halted_instance_lists_its_address_and_status_gives_the_whole_reason() {
+        let reason = "the audit trail could not be written: No space left on device (os error 28) (/t/trail.jsonl). No further cycles ran and nothing was changed. No automatic resume in this version: stop this Instance, fix the cause, and start a new Instance.";
+        let halted = with_state(record(), InstanceState::Halted, reason);
+        let table = list_table(std::slice::from_ref(&halted));
+        let row = table.lines().nth(1).unwrap();
+        assert!(row.contains("Halted"), "{table}");
+        assert!(row.ends_with("http://127.0.0.1:53817/"), "{table}");
+        let text = status_text(&halted, None);
+        assert!(text.contains(&format!("Halted ({reason})")), "{text}");
+        assert!(
+            text.contains("Dashboard: http://127.0.0.1:53817/"),
+            "{text}"
+        );
+        let json = status_json(&halted, None);
+        assert!(
+            json.contains("No automatic resume in this version"),
+            "{json}"
+        );
     }
 
     #[test]
@@ -699,8 +859,9 @@ mod tests {
         let out = status_json(&record(), None);
         assert!(out.ends_with('\n') && !out.contains('\u{1b}'));
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v.as_object().unwrap().len(), 2);
-        assert!(v["market"].is_null());
+        // 003 adds the `audit` sibling of `instance` and `market`; null without a record store.
+        assert_eq!(v.as_object().unwrap().len(), 3);
+        assert!(v["market"].is_null() && v["audit"].is_null());
         let i = v["instance"].as_object().unwrap();
         let mut keys: Vec<_> = i.keys().map(String::as_str).collect();
         keys.sort_unstable();

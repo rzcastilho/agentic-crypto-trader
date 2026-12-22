@@ -87,6 +87,31 @@ impl Paths {
     pub fn market_file(&self, id: &InstanceId) -> PathBuf {
         self.instances_dir().join(format!("{id}.market.json"))
     }
+
+    /// Per-Instance record store directory, mode 0700 (003 research A13).
+    pub fn records_dir(&self, id: &InstanceId) -> PathBuf {
+        self.state_dir.join("records").join(id.to_string())
+    }
+
+    /// Append-only audit trail, mode 0600.
+    pub fn trail_file(&self, id: &InstanceId) -> PathBuf {
+        self.records_dir(id).join("trail.jsonl")
+    }
+
+    /// Operational log written by the tracing JSON layer, mode 0600.
+    pub fn oplog_file(&self, id: &InstanceId) -> PathBuf {
+        self.records_dir(id).join("oplog.jsonl")
+    }
+
+    /// Raw market-data store (candles and bid/ask segments), mode 0700.
+    pub fn market_store_dir(&self, id: &InstanceId) -> PathBuf {
+        self.records_dir(id).join("market")
+    }
+
+    /// Trail checkpoint, beside the lifecycle record, replaced atomically, mode 0600.
+    pub fn checkpoint_file(&self, id: &InstanceId) -> PathBuf {
+        self.instances_dir().join(format!("{id}.checkpoint.json"))
+    }
 }
 
 /// Create `path` and any missing parents with mode 0700; tighten `path` itself if it existed.
@@ -181,6 +206,34 @@ mod tests {
             p.stop_file(&id),
             std::path::Path::new("/h/state/instances/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a.stop")
         );
+    }
+
+    #[test]
+    fn record_store_paths_follow_the_audit_layout() {
+        let p = Paths::from_home("/h".as_ref());
+        let id: InstanceId = "0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a".parse().unwrap();
+        let store = "/h/state/records/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a";
+        assert_eq!(p.records_dir(&id), std::path::Path::new(store));
+        assert_eq!(
+            p.trail_file(&id),
+            std::path::Path::new(&format!("{store}/trail.jsonl"))
+        );
+        assert_eq!(
+            p.oplog_file(&id),
+            std::path::Path::new(&format!("{store}/oplog.jsonl"))
+        );
+        assert_eq!(
+            p.market_store_dir(&id),
+            std::path::Path::new(&format!("{store}/market"))
+        );
+        // The checkpoint sits beside the lifecycle record, not in the record store.
+        assert_eq!(
+            p.checkpoint_file(&id),
+            std::path::Path::new(
+                "/h/state/instances/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a.checkpoint.json"
+            )
+        );
+        assert_eq!(p.checkpoint_file(&id).parent(), p.record_file(&id).parent());
     }
 
     #[test]

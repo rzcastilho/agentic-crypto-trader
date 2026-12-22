@@ -20,7 +20,7 @@ use crate::market::health::{
     StaleReason, retry_delay,
 };
 use crate::market::indicators::{IndicatorSet, IndicatorValue};
-use crate::market::series::CandleSeries;
+use crate::market::series::{CandleSeries, InsertOutcome};
 use crate::market::snapshot::{
     BollingerView, BookView, ClockView, FeedStateView, FeedView, FeesView, IndicatorSetView,
     LastReceivedView, MacdView, MarketView, RulesView, SCHEMA_VERSION, StaleReasonView, StaleView,
@@ -90,6 +90,9 @@ pub enum Action {
     },
     /// A call said the pair is not trading: ask whether it is (FR-022).
     RecheckPairStatus,
+    /// A candle of the Instance's own interval closed and was appended for the first time; the
+    /// audit cycle runs once for it (003 research A8). Replays and other intervals never emit it.
+    CandleClosed { close_time: OffsetDateTime },
 }
 
 /// How the data reaches the state (data-model.md `FeedState`).
@@ -244,6 +247,16 @@ impl MarketState {
         &self.warm_up
     }
 
+    /// Every required series as the audit trail copies it, Instance interval first.
+    pub fn audit_series(&self) -> Vec<crate::audit::record::SeriesSnapshot> {
+        self.warm_up
+            .required()
+            .iter()
+            .filter_map(|i| self.series.get(i))
+            .map(crate::market::snapshot::audit_series)
+            .collect()
+    }
+
     pub fn series(&self, interval: Interval) -> Option<&CandleSeries> {
         self.series.get(&interval)
     }
@@ -285,11 +298,14 @@ impl MarketState {
             } => {
                 self.anchor(page.exchange_now, now);
                 let mut changed = false;
+                let mut closes = Vec::new();
                 for candle in page.candles {
                     // The page already says which candles had finished by the exchange's clock.
-                    changed |= self.take_candle(candle, now);
+                    let (took, closed) = self.take_candle_closing(candle, now);
+                    changed |= took;
+                    closes.extend(closed);
                 }
-                changed.then_some(Action::Persist).into_iter().collect()
+                Self::persist_then_closes(changed, closes)
             }
             MarketInput::PollVolume(Ok(volume)) => self.take_volume(&volume, now),
             // A failed poll changes nothing; the data simply ages.
@@ -333,11 +349,10 @@ impl MarketState {
                 }
                 actions
             }
-            MarketEvent::Candle(candle) => self
-                .take_candle(candle, now)
-                .then_some(Action::Persist)
-                .into_iter()
-                .collect(),
+            MarketEvent::Candle(candle) => {
+                let (changed, closed) = self.take_candle_closing(candle, now);
+                Self::persist_then_closes(changed, closed)
+            }
             MarketEvent::Book(book) => self.take_book(&book, now),
             MarketEvent::Volume24h { volume, .. } => {
                 self.volume_24h = Some(volume);
@@ -380,15 +395,36 @@ impl MarketState {
         vec![Action::Persist]
     }
 
-    /// Fold one live or polled candle in. Returns whether anything visible changed.
-    fn take_candle(&mut self, candle: Candle, now: Now) -> bool {
+    /// `Persist` when something changed, then one `CandleClosed` per close, in the order seen.
+    fn persist_then_closes(
+        changed: bool,
+        closes: impl IntoIterator<Item = OffsetDateTime>,
+    ) -> Vec<Action> {
+        let mut actions: Vec<Action> = changed.then_some(Action::Persist).into_iter().collect();
+        actions.extend(
+            closes
+                .into_iter()
+                .map(|close_time| Action::CandleClosed { close_time }),
+        );
+        actions
+    }
+
+    /// Fold one live or polled candle in. Returns whether anything visible changed, and the close
+    /// time when this was the first append of a closed candle of the Instance's own interval.
+    fn take_candle_closing(&mut self, candle: Candle, now: Now) -> (bool, Option<OffsetDateTime>) {
         let interval = candle.interval;
+        let close_time = candle.close_time;
         let Some(series) = self.series.get_mut(&interval) else {
-            return false;
+            return (false, None);
         };
         let mut changed = false;
+        let mut closed_now = None;
         if candle.closed {
-            if series.insert_closed(candle).changes_closed() {
+            let outcome = series.insert_closed(candle);
+            if matches!(outcome, InsertOutcome::Appended) && interval == self.interval {
+                closed_now = Some(close_time);
+            }
+            if outcome.changes_closed() {
                 let closed: Vec<Candle> = series.closed().iter().cloned().collect();
                 self.warm_up.record(interval, closed.len());
                 self.indicators
@@ -409,7 +445,7 @@ impl MarketState {
         if changed {
             self.freshness.record(DataKind::Candles, now.wall, now.mono);
         }
-        changed
+        (changed, closed_now)
     }
 
     fn tick(&mut self, now: Now) -> Vec<Action> {
@@ -568,10 +604,16 @@ impl MarketState {
         self.anchor(page.exchange_now, now);
         let last_open = page.candles.last().map(|c| c.open_time);
         let full = page.candles.len() >= BACKFILL_PAGE as usize;
+        let mut closes = Vec::new();
         for candle in page.candles {
-            self.take_candle(candle, now);
+            closes.extend(self.take_candle_closing(candle, now).1);
         }
         let mut actions = vec![Action::Persist];
+        actions.extend(
+            closes
+                .into_iter()
+                .map(|close_time| Action::CandleClosed { close_time }),
+        );
         if let (true, Some(last)) = (full, last_open) {
             let step = time::Duration::seconds(interval.duration().as_secs() as i64);
             job.next = last + step;
@@ -1047,11 +1089,15 @@ mod tests {
         let (mut s, clock) = after_history(Interval::H1);
         let before = s.indicators(Interval::H1).copied().unwrap();
         let next = candle(Interval::H1, 60, true);
+        let close_time = next.close_time;
         let first = s.apply(
             MarketInput::Event(MarketEvent::Candle(next.clone())),
             now(&clock),
         );
-        assert_eq!(first, vec![Action::Persist]);
+        assert_eq!(
+            first,
+            vec![Action::Persist, Action::CandleClosed { close_time }]
+        );
         assert_eq!(s.series(Interval::H1).unwrap().closed_count(), 61);
         assert_ne!(s.indicators(Interval::H1).copied().unwrap(), before);
         let again = s.apply(MarketInput::Event(MarketEvent::Candle(next)), now(&clock));
@@ -1437,5 +1483,50 @@ mod tests {
         );
         s.apply(MarketInput::PairStatus(Ok(true)), now(&clock));
         assert!(!s.view(now(&clock)).stale.stale);
+    }
+
+    fn live_candle(s: &mut MarketState, clock: &ManualClock, candle: Candle) -> Vec<Action> {
+        s.apply(MarketInput::Event(MarketEvent::Candle(candle)), now(clock))
+    }
+
+    fn closes(actions: &[Action]) -> Vec<OffsetDateTime> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::CandleClosed { close_time } => Some(*close_time),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_own_interval_close_emits_candle_closed_exactly_once() {
+        let (mut s, clock) = state(Interval::H1);
+        load(&mut s, &clock, Interval::H1, history(Interval::H1, 10));
+        let next = candle(Interval::H1, 10, true);
+        let close_time = next.close_time;
+        let first = live_candle(&mut s, &clock, next.clone());
+        assert_eq!(
+            first,
+            vec![Action::Persist, Action::CandleClosed { close_time }]
+        );
+        // The same close replayed, or the same candle seen again by a poll, changes nothing.
+        assert!(closes(&live_candle(&mut s, &clock, next)).is_empty());
+    }
+
+    #[test]
+    fn forming_other_interval_and_older_candles_never_emit_candle_closed() {
+        let (mut s, clock) = state(Interval::H1);
+        load(&mut s, &clock, Interval::H1, history(Interval::H1, 10));
+        load(&mut s, &clock, Interval::H4, history(Interval::H4, 10));
+        let forming = live_candle(&mut s, &clock, candle(Interval::H1, 10, false));
+        assert!(closes(&forming).is_empty());
+        let longer = live_candle(&mut s, &clock, candle(Interval::H4, 10, true));
+        assert!(
+            closes(&longer).is_empty(),
+            "a longer interval is not this Instance's"
+        );
+        let older = live_candle(&mut s, &clock, candle(Interval::H1, 3, true));
+        assert!(closes(&older).is_empty());
     }
 }

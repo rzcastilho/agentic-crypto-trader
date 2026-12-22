@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "actrader/trail-entry.v1.json",
+  "title": "One line of records/<id>/trail.jsonl, record-format version 1 (feature 003)",
+  "description": "hash = SHA-256 over 'actrader-trail\\n' + v + '\\n' + seq + '\\n' + kind + '\\n' + prev + '\\n' + exact stored bytes of `entry` (research A2). Decimals are strings; times are UTC RFC 3339 with Z.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "seq", "kind", "prev", "entry", "hash"],
+  "properties": {
+    "v": { "const": 1 },
+    "seq": { "type": "integer", "minimum": 1 },
+    "kind": { "enum": ["decision", "correction"] },
+    "prev": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "entry": { "oneOf": [ { "$ref": "#/$defs/decision" }, { "$ref": "#/$defs/correction" } ] }
+  },
+  "$defs": {
+    "utc": { "type": "string", "format": "date-time", "pattern": "Z$" },
+    "dec": { "type": "string", "pattern": "^-?[0-9]+(\\.[0-9]+)?$" },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_id", "instance_id", "cycle_time", "trigger", "candle_close_time", "written_at", "written_late", "outcome", "skip_reason", "cycle_duration_ms", "snapshot", "config", "limits", "versions"],
+      "properties": {
+        "record_id": { "type": "string", "format": "uuid" },
+        "instance_id": { "type": "string", "format": "uuid" },
+        "cycle_time": { "$ref": "#/$defs/utc" },
+        "trigger": { "const": "scheduled" },
+        "candle_close_time": { "$ref": "#/$defs/utc" },
+        "written_at": { "$ref": "#/$defs/utc" },
+        "written_late": { "type": "boolean" },
+        "outcome": { "enum": ["no_action", "skipped", "entry_proposed", "position_action", "abandoned"] },
+        "skip_reason": { "enum": [null, "candle_close_learned_late"] },
+        "cycle_duration_ms": { "type": "integer", "minimum": 0 },
+        "snapshot": { "$ref": "#/$defs/snapshot" },
+        "config": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object", "required": ["value", "source"],
+            "properties": { "value": {}, "source": { "type": "string" } }
+          }
+        },
+        "limits": { "type": "object" },
+        "versions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["product", "record_format", "agent_instructions", "models"],
+          "properties": {
+            "product": { "type": "string" },
+            "record_format": { "const": 1 },
+            "agent_instructions": { "type": "string" },
+            "models": { "type": "string" }
+          }
+        }
+      }
+    },
+    "candle": {
+      "type": "object",
+      "required": ["open_time", "close_time", "open", "high", "low", "close", "volume"],
+      "properties": {
+        "open_time": { "$ref": "#/$defs/utc" }, "close_time": { "$ref": "#/$defs/utc" },
+        "open": { "$ref": "#/$defs/dec" }, "high": { "$ref": "#/$defs/dec" }, "low": { "$ref": "#/$defs/dec" },
+        "close": { "$ref": "#/$defs/dec" }, "volume": { "$ref": "#/$defs/dec" }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "required": ["pair", "series", "indicators", "best_bid", "best_ask", "spread", "recent_volume", "freshness", "warm_up", "trading_rules", "clock_offset_ms", "clock_flagged", "feed"],
+      "properties": {
+        "pair": { "type": "string" },
+        "series": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["interval", "latest_closed", "range"],
+            "properties": {
+              "interval": { "type": "string" },
+              "latest_closed": { "oneOf": [ { "type": "null" }, { "$ref": "#/$defs/candle" } ] },
+              "range": {
+                "type": "object", "required": ["first_open", "last_open", "count"],
+                "properties": { "first_open": { "type": ["string", "null"] }, "last_open": { "type": ["string", "null"] }, "count": { "type": "integer", "minimum": 0 } }
+              }
+            }
+          }
+        },
+        "indicators": { "type": "object", "additionalProperties": { "type": "string" } },
+        "best_bid": { "type": ["string", "null"] },
+        "best_ask": { "type": ["string", "null"] },
+        "spread": { "type": ["string", "null"] },
+        "recent_volume": { "type": ["string", "null"] },
+        "freshness": {
+          "type": "object", "required": ["stale", "reasons"],
+          "properties": { "stale": { "type": "boolean" }, "reasons": { "type": "array", "items": { "type": "string" } }, "bid_ask_age_ms": { "type": ["integer", "null"] } }
+        },
+        "warm_up": { "type": "object", "required": ["complete"], "properties": { "complete": { "type": "boolean" }, "remaining": { "type": "object" } } },
+        "trading_rules": { "type": "object" },
+        "clock_offset_ms": { "type": ["integer", "null"] },
+        "clock_flagged": { "type": "boolean" },
+        "feed": { "enum": ["live", "polling", "down"] }
+      }
+    },
+    "correction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record_id", "instance_id", "written_at", "corrects_seq", "corrects_record_id", "corrected", "reason"],
+      "properties": {
+        "record_id": { "type": "string", "format": "uuid" },
+        "instance_id": { "type": "string", "format": "uuid" },
+        "written_at": { "$ref": "#/$defs/utc" },
+        "corrects_seq": { "type": "integer", "minimum": 1 },
+        "corrects_record_id": { "type": "string", "format": "uuid" },
+        "corrected": { "type": "object" },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

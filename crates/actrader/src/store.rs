@@ -107,10 +107,29 @@ impl OwnedInstance {
         config: &ResolvedConfig,
         dashboard_address: Option<String>,
     ) -> Result<Self, AppError> {
+        Self::create_with(paths, clock, ids, config, dashboard_address, |_| Ok(()))
+    }
+
+    /// As [`Self::create`], running `before_record` with the reserved id after the lock is taken
+    /// and before the Starting record is written (the record store is created there, 003 US1). If
+    /// it fails the lock is released and no record exists.
+    pub fn create_with(
+        paths: &Paths,
+        clock: Arc<dyn Clock>,
+        ids: &dyn IdGenerator,
+        config: &ResolvedConfig,
+        dashboard_address: Option<String>,
+        before_record: impl FnOnce(&InstanceId) -> Result<(), AppError>,
+    ) -> Result<Self, AppError> {
         let dir = paths.instances_dir();
         paths::create_private_dir_all(&dir).map_err(|e| storage_error("create", &dir, &e))?;
 
         let (id, lock) = reserve(paths, ids)?;
+        if let Err(error) = before_record(&id) {
+            drop(lock);
+            let _ = std::fs::remove_file(paths.lock_file(&id));
+            return Err(error);
+        }
         let now = format_rfc3339(clock.now());
         let record = Record {
             schema_version: SCHEMA_VERSION,
@@ -174,6 +193,22 @@ impl OwnedInstance {
         Ok(())
     }
 
+    /// Move to `to` in memory only, for when the record file cannot be written: the dashboard
+    /// still shows the new state and its reason (FR-024). The file keeps its last good content.
+    pub fn publish_transition(&self, to: InstanceState, reason: &str) -> Result<(), AppError> {
+        let mut next = self.snapshot();
+        if !next.state.can_transition_to(to) {
+            return Err(AppError::runtime(
+                format!("illegal state transition {} -> {to}", next.state),
+                "the record was not changed",
+                "this is a bug; please report it",
+            ));
+        }
+        apply_transition(&mut next, to, reason, format_rfc3339(self.clock.now()));
+        *self.shared.write().expect("record lock poisoned") = next;
+        Ok(())
+    }
+
     /// Whether an Operator has asked this Instance to stop (`<id>.stop` exists).
     pub fn stop_requested(&self) -> bool {
         self.stop_path.exists()
@@ -201,7 +236,10 @@ fn apply_transition(record: &mut Record, to: InstanceState, reason: &str, now: S
     }
     if !matches!(
         to,
-        InstanceState::Starting | InstanceState::Running | InstanceState::Stopping
+        InstanceState::Starting
+            | InstanceState::Running
+            | InstanceState::Halted
+            | InstanceState::Stopping
     ) {
         record.dashboard_address = None;
     }
@@ -277,6 +315,14 @@ pub enum StopOutcome {
     NotRunning(Record),
 }
 
+fn unknown_instance(id: &InstanceId) -> AppError {
+    AppError::not_found(
+        format!("no Instance with id {id}"),
+        "nothing was changed",
+        "run `actrader list` to see the Instances and their ids",
+    )
+}
+
 fn read_error(action: &str, path: &Path, cause: &dyn std::fmt::Display) -> AppError {
     AppError::runtime(
         format!("cannot {action} {}: {cause}", path.display()),
@@ -323,11 +369,14 @@ impl Store {
         let mut listing = Listing::default();
         for entry in entries {
             let path = entry.map_err(|e| read_error("read", &dir, &e))?.path();
-            // `<id>.market.json` is the runtime market snapshot, not a record (research M19).
+            // `<id>.market.json` is the runtime market snapshot and `<id>.checkpoint.json` the audit
+            // trail's checkpoint; neither is a record (research M19, 003 A13).
             let is_record = path.extension().is_some_and(|e| e == "json")
                 && !path.file_name().is_some_and(|n| {
                     let n = n.to_string_lossy();
-                    n.starts_with('.') || n.ends_with(".market.json")
+                    n.starts_with('.')
+                        || n.ends_with(".market.json")
+                        || n.ends_with(".checkpoint.json")
                 });
             if !is_record {
                 continue;
@@ -361,10 +410,20 @@ impl Store {
         };
         let live = matches!(
             record.state,
-            InstanceState::Starting | InstanceState::Running
+            InstanceState::Starting | InstanceState::Running | InstanceState::Halted
         );
         view.current = live && self.clock.now() - view.written_at <= MARKET_CURRENT_WITHIN;
         Some(view)
+    }
+
+    /// Exit 3 unless an Instance with exactly this id has a record. Reads nothing else and, unlike
+    /// [`Store::get`], runs no crash detection, so it never writes.
+    pub fn require_known(&self, id: &InstanceId) -> Result<(), AppError> {
+        if self.paths.record_file(id).is_file() {
+            Ok(())
+        } else {
+            Err(unknown_instance(id))
+        }
     }
 
     /// One record after crash detection. Unknown id → exit 3.
@@ -372,13 +431,7 @@ impl Store {
         let path = self.paths.record_file(id);
         let record = match read_record(&path) {
             Ok(record) => record,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(AppError::not_found(
-                    format!("no Instance with id {id}"),
-                    "nothing was changed",
-                    "run `actrader list` to see the Instances and their ids",
-                ));
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(unknown_instance(id)),
             Err(e) => return Err(read_error("read", &path, &e)),
         };
         self.refresh(record)
@@ -948,5 +1001,84 @@ mod tests {
             store.stop(&inst.snapshot().id, timeout).unwrap(),
             StopOutcome::AlreadyStopped(_)
         ));
+    }
+    const HALT: &str = "the audit trail could not be written: boom (/t). No further cycles ran and nothing was changed. No automatic resume in this version: stop this Instance, fix the cause, and start a new Instance.";
+
+    fn halted(paths: &Paths) -> OwnedInstance {
+        let inst = create(paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        inst.persist_transition(InstanceState::Halted, HALT)
+            .unwrap();
+        inst
+    }
+
+    #[test]
+    fn a_halted_owner_keeps_its_address_and_is_stopped_like_a_running_one() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = halted(&paths);
+        let id = inst.snapshot().id;
+        let store = store(&paths);
+        let record = store.get(&id).unwrap();
+        assert_eq!(record.state, InstanceState::Halted);
+        assert_eq!(record.state_reason, HALT);
+        assert!(record.dashboard_address.is_some(), "Halted still serves");
+        assert!(store.request_stop(&record).unwrap());
+        assert!(inst.stop_requested());
+        inst.persist_transition(InstanceState::Stopping, "stop requested by operator")
+            .unwrap();
+        inst.persist_transition(InstanceState::Stopped, "stopped by operator")
+            .unwrap();
+        assert!(matches!(
+            store
+                .stop(&id, std::time::Duration::from_millis(250))
+                .unwrap(),
+            StopOutcome::AlreadyStopped(_)
+        ));
+    }
+
+    #[test]
+    fn a_dead_halted_owner_is_failed_and_the_halt_stays_in_the_history() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = halted(&paths);
+        let id = inst.snapshot().id;
+        drop(inst);
+        let record = store(&paths).get(&id).unwrap();
+        assert_eq!(record.state, InstanceState::Failed);
+        assert_eq!(record.state_reason, CRASH_REASON);
+        assert!(record.dashboard_address.is_none());
+        let halt = record
+            .transitions
+            .iter()
+            .find(|t| t.to == InstanceState::Halted)
+            .expect("the halt is kept");
+        assert_eq!(halt.reason, HALT);
+        assert_eq!(
+            record.transitions.last().unwrap().from,
+            Some(InstanceState::Halted)
+        );
+    }
+
+    #[test]
+    fn publishing_a_transition_changes_memory_and_not_the_file() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        let id = inst.snapshot().id;
+        inst.publish_transition(InstanceState::Halted, HALT)
+            .unwrap();
+        assert_eq!(inst.snapshot().state, InstanceState::Halted);
+        assert_eq!(inst.snapshot().state_reason, HALT);
+        let on_disk = read_record(&paths.record_file(&id)).unwrap();
+        assert_eq!(on_disk.state, InstanceState::Running);
+        assert!(
+            inst.publish_transition(InstanceState::Running, "no")
+                .is_err(),
+            "Halted never resumes"
+        );
     }
 }
