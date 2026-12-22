@@ -19,6 +19,7 @@ use crate::domain::pair::Pair;
 use crate::domain::state::InstanceState;
 use crate::error::AppError;
 use crate::ids::{IdGenerator, InstanceId};
+use crate::market::snapshot::{self, MarketView};
 use crate::paths::{self, Paths};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -297,6 +298,9 @@ fn open_lock(path: &Path) -> io::Result<File> {
     }
 }
 
+/// A market snapshot older than this no longer describes the live market (contracts/cli.md).
+pub const MARKET_CURRENT_WITHIN: time::Duration = time::Duration::seconds(5);
+
 /// Reads every Instance record on disk; works from any process (research R12–R14).
 pub struct Store {
     paths: Paths,
@@ -319,10 +323,12 @@ impl Store {
         let mut listing = Listing::default();
         for entry in entries {
             let path = entry.map_err(|e| read_error("read", &dir, &e))?.path();
+            // `<id>.market.json` is the runtime market snapshot, not a record (research M19).
             let is_record = path.extension().is_some_and(|e| e == "json")
-                && !path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+                && !path.file_name().is_some_and(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with('.') || n.ends_with(".market.json")
+                });
             if !is_record {
                 continue;
             }
@@ -339,6 +345,26 @@ impl Store {
             .sort_by(|a, b| (&b.started_at, b.id).cmp(&(&a.started_at, a.id)));
         listing.errors.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(listing)
+    }
+
+    /// The Instance's market snapshot, if its owner ever wrote one. `current` is true only while
+    /// the record is live and the snapshot is at most [`MARKET_CURRENT_WITHIN`] old. An unreadable
+    /// snapshot is logged and treated as absent: it must never make `status` fail.
+    pub fn market(&self, record: &Record) -> Option<MarketView> {
+        let path = self.paths.market_file(&record.id);
+        let mut view = match snapshot::read(&path) {
+            Ok(view) => view?,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "ignoring the market snapshot");
+                return None;
+            }
+        };
+        let live = matches!(
+            record.state,
+            InstanceState::Starting | InstanceState::Running
+        );
+        view.current = live && self.clock.now() - view.written_at <= MARKET_CURRENT_WITHIN;
+        Some(view)
     }
 
     /// One record after crash detection. Unknown id → exit 3.

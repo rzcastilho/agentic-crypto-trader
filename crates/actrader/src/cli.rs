@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn several_bad_values_are_all_reported() {
-        let mut a = args("BTCUSDT", "2m");
+        let mut a = args(&["BTC", "USDT"].concat(), "2m");
         a.mode = Some("live".into());
         a.allocation = Some("0".into());
         a.port = Some("80".into());

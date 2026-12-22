@@ -81,6 +81,12 @@ impl Paths {
     pub fn stop_file(&self, id: &InstanceId) -> PathBuf {
         self.instances_dir().join(format!("{id}.stop"))
     }
+
+    /// Market snapshot written by the Instance's owner process; replaced atomically, mode 0600
+    /// (research M19).
+    pub fn market_file(&self, id: &InstanceId) -> PathBuf {
+        self.instances_dir().join(format!("{id}.market.json"))
+    }
 }
 
 /// Create `path` and any missing parents with mode 0700; tighten `path` itself if it existed.
@@ -247,5 +253,31 @@ mod tests {
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o664)).unwrap();
         tighten_permissions(&f).unwrap();
         assert_eq!(mode_of(&f), 0o600);
+    }
+
+    #[test]
+    fn market_snapshot_sits_next_to_the_record_and_is_replaced_atomically_owner_only() {
+        let id: InstanceId = "0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a".parse().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Paths::from_home(tmp.path());
+        assert_eq!(
+            p.market_file(&id),
+            tmp.path()
+                .join("state/instances/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a.market.json")
+        );
+        assert_eq!(p.market_file(&id).parent(), p.record_file(&id).parent());
+
+        create_private_dir_all(&p.instances_dir()).unwrap();
+        let f = p.market_file(&id);
+        write_private_file_atomic(&f, b"{\"n\":1}").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).unwrap();
+        write_private_file_atomic(&f, b"{\"n\":2}").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"{\"n\":2}");
+        assert_eq!(mode_of(&f), 0o600);
+        let names: Vec<_> = std::fs::read_dir(p.instances_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "temporary file left behind: {names:?}");
     }
 }

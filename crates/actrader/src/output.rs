@@ -11,6 +11,9 @@ use crate::domain::mode::{Exchange, Mode};
 use crate::domain::pair::Pair;
 use crate::domain::state::InstanceState;
 use crate::ids::InstanceId;
+use crate::market::snapshot::{
+    BlockingReasonView, FeedStateView, MarketView, RulesView, StaleReasonView, WarmUpView,
+};
 use crate::store::{Record, RecordError};
 
 /// Pad each column to its widest cell; the last column is not padded.
@@ -146,8 +149,229 @@ pub fn list_table(records: &[Record]) -> String {
     )
 }
 
-/// `status` human output.
-pub fn status_text(record: &Record) -> String {
+fn percent(fraction: rust_decimal::Decimal) -> String {
+    format!(
+        "{}%",
+        (fraction * rust_decimal::Decimal::ONE_HUNDRED).normalize()
+    )
+}
+
+fn fees_line(rules: &RulesView) -> String {
+    format!(
+        "maker {} · taker {} ({})",
+        percent(rules.fees.maker),
+        percent(rules.fees.taker),
+        rules.fees.source
+    )
+}
+
+/// `price step 0.01 · quantity step 0.00001 · order size 0.00001–9000 · min value 5`
+fn rules_line(rules: &RulesView) -> String {
+    format!(
+        "price step {} · quantity step {} · order size {}–{} · min value {}",
+        rules.price_increment,
+        rules.quantity_increment,
+        rules.min_order_size,
+        rules.max_order_size,
+        rules.min_order_value
+    )
+}
+
+/// The `Market:`, `Rules:` and `Fees:` lines that follow the 001 startup summary
+/// (contracts/cli.md step 7).
+pub fn market_summary(view: &MarketView) -> String {
+    format!(
+        "\nMarket:     {} on {}\nRules:      {} {}\nFees:       {}\nWarm-up:    {}\n",
+        view.pair,
+        view.exchange,
+        rules_line(&view.rules),
+        view.pair.quote(),
+        fees_line(&view.rules),
+        warm_up_summary(&view.warm_up)
+    )
+}
+
+/// `1h: 160 remaining, 4h: 190 remaining`
+fn countdown(warm_up: &WarmUpView) -> String {
+    warm_up
+        .series
+        .iter()
+        .map(|s| format!("{}: {} remaining", s.interval, s.remaining))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn estimate_hours(warm_up: &WarmUpView) -> u64 {
+    warm_up.estimate_seconds.unwrap_or(0).div_ceil(3600)
+}
+
+/// The startup `Warm-up:` line (contracts/cli.md step 7).
+fn warm_up_summary(warm_up: &WarmUpView) -> String {
+    if warm_up.complete {
+        let counts = warm_up
+            .series
+            .iter()
+            .map(|s| format!("{}: {}", s.interval, s.closed))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("complete ({counts} closed candles)")
+    } else {
+        format!(
+            "insufficient history — {}; entries possible in about {}h",
+            countdown(warm_up),
+            estimate_hours(warm_up)
+        )
+    }
+}
+
+/// The `status` Warm-up row: complete, or the per-series countdown and the longest wait.
+pub(crate) fn warm_up_row(warm_up: &WarmUpView) -> String {
+    if warm_up.complete {
+        "complete".to_owned()
+    } else {
+        format!(
+            "{} · entries possible in about {}h",
+            countdown(warm_up),
+            estimate_hours(warm_up)
+        )
+    }
+}
+
+fn age(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m", seconds / 60),
+        3600..=86_399 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
+pub(crate) fn stale_reason(reason: StaleReasonView) -> &'static str {
+    match reason {
+        StaleReasonView::NoDataYet => "no data yet",
+        StaleReasonView::BidAskOlderThan10s => "bid/ask older than 10 seconds",
+        StaleReasonView::CandleMissed => "candle missed",
+        StaleReasonView::SeriesGap => "series gap",
+        StaleReasonView::PairNotTrading => "pair not trading normally",
+    }
+}
+
+fn blocking_reason(reason: BlockingReasonView) -> &'static str {
+    match reason {
+        BlockingReasonView::DataStale => "data stale",
+        BlockingReasonView::ClockBeyondTolerance => "clock offset beyond tolerance",
+        BlockingReasonView::ClockUnknown => "clock offset unknown",
+        BlockingReasonView::InsufficientHistory => "insufficient history",
+    }
+}
+
+/// `97012.10 / 97012.11 · spread 0.00000010`, or `no data yet`.
+fn book_line(view: &MarketView) -> String {
+    match &view.book {
+        Some(book) => format!("{} / {} · spread {}", book.bid, book.ask, book.spread),
+        None => "no data yet".to_owned(),
+    }
+}
+
+fn volume_line(view: &MarketView) -> String {
+    let shown =
+        |v: Option<rust_decimal::Decimal>| v.map_or("no data yet".to_owned(), |v| v.to_string());
+    format!(
+        "current candle {} · 24h {}",
+        shown(view.volume.current_candle),
+        shown(view.volume.last_24h)
+    )
+}
+
+fn last_data_line(view: &MarketView) -> String {
+    let at = |t: Option<time::OffsetDateTime>| {
+        t.map_or("none yet".to_owned(), crate::clock::format_rfc3339)
+    };
+    let last = &view.last_received;
+    format!(
+        "bid/ask {} · candles {} · volume {}",
+        at(last.bid_ask),
+        at(last.candles),
+        at(last.volume)
+    )
+}
+
+/// The `Market` section of `status` (contracts/cli.md). `view.current` selects the heading.
+pub fn market_section(view: &MarketView) -> String {
+    let written = crate::clock::format_rfc3339(view.written_at);
+    let mut out = String::new();
+    if view.current {
+        let _ = writeln!(out, "\nMarket (as of {written})");
+    } else {
+        let _ = writeln!(out, "\nMarket (not current — last written {written})");
+    }
+    let _ = writeln!(out, "  Pair:          {} on {}", view.pair, view.exchange);
+    let _ = writeln!(
+        out,
+        "  Rules:         {} · fetched {} ago{}",
+        rules_line(&view.rules),
+        age(view.rules.age_seconds),
+        if view.rules.stale { " (STALE)" } else { "" }
+    );
+    let _ = writeln!(out, "  Fees:          {}", fees_line(&view.rules));
+    let _ = writeln!(out, "  Warm-up:       {}", warm_up_row(&view.warm_up));
+    let feed = match view.feed.state {
+        FeedStateView::Live => "live".to_owned(),
+        FeedStateView::PollingOnly => "polling".to_owned(),
+        FeedStateView::ReconnectingPolling => match view.feed.next_retry_at {
+            Some(at) => format!(
+                "reconnecting (attempt {}, next try {}), polling",
+                view.feed.attempt,
+                crate::clock::format_rfc3339(at)
+            ),
+            None => format!("reconnecting (attempt {}), polling", view.feed.attempt),
+        },
+    };
+    let _ = writeln!(out, "  Feed:          {feed}");
+    let _ = writeln!(out, "  Bid / ask:     {}", book_line(view));
+    let _ = writeln!(out, "  Volume:        {}", volume_line(view));
+    let _ = writeln!(out, "  Last data:     {}", last_data_line(view));
+    if view.stale.stale {
+        let reasons: Vec<_> = view
+            .stale
+            .reasons
+            .iter()
+            .map(|r| stale_reason(*r))
+            .collect();
+        let _ = writeln!(out, "  Data:          STALE — {}", reasons.join("; "));
+    } else {
+        let _ = writeln!(out, "  Data:          fresh");
+    }
+    match (view.clock.offset_ms, view.clock.blocking) {
+        (None, _) => {
+            let _ = writeln!(out, "  Clock offset:  unknown (BLOCKING)");
+        }
+        (Some(ms), false) => {
+            let _ = writeln!(out, "  Clock offset:  {ms:+} ms (ok)");
+        }
+        (Some(ms), true) => {
+            let _ = writeln!(out, "  Clock offset:  {ms:+} ms (BEYOND 1 s TOLERANCE)");
+        }
+    }
+    if view.entries_blocked {
+        let reasons: Vec<_> = view
+            .blocking_reasons
+            .iter()
+            .map(|r| blocking_reason(*r))
+            .collect();
+        let _ = writeln!(
+            out,
+            "  Entries:       will be blocked — {}",
+            reasons.join("; ")
+        );
+    } else {
+        let _ = writeln!(out, "  Entries:       allowed by market data");
+    }
+    out
+}
+
+/// `status` human output: the Instance, then the `Market` section when a snapshot exists.
+pub fn status_text(record: &Record, market: Option<&MarketView>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Instance {}", record.id);
     let _ = writeln!(
@@ -163,6 +387,9 @@ pub fn status_text(record: &Record) -> String {
     );
     let _ = writeln!(out, "Dashboard: {}\n", dashboard_cell(record));
     out.push_str(&settings_tables(record));
+    if let Some(view) = market {
+        out.push_str(&market_section(view));
+    }
     out
 }
 
@@ -217,6 +444,8 @@ struct RecordErrorView {
 #[derive(Serialize)]
 struct StatusOutput<'a> {
     instance: InstanceStatus<'a>,
+    /// `null` when the Instance never reached the market stage.
+    market: Option<&'a MarketView>,
 }
 
 fn document<T: Serialize>(value: &T) -> String {
@@ -240,7 +469,7 @@ pub fn list_json(records: &[Record], errors: &[RecordError]) -> String {
 }
 
 /// `status --json`: the single document on stdout (`StatusOutput`).
-pub fn status_json(record: &Record) -> String {
+pub fn status_json(record: &Record, market: Option<&MarketView>) -> String {
     document(&StatusOutput {
         instance: InstanceStatus {
             summary: InstanceSummary::of(record),
@@ -252,6 +481,7 @@ pub fn status_json(record: &Record) -> String {
             stopped_at: record.stopped_at.as_deref(),
             settings: &record.settings,
         },
+        market,
     })
 }
 
@@ -262,6 +492,7 @@ mod tests {
     use crate::domain::interval::Interval;
     use crate::domain::state::InstanceState;
     use crate::ids::{IdGenerator, SequenceIdGenerator};
+    use crate::market::snapshot::WarmUpSeriesView;
     use crate::store::SCHEMA_VERSION;
 
     fn record() -> Record {
@@ -403,7 +634,7 @@ mod tests {
 
     #[test]
     fn status_view_shows_state_times_address_and_every_setting_with_source() {
-        let text = status_text(&record());
+        let text = status_text(&record(), None);
         assert!(text.contains("Running (startup complete)"), "{text}");
         assert!(text.contains("2026-12-20T12:00:00Z"), "{text}");
         assert!(
@@ -420,11 +651,10 @@ mod tests {
                 .any(|l| l.starts_with("risk per trade") && l.ends_with("default"))
         );
         assert!(!text.contains('\u{1b}'));
-        let done = status_text(&with_state(
-            record(),
-            InstanceState::Stopped,
-            "stopped by operator",
-        ));
+        let done = status_text(
+            &with_state(record(), InstanceState::Stopped, "stopped by operator"),
+            None,
+        );
         assert!(done.contains("Dashboard: -"), "{done}");
         assert!(done.contains("Stopped:   2026-12-20T13:00:00Z"), "{done}");
     }
@@ -466,10 +696,11 @@ mod tests {
 
     #[test]
     fn status_json_matches_the_schema_shape_with_exact_decimals() {
-        let out = status_json(&record());
+        let out = status_json(&record(), None);
         assert!(out.ends_with('\n') && !out.contains('\u{1b}'));
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v.as_object().unwrap().len(), 1);
+        assert_eq!(v.as_object().unwrap().len(), 2);
+        assert!(v["market"].is_null());
         let i = v["instance"].as_object().unwrap();
         let mut keys: Vec<_> = i.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -514,5 +745,220 @@ mod tests {
             already_stopped_line(&failed),
             format!("Instance {} is already stopped.\n", failed.id)
         );
+    }
+
+    fn market(current: bool) -> MarketView {
+        use crate::exchange::{FeeSchedule, FeeSource, TradingRules};
+        use crate::market::driver::{DriverConfig, build_view};
+        use rust_decimal::Decimal;
+        let at = time::macros::datetime!(2026-12-20 16:31:07 UTC);
+        let pair: Pair = "BTC/USDT".parse().unwrap();
+        let rules = TradingRules {
+            pair: pair.clone(),
+            price_increment: Decimal::new(1, 2),
+            quantity_increment: Decimal::new(1, 5),
+            min_order_size: Decimal::new(1, 5),
+            max_order_size: Decimal::from(9000),
+            min_order_value: Decimal::from(5),
+            fees: FeeSchedule {
+                maker: Decimal::new(1, 3),
+                taker: Decimal::new(1, 3),
+                source: FeeSource::ExchangeDefaultTier,
+            },
+            fetched_at: at - time::Duration::minutes(12),
+        };
+        let config = DriverConfig::new(Exchange::Binance, pair, Interval::H1, "unused".into());
+        let mut view = build_view(&config, &rules, at);
+        view.current = current;
+        view
+    }
+
+    #[test]
+    fn startup_market_lines_follow_the_contract() {
+        let text = market_summary(&market(true));
+        assert_eq!(
+            text,
+            "\nMarket:     BTC/USDT on binance\n\
+             Rules:      price step 0.01 · quantity step 0.00001 · order size 0.00001–9000 · min value 5 USDT\n\
+             Fees:       maker 0.1% · taker 0.1% (exchange default tier)\n\
+             Warm-up:    insufficient history — 1h: 200 remaining, 4h: 200 remaining; entries possible in about 800h\n"
+        );
+    }
+
+    #[test]
+    fn warm_up_lines_show_completion_or_the_countdown() {
+        let mut view = market(true);
+        view.warm_up = WarmUpView {
+            complete: true,
+            series: vec![
+                WarmUpSeriesView {
+                    interval: Interval::H1,
+                    closed: 200,
+                    remaining: 0,
+                },
+                WarmUpSeriesView {
+                    interval: Interval::H4,
+                    closed: 200,
+                    remaining: 0,
+                },
+            ],
+            estimate_seconds: None,
+        };
+        assert!(
+            market_summary(&view)
+                .ends_with("Warm-up:    complete (1h: 200, 4h: 200 closed candles)\n")
+        );
+        assert!(status_text(&record(), Some(&view)).contains("  Warm-up:       complete\n"));
+        view.warm_up = WarmUpView {
+            complete: false,
+            series: vec![
+                WarmUpSeriesView {
+                    interval: Interval::H1,
+                    closed: 40,
+                    remaining: 160,
+                },
+                WarmUpSeriesView {
+                    interval: Interval::H4,
+                    closed: 10,
+                    remaining: 190,
+                },
+            ],
+            estimate_seconds: Some(760 * 3600),
+        };
+        assert!(market_summary(&view).ends_with(
+            "Warm-up:    insufficient history — 1h: 160 remaining, 4h: 190 remaining; entries possible in about 760h\n"
+        ));
+        assert!(status_text(&record(), Some(&view)).contains(
+            "  Warm-up:       1h: 160 remaining, 4h: 190 remaining · entries possible in about 760h\n"
+        ));
+    }
+
+    #[test]
+    fn status_market_section_shows_pair_rules_fees_and_age() {
+        let text = status_text(&record(), Some(&market(true)));
+        assert!(
+            text.contains("\nMarket (as of 2026-12-20T16:31:07Z)\n"),
+            "{text}"
+        );
+        assert!(text.contains("  Pair:          BTC/USDT on binance\n"));
+        assert!(text.contains(
+            "  Rules:         price step 0.01 · quantity step 0.00001 · order size 0.00001–9000 · min value 5 · fetched 12m ago\n"
+        ));
+        assert!(
+            text.contains("  Fees:          maker 0.1% · taker 0.1% (exchange default tier)\n")
+        );
+        assert!(text.contains("  Entries:       will be blocked — "));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn status_shows_the_clock_offset_with_its_flag_and_what_it_blocks() {
+        use crate::market::snapshot::BlockingReasonView;
+        let line = |offset_ms: Option<i64>, blocking: bool| {
+            let mut view = market(true);
+            view.clock.offset_ms = offset_ms;
+            view.clock.blocking = blocking;
+            view.blocking_reasons = match (offset_ms, blocking) {
+                (None, _) => vec![BlockingReasonView::ClockUnknown],
+                (Some(_), true) => vec![BlockingReasonView::ClockBeyondTolerance],
+                (Some(_), false) => Vec::new(),
+            };
+            view.entries_blocked = !view.blocking_reasons.is_empty();
+            market_section(&view)
+        };
+        let beyond = line(Some(1500), true);
+        assert!(
+            beyond.contains("  Clock offset:  +1500 ms (BEYOND 1 s TOLERANCE)\n"),
+            "{beyond}"
+        );
+        assert!(
+            beyond.contains("  Entries:       will be blocked — clock offset beyond tolerance\n"),
+            "{beyond}"
+        );
+        assert!(line(Some(-42), false).contains("  Clock offset:  -42 ms (ok)\n"));
+        assert!(line(Some(1000), false).contains("  Entries:       allowed by market data\n"));
+        let unknown = line(None, true);
+        assert!(
+            unknown.contains("  Clock offset:  unknown (BLOCKING)\n"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("clock offset unknown"), "{unknown}");
+    }
+
+    #[test]
+    fn status_json_carries_the_clock_offset_flag_and_blocking_reason() {
+        let mut view = market(true);
+        view.clock.offset_ms = Some(1500);
+        view.clock.blocking = true;
+        view.blocking_reasons =
+            vec![crate::market::snapshot::BlockingReasonView::ClockBeyondTolerance];
+        let json: serde_json::Value =
+            serde_json::from_str(&status_json(&record(), Some(&view))).unwrap();
+        assert_eq!(json["market"]["clock"]["offset_ms"], 1500);
+        assert_eq!(json["market"]["clock"]["blocking"], true);
+        assert_eq!(
+            json["market"]["blocking_reasons"][0],
+            "clock offset beyond tolerance"
+        );
+    }
+
+    #[test]
+    fn status_market_section_shows_live_bid_ask_volume_and_last_data_times() {
+        use rust_decimal::Decimal;
+        let mut view = market(true);
+        let text = status_text(&record(), Some(&view));
+        assert!(text.contains("  Bid / ask:     no data yet\n"), "{text}");
+        assert!(text.contains("  Volume:        current candle no data yet · 24h no data yet\n"));
+        assert!(
+            text.contains(
+                "  Last data:     bid/ask none yet · candles none yet · volume none yet\n"
+            )
+        );
+        view.book = Some(crate::market::snapshot::BookView {
+            bid: "97012.10".parse().unwrap(),
+            ask: "97012.11".parse().unwrap(),
+            spread: "0.0000001".parse().unwrap(),
+        });
+        view.volume.current_candle = Some(Decimal::new(125321, 4));
+        view.volume.last_24h = Some(Decimal::new(1823401, 2));
+        let t = time::macros::datetime!(2026-12-20 16:31:06 UTC);
+        view.last_received.bid_ask = Some(t);
+        view.last_received.candles = Some(t);
+        view.last_received.volume = Some(t);
+        view.stale.stale = false;
+        view.stale.reasons.clear();
+        let text = status_text(&record(), Some(&view));
+        assert!(
+            text.contains("  Bid / ask:     97012.10 / 97012.11 · spread 0.0000001\n"),
+            "{text}"
+        );
+        assert!(text.contains("  Volume:        current candle 12.5321 · 24h 18234.01\n"));
+        assert!(text.contains(
+            "  Last data:     bid/ask 2026-12-20T16:31:06Z · candles 2026-12-20T16:31:06Z · volume 2026-12-20T16:31:06Z\n"
+        ));
+        assert!(text.contains("  Data:          fresh\n"));
+    }
+
+    #[test]
+    fn a_snapshot_that_is_not_current_says_so() {
+        let text = status_text(&record(), Some(&market(false)));
+        assert!(
+            text.contains("\nMarket (not current — last written 2026-12-20T16:31:07Z)\n"),
+            "{text}"
+        );
+        assert!(!status_text(&record(), None).contains("Market"));
+    }
+
+    #[test]
+    fn status_json_has_an_additive_market_key_that_is_null_without_a_snapshot() {
+        let none: serde_json::Value = serde_json::from_str(&status_json(&record(), None)).unwrap();
+        assert!(none["market"].is_null());
+        assert_eq!(none["instance"]["pair"], "BTC/USDT");
+        let some: serde_json::Value =
+            serde_json::from_str(&status_json(&record(), Some(&market(true)))).unwrap();
+        assert_eq!(some["market"]["pair"], "BTC/USDT");
+        assert_eq!(some["market"]["rules"]["price_increment"], "0.01");
+        assert_eq!(some["market"]["current"], true);
+        assert_eq!(some["instance"], none["instance"]);
     }
 }

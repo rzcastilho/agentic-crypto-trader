@@ -5,10 +5,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use actrader::cli::{self, Cli, Command};
-use actrader::clock::SystemClock;
+use actrader::clock::{Clock, SystemClock};
 use actrader::config::ResolvedConfig;
 use actrader::domain::state::InstanceState;
 use actrader::error::AppError;
+use actrader::exchange::{self, ConnectError};
 use actrader::ids::UuidV7Generator;
 use actrader::instance::{self, Deps};
 use actrader::output;
@@ -94,10 +95,11 @@ fn list(store: &Store, json: bool) -> Result<(), AppError> {
 
 fn status(store: &Store, id: &str, json: bool) -> Result<(), AppError> {
     let record = store.get(&cli::parse_id(id)?)?;
+    let market = store.market(&record);
     print_stdout(&if json {
-        output::status_json(&record)
+        output::status_json(&record, market.as_ref())
     } else {
-        output::status_text(&record)
+        output::status_text(&record, market.as_ref())
     });
     Ok(())
 }
@@ -113,17 +115,43 @@ fn stop(store: &Store, id: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The bound on loading the market at start: 60 seconds unless a test shortens it.
+fn market_load_timeout() -> std::time::Duration {
+    std::env::var("ACTRADER_MARKET_LOAD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(
+            instance::MARKET_LOAD_TIMEOUT,
+            std::time::Duration::from_secs,
+        )
+}
+
 async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let exchange = match exchange::connect(config.exchange.value, Arc::clone(&clock)).await {
+        Ok(exchange) => exchange,
+        Err(ConnectError::InvalidOverride { variable, reason }) => {
+            return Err(AppError::invalid_endpoint_override(variable, &reason));
+        }
+        Err(ConnectError::Exchange(e)) => {
+            return Err(AppError::exchange_unreachable(
+                config.exchange.value,
+                &e.message,
+            ));
+        }
+    };
     let deps = Deps {
         paths,
-        clock: Arc::new(SystemClock),
+        clock,
         ids: Arc::new(UuidV7Generator),
         startup_pause: None,
+        market_load_timeout: market_load_timeout(),
     };
-    let mut started = instance::start(&deps, &config, None).await?;
+    let mut started = instance::start(&deps, Arc::new(exchange), &config, None).await?;
     let snapshot = started.snapshot();
     if snapshot.state == InstanceState::Running {
         print_stdout(&output::startup_summary(&snapshot));
+        print_stdout(&output::market_summary(&started.market_view()));
     }
     let cause = started.wait_for_stop().await;
     let record = started.stop(cause).await?;

@@ -22,7 +22,12 @@ allow = [
 private = { ignore = true }
 # option-ext (MPL-2.0, file-level copyleft) arrives via `directories` -> `dirs-sys` and is used
 # unmodified; allowed for that crate only rather than widening the allow-list.
-exceptions = [{ allow = ["MPL-2.0"], crate = "option-ext" }]
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
+# webpki-roots (bundled CA certificates for rustls, research M3/M22) is CDLA-Permissive-2.0;
+# allowed for that crate only. `ring` needed no exception: cargo deny accepts its licence expression.
 
 [bans]
 multiple-versions = "warn"
@@ -31,6 +36,9 @@ deny = [
     { crate = "openssl" },
     { crate = "openssl-sys" },
     { crate = "native-tls" },
+    # aws-lc needs CMake/NASM, which mise.toml does not provide; TLS uses the `ring` provider.
+    { crate = "aws-lc-sys" },
+    { crate = "aws-lc-rs" },
 ]
 
 [sources]

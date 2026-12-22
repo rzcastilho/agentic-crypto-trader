@@ -11,18 +11,37 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+pub mod fake_binance;
+
 pub const BIN: &str = env!("CARGO_BIN_EXE_actrader");
 
 /// A temporary `ACTRADER_HOME`.
 pub struct Home {
     dir: TempDir,
+    /// Where the spawned binary finds the exchange's public REST endpoints.
+    rest_url: String,
+    stream_url: String,
 }
 
 impl Home {
     pub fn new() -> Self {
         Self {
             dir: tempfile::tempdir().expect("temp home"),
+            rest_url: fake_binance::shared().url.clone(),
+            stream_url: "ws://127.0.0.1:1".to_owned(),
         }
+    }
+
+    /// Point the spawned binary at another exchange address (a scripted stub or a dead port).
+    pub fn with_rest_url(mut self, url: impl Into<String>) -> Self {
+        self.rest_url = url.into();
+        self
+    }
+
+    /// Point the spawned binary's live feed at another address (a scripted stub).
+    pub fn with_stream_url(mut self, url: impl Into<String>) -> Self {
+        self.stream_url = url.into();
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -32,6 +51,8 @@ impl Home {
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(BIN);
         cmd.env("ACTRADER_HOME", self.path())
+            .env("ACTRADER_BINANCE_REST_URL", &self.rest_url)
+            .env("ACTRADER_BINANCE_STREAM_URL", &self.stream_url)
             .env_remove("ACTRADER_LOG");
         cmd
     }
@@ -102,7 +123,7 @@ impl Started {
         std::thread::spawn(move || {
             let mut lines = BufReader::new(stdout).lines();
             while let Some(Ok(line)) = lines.next() {
-                let done = line.starts_with("Press Ctrl-C");
+                let done = line.starts_with("Warm-up:");
                 let _ = tx.send(line);
                 if done {
                     break;
@@ -117,7 +138,7 @@ impl Started {
                 Ok(line) => {
                     summary.push_str(&line);
                     summary.push('\n');
-                    if line.starts_with("Press Ctrl-C") {
+                    if line.starts_with("Warm-up:") {
                         break;
                     }
                 }
@@ -182,16 +203,30 @@ impl Response {
         })
     }
 
-    /// The text inside the element carrying `data-field="<name>"`.
+    /// The text inside the element carrying `data-field="<name>"` in the Instance table (the
+    /// part of the page after the market header).
     pub fn field(&self, name: &str) -> String {
-        let marker = format!("data-field=\"{name}\">");
-        let start = self
+        let from = self
             .body
+            .find("</header>")
+            .map_or(0, |at| at + "</header>".len());
+        self.text_of(&self.body[from..], name)
+    }
+
+    /// The same for the `<header class="market">`.
+    pub fn header_field(&self, name: &str) -> String {
+        let to = self.body.find("</header>").expect("market header");
+        self.text_of(&self.body[..to], name)
+    }
+
+    fn text_of(&self, part: &str, name: &str) -> String {
+        let marker = format!("data-field=\"{name}\">");
+        let start = part
             .find(&marker)
             .unwrap_or_else(|| panic!("no data-field {name} in {}", self.body))
             + marker.len();
-        let end = self.body[start..].find("</td>").expect("closing tag") + start;
-        self.body[start..end].to_owned()
+        let end = part[start..].find("</td>").expect("closing tag") + start;
+        part[start..end].to_owned()
     }
 }
 
