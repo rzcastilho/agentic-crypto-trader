@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use actrader::agents::roles::AgentRole;
 use actrader::agents::schemas::schema_for;
+use actrader::config::ai::{DEFAULT_MODEL_ADVANCED, DEFAULT_MODEL_STANDARD};
 use actrader::gateway::anthropic::AnthropicProvider;
 use actrader::gateway::provider::{ModelProvider, ProviderReply, ProviderRequest};
 use secrecy::SecretString;
@@ -24,11 +25,16 @@ fn live_provider() -> AnthropicProvider {
 
 #[tokio::test]
 #[ignore = "talks to the real Anthropic API; run with `mise run test-live-ai`"]
-async fn every_role_schema_forces_a_tool_call_that_parses_or_fails_validation_cleanly() {
+async fn every_role_schema_gets_a_tool_call_that_parses_or_fails_validation_cleanly() {
     let provider = live_provider();
     for role in AgentRole::ALL {
+        // The models each tier uses by default.
+        let model = match role {
+            AgentRole::MarketAnalyst | AgentRole::NewsAnalyst => DEFAULT_MODEL_STANDARD,
+            AgentRole::Strategist | AgentRole::RiskManager => DEFAULT_MODEL_ADVANCED,
+        };
         let request = ProviderRequest {
-            model: "claude-sonnet-5-5".to_owned(),
+            model: model.to_owned(),
             system: "You are a test double for a trading analyst. Fill the form with plausible \
                      values; nothing here is real."
                 .to_owned(),
@@ -48,7 +54,7 @@ async fn every_role_schema_forces_a_tool_call_that_parses_or_fails_validation_cl
                 // Whether it validates is the role parser's business; it must not panic.
                 let _: Result<(), String> = validate(role, &raw);
             }
-            ProviderReply::NoToolCall => panic!("{role}: a forced tool call returned none"),
+            ProviderReply::NoToolCall => panic!("{role}: the requested tool call returned none"),
         }
     }
 }

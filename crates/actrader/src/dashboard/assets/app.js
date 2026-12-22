@@ -1,0 +1,488 @@
+// actrader dashboard script (read-only, GET only).
+// Patches the server-rendered Instance view from the /events stream. Every write goes through
+// textContent, setAttribute or createElementNS; nothing here builds markup from text.
+(function () {
+  'use strict';
+
+  var RECORD_ID = /^[0-9a-f-]{36}$/;
+  var SILENCE_MS = 5000;
+  var lastMessage = Date.now();
+  var lastMessageAt = null;
+  var source = null;
+  var stopped = false;
+  // Server clock minus browser clock, from the page's `data-server-now` (research D14): the
+  // countdown follows the server's time, not a browser clock that may be skewed.
+  var serverOffset = 0;
+
+  function el(tag, text, cls) {
+    var node = document.createElement(tag);
+    if (text !== undefined && text !== null) { node.textContent = String(text); }
+    if (cls) { node.className = cls; }
+    return node;
+  }
+
+  function svg(tag, attrs, text) {
+    var node = document.createElementNS(svgNamespace(), tag);
+    Object.keys(attrs || {}).forEach(function (k) { node.setAttribute(k, String(attrs[k])); });
+    if (text !== undefined) { node.textContent = String(text); }
+    return node;
+  }
+
+  // The namespace of the server-rendered <svg>, so no URL literal is needed here.
+  function svgNamespace() {
+    var root = document.getElementById('chart-svg');
+    return root.namespaceURI;
+  }
+
+  function setField(name, value) {
+    var nodes = document.querySelectorAll('[data-field="' + name + '"]');
+    for (var i = 0; i < nodes.length; i++) { nodes[i].textContent = value === null || value === undefined ? '' : String(value); }
+  }
+
+  // A record link is only ever built from an id that looks like one.
+  function recordHref(path) {
+    if (!path) { return null; }
+    var parts = String(path).split('?');
+    if (!RECORD_ID.test(parts[0])) { return null; }
+    var href = '/records/' + parts[0];
+    if (parts[1]) {
+      var query = new URLSearchParams(parts[1]);
+      var rule = query.get('rule');
+      if (query.get('highlight') === 'exit' && rule && /^[a-z_]+$/.test(rule)) {
+        href += '?highlight=exit&rule=' + rule;
+      }
+    }
+    return href;
+  }
+
+  function linkTo(path, label) {
+    var href = recordHref(path);
+    if (!href) { return null; }
+    var a = el('a', label);
+    a.setAttribute('href', href);
+    return a;
+  }
+
+  function dataState(state) {
+    var c = state.connection;
+    return c.stale ? 'STALE: ' + c.stale_reasons.join('; ') : 'fresh';
+  }
+
+  function applyHeader(state) {
+    var h = state.header;
+    setField('exchange', h.exchange);
+    setField('pair', h.pair);
+    setField('interval', h.interval);
+    setField('mode', h.mode);
+    setField('simulated', h.simulated_label);
+    setField('state', h.state);
+    setField('last-market-data', state.connection.last_market_data_at || 'no data yet');
+    setField('data-state', dataState(state));
+    var header = document.getElementById('instance-header');
+    if (header) {
+      header.classList.toggle('stale', state.connection.stale);
+      header.classList.toggle('fresh', !state.connection.stale);
+    }
+  }
+
+  var POSITION_FIELDS = [
+    ['quantity', 'quantity'], ['average-entry', 'average_entry'], ['current-value', 'current_value'],
+    ['unrealized', 'unrealized'], ['unrealized-pct', 'unrealized_pct'], ['stop', 'stop'],
+    ['target', 'target'], ['distance-to-stop', 'distance_to_stop'],
+    ['distance-to-stop-pct', 'distance_to_stop_pct'], ['distance-to-target', 'distance_to_target'],
+    ['distance-to-target-pct', 'distance_to_target_pct'], ['valued-at', 'valued_at']
+  ];
+
+  function applyPosition(state) {
+    var section = document.getElementById('position');
+    if (!section) { return; }
+    var p = state.position;
+    var open = p.status === 'open';
+    var shownOpen = !!section.querySelector('[data-field="quantity"]');
+    if (open !== shownOpen) {
+      // The shape changed: rebuild the panel from the state.
+      var title = section.querySelector('h2');
+      section.replaceChildren();
+      if (title) { section.appendChild(title); }
+      if (!open) {
+        var none = el('p', p.text);
+        none.setAttribute('data-field', 'no-position');
+        section.appendChild(none);
+      } else {
+        var table = el('table');
+        POSITION_FIELDS.forEach(function (pair) {
+          var tr = el('tr');
+          var th = el('th', pair[0]);
+          th.setAttribute('scope', 'row');
+          var td = el('td');
+          var span = el('span');
+          span.setAttribute('data-field', pair[0]);
+          td.appendChild(span);
+          tr.appendChild(th);
+          tr.appendChild(td);
+          table.appendChild(tr);
+        });
+        section.appendChild(table);
+      }
+    }
+    if (open) {
+      POSITION_FIELDS.forEach(function (pair) {
+        var v = p[pair[1]];
+        setField(pair[0], v === null || v === undefined ? 'none' : v);
+      });
+    } else {
+      setField('no-position', p.text);
+    }
+  }
+
+  function applyOrders(state) {
+    var section = document.getElementById('orders');
+    if (!section) { return; }
+    var title = section.querySelector('h2');
+    section.replaceChildren();
+    if (title) { section.appendChild(title); }
+    if (!state.orders.length) {
+      section.appendChild(el('p', 'There are no open orders.'));
+      return;
+    }
+    var table = el('table');
+    var body = el('tbody');
+    state.orders.forEach(function (o) {
+      var tr = el('tr');
+      tr.setAttribute('data-order-id', o.order_id);
+      [o.purpose, o.side, o.price, o.quantity, o.filled_quantity, o.status].forEach(function (v) {
+        tr.appendChild(el('td', v));
+      });
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    section.appendChild(table);
+  }
+
+  function applyCapital(state) {
+    var c = state.capital;
+    setField('allocation', c.allocation);
+    setField('free-cash', c.free_cash);
+    setField('reserved-cash', c.reserved_cash);
+    setField('equity', c.equity);
+    setField('result-today', c.result_today);
+  }
+
+  function applyTrades(state) {
+    var section = document.getElementById('trades');
+    if (!section) { return; }
+    // Only the first page follows the live feed; another page stays as the server rendered it.
+    if (state.trades.page !== currentPage()) { return; }
+    var title = section.querySelector('h2');
+    section.replaceChildren();
+    if (title) { section.appendChild(title); }
+    var t = state.trades;
+    if (!t.rows.length) {
+      section.appendChild(el('p', 'No trades yet.'));
+      return;
+    }
+    var table = el('table');
+    var body = el('tbody');
+    t.rows.forEach(function (r) {
+      var tr = el('tr');
+      tr.setAttribute('data-position-id', r.position_id);
+      [r.status, r.entry_time, r.exit_time || '—', r.result || 'open'].forEach(function (v) {
+        tr.appendChild(el('td', v));
+      });
+      var links = el('td');
+      var entry = linkTo(r.entry_record, 'entry');
+      var exit = linkTo(r.exit_record, 'exit');
+      if (entry) { links.appendChild(entry); links.appendChild(document.createTextNode(' ')); }
+      if (exit) { links.appendChild(exit); }
+      tr.appendChild(links);
+      body.appendChild(tr);
+    });
+    table.appendChild(body);
+    section.appendChild(table);
+    var paging = el('p', 'Page ' + t.page + ' of ' + t.total + ' trades.', 'paging');
+    if (t.newer) { paging.appendChild(pageLink(t.newer, 'newer')); }
+    if (t.older) { paging.appendChild(pageLink(t.older, 'older')); }
+    section.appendChild(paging);
+  }
+
+  function pageLink(n, label) {
+    var a = el('a', label);
+    a.setAttribute('href', '/?trades_page=' + String(parseInt(n, 10)));
+    return a;
+  }
+
+  function currentPage() {
+    var n = parseInt(new URLSearchParams(window.location.search).get('trades_page') || '1', 10);
+    return n >= 1 ? n : 1;
+  }
+
+  function applyChart(state) {
+    var root = document.getElementById('chart-svg');
+    if (!root || !state.chart.window) { return; }
+    var chart = state.chart;
+    var keep = root.querySelector('title');
+    root.replaceChildren();
+    if (keep) { root.appendChild(keep); }
+    var axis = svg('g', { 'class': 'axis' });
+    chart.axis.prices.forEach(function (t) {
+      axis.appendChild(svg('text', { x: chart.width - 60, y: t.pos + 4, 'class': 'tick' }, t.text));
+    });
+    chart.axis.times.forEach(function (t) {
+      axis.appendChild(svg('text', { x: t.pos, y: chart.height - 6, 'class': 'tick' }, t.text));
+    });
+    root.appendChild(axis);
+    var candles = svg('g', { 'class': 'candles' });
+    chart.candles.forEach(function (c) {
+      var g = svg('g', { 'class': 'candle ' + (c.up ? 'up' : 'down') });
+      var mid = c.x + Math.floor(c.w / 2);
+      g.appendChild(svg('line', { x1: mid, x2: mid, y1: c.high_y, y2: c.low_y }));
+      g.appendChild(svg('rect', {
+        x: c.x, y: Math.min(c.open_y, c.close_y), width: c.w,
+        height: Math.max(1, Math.abs(c.close_y - c.open_y))
+      }));
+      candles.appendChild(g);
+    });
+    root.appendChild(candles);
+    var lines = svg('g', { 'class': 'lines' });
+    chart.lines.forEach(function (l) {
+      var g = svg('g', { 'class': 'price-line ' + l.kind });
+      g.appendChild(svg('line', { x1: 4, x2: chart.width - 64, y1: l.y, y2: l.y }));
+      g.appendChild(svg('text', { x: 6, y: l.y - 3 }, l.label));
+      lines.appendChild(g);
+    });
+    root.appendChild(lines);
+    var markers = svg('g', { 'class': 'markers' });
+    chart.markers.forEach(function (group) {
+      group.items.forEach(function (m, i) {
+        var path = m.record ? m.record + (m.highlight_rule ? '?highlight=exit&rule=' + m.highlight_rule : '') : null;
+        var href = recordHref(path);
+        var node = href ? svg('a', { 'class': 'marker', 'data-kind': m.kind, href: href, tabindex: 0 })
+                        : svg('g', { 'class': 'marker', 'data-kind': m.kind });
+        node.appendChild(svg('circle', { cx: group.x, cy: group.y + i * 12, r: 5 }));
+        node.appendChild(svg('title', {}, m.label));
+        markers.appendChild(node);
+      });
+    });
+    root.appendChild(markers);
+  }
+
+  var RULE_NAME = /^[a-z_-]+$/;
+  var FEED_MAX = 200;
+  var feedPaused = false;
+  var feedHeld = [];
+
+  // Halt banners: one div per halt in force, said in words, with the reassurance that exits work.
+  function applyHalts(state) {
+    var section = document.getElementById('halts');
+    if (!section) { return; }
+    section.replaceChildren();
+    section.hidden = !state.halts.length;
+    state.halts.forEach(function (h) {
+      var div = el('div', null, 'halt');
+      div.setAttribute('data-rule', RULE_NAME.test(h.rule) ? h.rule : 'unknown');
+      div.appendChild(el('strong', 'Halted: ' + h.cause + '.'));
+      div.appendChild(document.createTextNode(
+        ' Measured ' + h.measured + ' against ' + h.limit + ', since ' + h.since +
+        '. Resumes: ' + h.resume + '. Exits and protective stops keep working.'));
+      section.appendChild(div);
+    });
+  }
+
+  // Risk rows: bar width from the fraction, the status always in words.
+  function applyRisk(state) {
+    var rows = document.querySelectorAll('#risk tr[data-limit]');
+    var byKey = {};
+    state.risk.forEach(function (r) { byKey[r.key] = r; });
+    for (var i = 0; i < rows.length; i++) {
+      var tr = rows[i];
+      var r = byKey[tr.getAttribute('data-limit')];
+      if (!r) { continue; }
+      tr.setAttribute('data-status', r.status);
+      var cells = tr.querySelectorAll('td');
+      if (cells.length < 5) { continue; }
+      cells[0].textContent = r.limit;
+      cells[1].textContent = r.measured === null ? '\u2014' : r.measured;
+      var bar = cells[2].querySelector('.bar');
+      if (bar) {
+        bar.setAttribute('data-pct', String(r.fraction_pct));
+        bar.value = r.fraction_pct;
+      }
+      var status = cells[3].querySelector('.status');
+      if (status) {
+        status.textContent = r.status_text;
+        status.className = 'status ' + ({ well_inside: 'inside', close: 'close', tripped: 'tripped', not_measured: 'unmeasured' }[r.status] || '');
+      }
+      var scope = r.scope && r.scope.per_action;
+      cells[4].replaceChildren();
+      var link = scope && scope.record ? linkTo(String(scope.record).replace('/records/', ''), scope.at) : null;
+      cells[4].appendChild(link || document.createTextNode('\u2014'));
+    }
+  }
+
+  // Activity feed: newest first, bounded to the backlog capacity, pausable without losing events.
+  function addActivity(event) {
+    var list = document.getElementById('activity-list');
+    if (!list) { return; }
+    var li = el('li', null, 'activity ' + String(event.kind).replace(/[^a-z_]/g, ''));
+    li.setAttribute('data-seq', String(parseInt(event.seq, 10) || 0));
+    li.appendChild(el('time', event.at ? event.at.slice(11, 19) + ' UTC' : ''));
+    li.appendChild(document.createTextNode(' ' + event.summary + ' '));
+    var link = event.record ? linkTo(String(event.record).replace('/records/', ''), 'record') : null;
+    if (link) { li.appendChild(link); }
+    list.insertBefore(li, list.firstChild);
+    while (list.children.length > FEED_MAX) { list.removeChild(list.lastChild); }
+  }
+
+  function onActivity(event) {
+    var data = parse(event);
+    if (!data) { return; }
+    if (feedPaused) {
+      feedHeld.push(data);
+      if (feedHeld.length > FEED_MAX) { feedHeld.shift(); }
+      return;
+    }
+    addActivity(data);
+  }
+
+  function toggleFeed() {
+    var button = document.getElementById('feed-toggle');
+    feedPaused = !feedPaused;
+    if (button) {
+      button.textContent = feedPaused ? 'Resume feed' : 'Pause feed';
+      button.setAttribute('aria-pressed', feedPaused ? 'true' : 'false');
+    }
+    if (!feedPaused) {
+      feedHeld.forEach(addActivity);
+      feedHeld = [];
+    }
+  }
+
+  // The Decision Record page shows one figure that stays live: the unrealized result of a
+  // position that is still open.
+  function applyRecord(state) {
+    var p = state.position;
+    if (p.status === 'open') { setField('live-unrealized', p.unrealized); }
+  }
+
+  function apply(state) {
+    document.documentElement.setAttribute('data-version', String(state.version));
+    applyHalts(state);
+    if (document.getElementById('decision-record')) {
+      applyRecord(state);
+      return;
+    }
+    applyHeader(state);
+    applyPosition(state);
+    applyOrders(state);
+    applyCapital(state);
+    applyTrades(state);
+    applyChart(state);
+    applyRisk(state);
+    applyFirstCycle(state);
+  }
+
+  // The banner says since when the shown state is stale; the figures say they are the last known
+  // (CSS reads `data-last-known`); buttons and marker selection are off; links stay.
+  function setDisconnected(disconnected, text) {
+    var banner = document.getElementById('disconnected');
+    if (banner) {
+      banner.hidden = !disconnected;
+      if (disconnected) {
+        banner.textContent = text || ('Live updates stopped \u2014 stale since ' + (lastMessageAt || 'unknown') + '; figures shown are the last known.');
+      }
+    }
+    if (disconnected) {
+      document.documentElement.setAttribute('data-last-known', 'true');
+    } else {
+      document.documentElement.removeAttribute('data-last-known');
+    }
+    var buttons = document.querySelectorAll('button');
+    for (var i = 0; i < buttons.length; i++) { buttons[i].disabled = disconnected; }
+  }
+
+  function formatLeft(ms) {
+    var total = Math.max(0, Math.round(ms / 1000));
+    var h = Math.floor(total / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var sec = total % 60;
+    return (h ? h + 'h ' : '') + (h || m ? m + 'm ' : '') + sec + 's';
+  }
+
+  // First-cycle countdown: the target from the server, the clock anchored to the server's now.
+  function tickCountdown() {
+    var node = document.querySelector('[data-countdown-to]');
+    var out = document.querySelector('[data-field="first-cycle-countdown"]');
+    if (!node || !out) { return; }
+    var target = Date.parse(node.getAttribute('data-countdown-to'));
+    if (isNaN(target)) { return; }
+    var left = target - (Date.now() + serverOffset);
+    out.textContent = left > 0 ? 'in ' + formatLeft(left) : 'starting now';
+  }
+
+  function anchorServerClock() {
+    var node = document.querySelector('[data-server-now]');
+    var now = node ? Date.parse(node.getAttribute('data-server-now')) : NaN;
+    if (!isNaN(now)) { serverOffset = now - Date.now(); }
+  }
+
+  // The first-cycle panel follows the state: a new time replaces the old one, and the panel goes
+  // once a Decision Record exists.
+  function applyFirstCycle(state) {
+    var section = document.getElementById('first-cycle');
+    if (!section) { return; }
+    var first = state.first_cycle;
+    if (!first) { section.hidden = true; return; }
+    var at = section.querySelector('[data-countdown-to]');
+    if (at && first.at) {
+      at.setAttribute('data-countdown-to', first.at);
+      at.setAttribute('data-server-now', first.server_now);
+      at.textContent = first.at.replace('T', ' ').replace('Z', ' UTC');
+      anchorServerClock();
+    }
+  }
+
+  function seen() {
+    lastMessage = Date.now();
+    lastMessageAt = new Date().toISOString().slice(11, 19) + ' UTC';
+    if (!stopped) { setDisconnected(false); }
+  }
+
+  function parse(event) {
+    try { return JSON.parse(event.data); } catch (e) { return null; }
+  }
+
+  function connect() {
+    if (document.documentElement.getAttribute('data-mode') !== 'live' || !window.EventSource) { return; }
+    source = new EventSource('/events');
+    source.addEventListener('state', function (event) {
+      var state = parse(event);
+      seen();
+      if (state) { apply(state); }
+    });
+    source.addEventListener('heartbeat', seen);
+    source.addEventListener('activity', function (event) {
+      seen();
+      onActivity(event);
+    });
+    var toggle = document.getElementById('feed-toggle');
+    if (toggle) { toggle.addEventListener('click', toggleFeed); }
+    // The Instance stopped: the page is now read-only and says so; it does not reconnect.
+    source.addEventListener('stopped', function (event) {
+      seen();
+      var data = parse(event) || {};
+      setField('state', 'Stopped');
+      source.close();
+      stopped = true;
+      setDisconnected(true, 'Instance stopped' + (data.reason ? ' (' + data.reason + ')' : '') +
+        ' \u2014 stale since ' + lastMessageAt + '; figures shown are the last known and no longer monitored.');
+    });
+    window.setInterval(function () {
+      if (!stopped && Date.now() - lastMessage > SILENCE_MS) { setDisconnected(true); }
+    }, 1000);
+  }
+
+  anchorServerClock();
+  tickCountdown();
+  window.setInterval(tickCountdown, 1000);
+  connect();
+})();

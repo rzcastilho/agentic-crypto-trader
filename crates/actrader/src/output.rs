@@ -1620,6 +1620,62 @@ pub struct PaperView {
     pub unrealized: Option<rust_decimal::Decimal>,
     /// How the Instance is watching the position.
     pub monitoring: String,
+    /// The position valued at the same best bid as `unrealized`; `None` without a position or a
+    /// bid (feature 007, FR-007).
+    pub valuation: Option<PositionValuation>,
+}
+
+/// The position figures the dashboard shows beside `unrealized`, all exact `Decimal` at the same
+/// best bid (no `f64`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionValuation {
+    /// `quantity × bid`.
+    pub current_value: rust_decimal::Decimal,
+    /// `unrealized ÷ (quantity × average entry) × 100`.
+    pub unrealized_pct: rust_decimal::Decimal,
+    /// `bid − stop`.
+    pub distance_to_stop: rust_decimal::Decimal,
+    /// Relative to the bid, in percent.
+    pub distance_to_stop_pct: rust_decimal::Decimal,
+    /// `target − bid`; `None` when no target is set.
+    pub distance_to_target: Option<rust_decimal::Decimal>,
+    pub distance_to_target_pct: Option<rust_decimal::Decimal>,
+}
+
+impl PositionValuation {
+    pub fn of(position: &crate::execution::Position, bid: rust_decimal::Decimal) -> Self {
+        use rust_decimal::Decimal;
+        let hundred = Decimal::ONE_HUNDRED;
+        let cost = position.quantity * position.average_entry;
+        let unrealized = position.quantity * (bid - position.average_entry);
+        let pct = |part: Decimal, whole: Decimal| {
+            if whole.is_zero() {
+                Decimal::ZERO
+            } else {
+                part / whole * hundred
+            }
+        };
+        let to_stop = bid - position.stop_price;
+        let to_target = position.target_price.map(|t| t - bid);
+        Self {
+            current_value: position.quantity * bid,
+            unrealized_pct: pct(unrealized, cost),
+            distance_to_stop: to_stop,
+            distance_to_stop_pct: pct(to_stop, bid),
+            distance_to_target: to_target,
+            distance_to_target_pct: to_target.map(|d| pct(d, bid)),
+        }
+    }
+}
+
+/// A money or price figure as `status` prints it (two decimals).
+pub fn money_text(value: rust_decimal::Decimal) -> String {
+    money(value)
+}
+
+/// A percentage as the dashboard prints it: two decimals and a `%` sign.
+pub fn percent_text(value: rust_decimal::Decimal) -> String {
+    format!("{:.2}%", value.round_dp(2))
 }
 
 impl PaperView {
@@ -1647,6 +1703,10 @@ impl PaperView {
             .as_ref()
             .zip(bid)
             .map(|(p, bid)| p.quantity * (bid - p.average_entry));
+        let valuation = position
+            .as_ref()
+            .zip(bid)
+            .map(|(p, bid)| PositionValuation::of(p, bid));
         let monitoring = if state.is_terminal() || !file.monitored {
             if position.is_some() {
                 "not monitored — Instance stopped; the simulated position remains open as recorded"
@@ -1664,6 +1724,7 @@ impl PaperView {
             unprotected_reason: file.unprotected_reason,
             unrealized,
             monitoring: monitoring.to_owned(),
+            valuation,
         })
     }
 
@@ -2518,5 +2579,51 @@ mod tests {
         assert_eq!(some["market"]["rules"]["price_increment"], "0.01");
         assert_eq!(some["market"]["current"], true);
         assert_eq!(some["instance"], none["instance"]);
+    }
+
+    fn valued_position(target: Option<&str>) -> crate::execution::Position {
+        serde_json::from_value(serde_json::json!({
+            "position_id": "00000000-0000-4000-8000-000000000001",
+            "status": "open", "quantity": "0.01", "average_entry": "64000",
+            "cost_basis": "640", "stop_price": "63000", "target_price": target,
+            "stop_order_id": null, "target_order_id": null, "protection_generation": 0,
+            "time_exit_at": null, "entry_order_id": "00000000-0000-4000-8000-000000000002",
+            "opened_at": "2026-12-21T10:00:00Z", "closed_at": null, "exit_type": null,
+            "gross_result": "0", "fees_quote": "0", "net_result": "0", "gap_risk_quote": "0",
+            "decision_refs": [], "dust_quantity": "0", "bought_value": "640",
+            "bought_quantity": "0.01", "sold_value": "0", "sold_quantity": "0"
+        }))
+        .expect("position json")
+    }
+
+    #[test]
+    fn position_valuation_is_exact_decimal_at_the_bid() {
+        use rust_decimal::Decimal;
+        let dec = |t: &str| t.parse::<Decimal>().unwrap();
+        let v = PositionValuation::of(&valued_position(Some("66000")), dec("64210"));
+        assert_eq!(money_text(v.current_value), "642.10");
+        assert_eq!(percent_text(v.unrealized_pct), "0.33%");
+        assert_eq!(money_text(v.distance_to_stop), "1210.00");
+        assert_eq!(percent_text(v.distance_to_stop_pct), "1.88%");
+        assert_eq!(money_text(v.distance_to_target.unwrap()), "1790.00");
+        assert_eq!(percent_text(v.distance_to_target_pct.unwrap()), "2.79%");
+    }
+
+    #[test]
+    fn position_valuation_without_target_has_no_target_distance() {
+        let v = PositionValuation::of(&valued_position(None), "64210".parse().unwrap());
+        assert!(v.distance_to_target.is_none() && v.distance_to_target_pct.is_none());
+    }
+
+    #[test]
+    fn paper_view_read_has_no_valuation_without_a_bid() {
+        // `valuation` is derived from the same `zip(bid)` as `unrealized`.
+        let position = Some(valued_position(None));
+        let bid: Option<rust_decimal::Decimal> = None;
+        let valuation = position
+            .as_ref()
+            .zip(bid)
+            .map(|(p, bid)| PositionValuation::of(p, bid));
+        assert!(valuation.is_none());
     }
 }

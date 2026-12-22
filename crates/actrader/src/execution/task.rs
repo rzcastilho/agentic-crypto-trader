@@ -45,6 +45,7 @@ use crate::audit::paper_account_file::{self, PaperAccountFile, TRAIL_UNWRITABLE_
 use crate::audit::risk_state_file;
 use crate::audit::trail::{TrailError, TrailWriter};
 use crate::clock::Clock;
+use crate::dashboard::activity::{ActivityKind, ActivitySink};
 use crate::exchange::ExchangeAdapter;
 use crate::exchange::types::{Candle, TradingRules};
 use crate::ids::{IdGenerator, InstanceId};
@@ -194,9 +195,46 @@ pub fn spawn<E: ExchangeAdapter>(
     closes_in: mpsc::UnboundedReceiver<CandleClose>,
     cycle_out: mpsc::UnboundedSender<CycleTrigger>,
 ) -> (ExecutionHandle, JoinHandle<()>) {
+    spawn_observed(
+        cfg,
+        instance_id,
+        trail,
+        risk,
+        adapter,
+        clock,
+        ids,
+        faults,
+        halt,
+        ticks,
+        closes_in,
+        cycle_out,
+        None,
+    )
+}
+
+/// [`spawn`] with an observer told, after the fact, of fills and position changes for the
+/// dashboard's feed. The observer never blocks, never fails and sends nothing to the task: an
+/// order, its persistence and its protection are the same with or without it (feature 007, D7).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_observed<E: ExchangeAdapter>(
+    cfg: ExecutionConfig,
+    instance_id: InstanceId,
+    trail: SharedTrail,
+    risk: RiskStateHandle,
+    adapter: Arc<E>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+    faults: FaultPlan,
+    halt: HaltFn,
+    ticks: mpsc::Receiver<MarketTick>,
+    closes_in: mpsc::UnboundedReceiver<CandleClose>,
+    cycle_out: mpsc::UnboundedSender<CycleTrigger>,
+    activity: Option<ActivitySink>,
+) -> (ExecutionHandle, JoinHandle<()>) {
     let (commands, command_rx) = mpsc::unbounded_channel();
     let shared_risk = Arc::clone(&risk);
     let mut core = Core::new(cfg, instance_id, trail, risk, clock, ids, faults, halt);
+    core.activity = activity;
     // The account is open (and `account_opened` on the trail) before `spawn` returns, so nothing
     // that reads the trail right after the Instance starts can see it without.
     core.start();
@@ -325,6 +363,8 @@ pub struct Core {
     /// `account_opened` is on the trail. It is written before the first execution entry, not at
     /// start, so an Instance that never trades leaves its trail exactly as it was (T025).
     account_recorded: bool,
+    /// Told of fills and position changes after they are recorded; `None` tells no one.
+    activity: Option<ActivitySink>,
 }
 
 impl Core {
@@ -375,6 +415,7 @@ impl Core {
             halted: false,
             suspended: false,
             account_recorded: false,
+            activity: None,
         }
     }
 
@@ -1201,7 +1242,9 @@ impl Core {
         if let Err(error) = account_result {
             tracing::error!(%error, "a recorded fill could not be applied to the account");
         }
+        let had_position = self.position.is_some();
         self.apply_to_position(&order, &fill, opening);
+        self.announce_fill(&order, &fill, had_position);
         if after != before
             && let Err(error) = self.record_update(&order, after, None)
         {
@@ -1210,6 +1253,39 @@ impl Core {
         }
         self.write_sidecar();
         Ok(fill)
+    }
+
+    /// Tell the observer, if any, of a recorded fill and of what it did to the position. Fire and
+    /// forget: nothing here can fail or wait.
+    fn announce_fill(&self, order: &Order, fill: &Fill, had_position: bool) {
+        let Some(activity) = &self.activity else {
+            return;
+        };
+        let side = match order.side {
+            Side::Buy => "bought",
+            Side::Sell => "sold",
+        };
+        let cycle = Self::origin_cycle(&order.origin);
+        activity.emit(
+            cycle,
+            ActivityKind::Fill,
+            &format!(
+                "{side} {} at {} (fee {})",
+                fill.quantity.normalize(),
+                fill.price.normalize(),
+                fill.fee.normalize()
+            ),
+            cycle,
+        );
+        let what = match (had_position, self.position.is_some()) {
+            (false, true) => Some("position opened"),
+            (true, false) => Some("position closed"),
+            (true, true) => Some("position changed"),
+            (false, false) => None,
+        };
+        if let Some(what) = what {
+            activity.emit(cycle, ActivityKind::PositionChanged, what, cycle);
+        }
     }
 
     // -- executing approved actions ---------------------------------------------------------

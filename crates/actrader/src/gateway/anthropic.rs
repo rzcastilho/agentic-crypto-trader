@@ -19,7 +19,8 @@ use crate::error::AppError;
 pub const URL_VAR: &str = "ACTRADER_ANTHROPIC_URL";
 const DEFAULT_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
-const MAX_TOKENS: u32 = 4096;
+/// Room for the tool input and the thinking newer models do first; only what is used is billed.
+const MAX_TOKENS: u32 = 16_000;
 /// Longest provider message kept in an error.
 const MESSAGE_LIMIT: usize = 200;
 
@@ -50,17 +51,22 @@ impl AnthropicProvider {
 
     fn request_body(req: &ProviderRequest) -> Value {
         let schema: Value = serde_json::from_str(req.tool_schema).unwrap_or_else(|_| json!({}));
+        // Newer models refuse a forced `tool_choice` with a 400, so the call is asked for instead.
+        let system = format!(
+            "{}\n\nAnswer only by calling the `{}` tool, exactly once.",
+            req.system, req.tool_name
+        );
         json!({
             "model": req.model,
             "max_tokens": MAX_TOKENS,
-            "system": req.system,
+            "system": system,
             "messages": [{"role": "user", "content": req.content}],
             "tools": [{
                 "name": req.tool_name,
                 "description": "Submit your analysis.",
                 "input_schema": schema,
             }],
-            "tool_choice": {"type": "tool", "name": req.tool_name},
+            "tool_choice": {"type": "auto"},
         })
     }
 

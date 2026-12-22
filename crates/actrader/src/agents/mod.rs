@@ -13,7 +13,7 @@ use roles::AgentRole;
 /// instructions or output schema change and is recorded in every v2 record (FR-038).
 pub fn instructions_version(role: AgentRole) -> &'static str {
     match role {
-        AgentRole::MarketAnalyst => "market_analyst@1.0.0",
+        AgentRole::MarketAnalyst => "market_analyst@1.0.1",
         AgentRole::NewsAnalyst => "news_analyst@1.0.0",
         AgentRole::Strategist => "strategist@1.0.0",
         AgentRole::RiskManager => "risk_manager@1.0.0",

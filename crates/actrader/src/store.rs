@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{Clock, format_rfc3339};
 use crate::config::{Allocation, ResolvedConfig, SettingView};
+use crate::dashboard::source::Liveness;
 use crate::domain::interval::Interval;
 use crate::domain::mode::{Exchange, Mode};
 use crate::domain::pair::Pair;
@@ -458,6 +459,35 @@ impl Store {
         }
     }
 
+    /// One record and whether its owner is alive, by the liveness test of [`Store::get`] but
+    /// without any write: no crash is recorded and no lock file is created (research D12).
+    /// Unknown id → exit 3.
+    pub fn peek(&self, id: &InstanceId) -> Result<(Record, Liveness), AppError> {
+        let path = self.paths.record_file(id);
+        let record = match read_record(&path) {
+            Ok(record) => record,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(unknown_instance(id)),
+            Err(e) => return Err(read_error("read", &path, &e)),
+        };
+        if record.state.is_terminal() {
+            return Ok((record, Liveness::NotAlive));
+        }
+        let lock_path = self.paths.lock_file(id);
+        let liveness = match File::open(&lock_path) {
+            Ok(lock) => match lock.try_lock_shared() {
+                Ok(()) => Liveness::NotAlive,
+                Err(std::fs::TryLockError::WouldBlock) => Liveness::Alive,
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(read_error("check", &lock_path, &e));
+                }
+            },
+            // An owner takes the lock before it writes the record; no lock file, no owner.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Liveness::NotAlive,
+            Err(e) => return Err(read_error("check", &lock_path, &e)),
+        };
+        Ok((record, liveness))
+    }
+
     /// One record after crash detection. Unknown id → exit 3.
     pub fn get(&self, id: &InstanceId) -> Result<Record, AppError> {
         let path = self.paths.record_file(id);
@@ -868,6 +898,98 @@ mod tests {
         let r = store(&paths).get(&id).unwrap();
         assert_eq!(r.state, InstanceState::Running);
         assert_eq!(std::fs::read(paths.record_file(&id)).unwrap(), bytes);
+    }
+
+    /// Every file under `dir` with its bytes, to compare before and after a read.
+    fn snapshot_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut pending = vec![dir.to_owned()];
+        while let Some(next) = pending.pop() {
+            for entry in std::fs::read_dir(next).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    files.push((path, bytes));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn peek_sees_a_live_owner_as_alive_and_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        let id = inst.snapshot().id;
+        let before = snapshot_of(home.path());
+        let (record, liveness) = store(&paths).peek(&id).unwrap();
+        assert_eq!(record.state, InstanceState::Running);
+        assert_eq!(liveness, Liveness::Alive);
+        assert_eq!(snapshot_of(home.path()), before);
+        // `get` reaches the same verdict: the record is left as it is.
+        assert_eq!(
+            store(&paths).get(&id).unwrap().state,
+            InstanceState::Running
+        );
+    }
+
+    #[test]
+    fn peek_sees_a_dead_owner_as_not_alive_without_recording_the_crash() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let id = crashed(&paths);
+        let before = snapshot_of(home.path());
+        let (record, liveness) = store(&paths).peek(&id).unwrap();
+        assert_eq!(record.state, InstanceState::Running);
+        assert_eq!(liveness, Liveness::NotAlive);
+        assert_eq!(snapshot_of(home.path()), before, "peek must not write");
+        // `get` reaches the same verdict, and is the one that records the crash.
+        assert_eq!(store(&paths).get(&id).unwrap().state, InstanceState::Failed);
+    }
+
+    #[test]
+    fn peek_without_a_lock_file_is_not_alive_and_creates_none() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let id = crashed(&paths);
+        std::fs::remove_file(paths.lock_file(&id)).unwrap();
+        let (_, liveness) = store(&paths).peek(&id).unwrap();
+        assert_eq!(liveness, Liveness::NotAlive);
+        assert!(!paths.lock_file(&id).exists());
+    }
+
+    #[test]
+    fn peek_of_a_stopped_instance_is_not_alive() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        for (to, why) in [
+            (InstanceState::Stopping, "stop requested by operator"),
+            (InstanceState::Stopped, "stopped by operator"),
+        ] {
+            inst.persist_transition(to, why).unwrap();
+        }
+        let id = inst.snapshot().id;
+        let before = snapshot_of(home.path());
+        let (record, liveness) = store(&paths).peek(&id).unwrap();
+        assert_eq!(record.state, InstanceState::Stopped);
+        assert_eq!(liveness, Liveness::NotAlive);
+        assert_eq!(snapshot_of(home.path()), before);
+    }
+
+    #[test]
+    fn peek_of_an_unknown_instance_is_exit_3() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let id = crashed(&Paths::from_home(elsewhere.path()));
+        assert_eq!(store(&paths).peek(&id).unwrap_err().exit_code(), 3);
     }
 
     #[test]

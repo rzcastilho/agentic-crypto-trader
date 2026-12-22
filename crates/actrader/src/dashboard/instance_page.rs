@@ -1,0 +1,534 @@
+//! The Instance view HTML (contracts/dashboard-http.md §4), rendered from an
+//! [`InstanceViewState`] so the page, `/api/state` and the `state` event always agree. Every
+//! dynamic value goes through `esc`; the stable `id`/`data-field` hooks are what tests and
+//! `app.js` use.
+
+use std::fmt::Write as _;
+
+use super::chart;
+use super::html::{Shell, esc, help_term, page};
+use super::risk_panel::{RiskPanelEntry, Scope, Status};
+use super::view::{EXITS_KEEP_WORKING, HaltBanner, InstanceViewState, Integrity, PositionPanel};
+
+fn field(out: &mut String, name: &str, value: &str) {
+    let _ = write!(
+        out,
+        "<span data-field=\"{}\">{}</span>",
+        esc(name),
+        esc(value)
+    );
+}
+
+fn row(out: &mut String, label: &str, name: &str, value: &str) {
+    let _ = write!(out, "<tr><th scope=\"row\">{label}</th><td>");
+    field(out, name, value);
+    out.push_str("</td></tr>\n");
+}
+
+fn data_state(state: &InstanceViewState) -> String {
+    if state.connection.stale {
+        format!("STALE: {}", state.connection.stale_reasons.join("; "))
+    } else {
+        "fresh".to_owned()
+    }
+}
+
+/// A panel whose source has not produced data yet (FR-023): says what it waits for and when data
+/// last arrived, so no panel is ever blank.
+pub fn skeleton(last_data: Option<&str>) -> String {
+    format!(
+        "<div class=\"skeleton\" aria-busy=\"true\">loading — last data at {}</div>\n",
+        esc(last_data.unwrap_or("unknown"))
+    )
+}
+
+/// The header warning of a failed integrity check (FR-032); empty when the check passed. The
+/// records stay visible: nothing is hidden or repaired.
+pub fn integrity_warning(integrity: &Integrity) -> String {
+    integrity.warning().map_or_else(String::new, |text| {
+        format!(
+            "<div id=\"integrity-warning\" role=\"alert\" class=\"banner\">{}</div>\n",
+            esc(&text)
+        )
+    })
+}
+
+/// The first-cycle panel (until the first Decision Record): when the first cycle runs, a
+/// countdown the script keeps ticking, and what happens then; or the warm-up still pending.
+fn first_cycle(state: &InstanceViewState) -> String {
+    let Some(first) = &state.first_cycle else {
+        return String::new();
+    };
+    let mut out = String::from("<section id=\"first-cycle\">\n<h2>First cycle</h2>\n");
+    match (&first.at, &first.warm_up) {
+        (Some(at), _) => {
+            let _ = writeln!(
+                out,
+                "<p>The first cycle runs at <span data-countdown-to=\"{at}\" \
+                 data-server-now=\"{now}\" data-field=\"first-cycle-at\">{shown}</span> \
+                 (<span data-field=\"first-cycle-countdown\"></span>).</p>",
+                at = esc(at),
+                now = esc(&first.server_now),
+                shown = esc(&human_utc(at)),
+            );
+        }
+        (None, warm_up) => {
+            let _ = writeln!(
+                out,
+                "<p data-field=\"first-cycle-warm-up\" data-server-now=\"{}\">The Instance is \
+                 still collecting history before its first cycle ({}); no time is promised \
+                 until it is done.</p>",
+                esc(&first.server_now),
+                esc(warm_up.as_deref().unwrap_or("warm-up pending")),
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "<p data-field=\"first-cycle-what\">At that time {}.</p>\n</section>",
+        esc(&first.what_happens)
+    );
+    out
+}
+
+/// `2026-12-21T10:15:00Z` as `2026-12-21 10:15:00 UTC` (research D14).
+fn human_utc(rfc3339: &str) -> String {
+    rfc3339.strip_suffix('Z').map_or_else(
+        || rfc3339.to_owned(),
+        |t| format!("{} UTC", t.replace('T', " ")),
+    )
+}
+
+fn no_action_note(state: &InstanceViewState) -> String {
+    state
+        .no_action_note
+        .as_ref()
+        .map_or_else(String::new, |note| {
+            format!(
+                "<section id=\"no-action-note\">\n<p>{}</p>\n\
+             <p><a href=\"/records/latest\">Latest Decision Record</a></p>\n</section>\n",
+                esc(&note.text)
+            )
+        })
+}
+
+/// The stopped Instance's final state (FR-025): why it stopped, as of when, and what remains.
+fn final_state(state: &InstanceViewState) -> String {
+    let Some(fin) = &state.final_state else {
+        return String::new();
+    };
+    let mut out = String::from("<section id=\"final-state\">\n<h2>Final state</h2>\n");
+    let _ = writeln!(
+        out,
+        "<p>Stop reason: <span data-field=\"stop-reason\">{}</span></p>\n\
+         <p data-field=\"final-as-of\">{}</p>",
+        esc(&fin.reason),
+        esc(&fin.label)
+    );
+    if let Some(note) = &fin.position_note {
+        let _ = writeln!(
+            out,
+            "<p data-field=\"remaining-position\">{}</p>",
+            esc(note)
+        );
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+fn header(state: &InstanceViewState) -> String {
+    let h = &state.header;
+    let class = if state.connection.stale {
+        "stale"
+    } else {
+        "fresh"
+    };
+    let mut out = format!(
+        "<header id=\"instance-header\" class=\"{class}\">\n<h1>{} {} on {}</h1>\n",
+        esc(&h.pair),
+        esc(&h.interval),
+        esc(&h.exchange)
+    );
+    out.push_str("<p class=\"simulated\">");
+    field(&mut out, "simulated", &h.simulated_label);
+    out.push_str("</p>\n<table>\n");
+    row(&mut out, "Exchange", "exchange", &h.exchange);
+    row(&mut out, "Pair", "pair", &h.pair);
+    row(&mut out, "Interval", "interval", &h.interval);
+    row(
+        &mut out,
+        &help_term("paper-trading", "Mode"),
+        "mode",
+        &h.mode,
+    );
+    row(&mut out, "State", "state", &h.state);
+    row(
+        &mut out,
+        "Last market data",
+        "last-market-data",
+        state
+            .connection
+            .last_market_data_at
+            .as_deref()
+            .unwrap_or("no data yet"),
+    );
+    row(&mut out, "Data", "data-state", &data_state(state));
+    out.push_str("</table>\n");
+    out.push_str(
+        "<div id=\"disconnected\" role=\"alert\" hidden>Live updates stopped — figures shown \
+         are the last known.</div>\n</header>\n",
+    );
+    out
+}
+
+fn position(state: &InstanceViewState) -> String {
+    let mut out = String::from("<section id=\"position\">\n<h2>");
+    out.push_str(&help_term("position", "Position"));
+    out.push_str("</h2>\n");
+    match &state.position {
+        PositionPanel::None { text } => {
+            let _ = writeln!(out, "<p data-field=\"no-position\">{}</p>", esc(text));
+        }
+        PositionPanel::Open {
+            quantity,
+            average_entry,
+            current_value,
+            unrealized,
+            unrealized_pct,
+            stop,
+            target,
+            distance_to_stop,
+            distance_to_stop_pct,
+            distance_to_target,
+            distance_to_target_pct,
+            valued_at,
+            entry_record,
+        } => {
+            out.push_str("<table>\n");
+            row(&mut out, "Quantity", "quantity", quantity);
+            row(&mut out, "Average entry", "average-entry", average_entry);
+            row(&mut out, "Current value", "current-value", current_value);
+            row(&mut out, "Unrealized result", "unrealized", unrealized);
+            row(&mut out, "Unrealized %", "unrealized-pct", unrealized_pct);
+            row(
+                &mut out,
+                &help_term("stop", "Stop"),
+                "stop",
+                stop.as_deref().unwrap_or("none"),
+            );
+            row(
+                &mut out,
+                &help_term("target", "Target"),
+                "target",
+                target.as_deref().unwrap_or("none"),
+            );
+            row(
+                &mut out,
+                &help_term("closeness", "To stop"),
+                "distance-to-stop",
+                distance_to_stop,
+            );
+            row(
+                &mut out,
+                "To stop %",
+                "distance-to-stop-pct",
+                distance_to_stop_pct,
+            );
+            row(
+                &mut out,
+                "To target",
+                "distance-to-target",
+                distance_to_target,
+            );
+            row(
+                &mut out,
+                "To target %",
+                "distance-to-target-pct",
+                distance_to_target_pct,
+            );
+            row(&mut out, "Valuation", "valued-at", valued_at);
+            out.push_str("</table>\n");
+            if let Some(record) = entry_record {
+                let _ = writeln!(
+                    out,
+                    "<p><a href=\"/records/{}\">Why this entry was made</a></p>",
+                    esc(record)
+                );
+            }
+        }
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+fn orders(state: &InstanceViewState) -> String {
+    let mut out = String::from("<section id=\"orders\">\n<h2>Open orders</h2>\n");
+    if state.orders.is_empty() {
+        out.push_str("<p>There are no open orders.</p>\n");
+    } else {
+        out.push_str(
+            "<table>\n<thead><tr><th>Purpose</th><th>Side</th><th>Price</th><th>Quantity</th>\
+             <th>Filled</th><th>Status</th></tr></thead>\n<tbody>\n",
+        );
+        for o in &state.orders {
+            let _ = writeln!(
+                out,
+                "<tr data-order-id=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&o.order_id),
+                esc(&o.purpose),
+                esc(&o.side),
+                esc(&o.price),
+                esc(&o.quantity),
+                esc(&o.filled_quantity),
+                esc(&o.status)
+            );
+        }
+        out.push_str("</tbody>\n</table>\n");
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+fn capital(state: &InstanceViewState) -> String {
+    let c = &state.capital;
+    let mut out = String::from("<section id=\"capital\">\n<h2>Capital</h2>\n");
+    if c.allocation == "not available" {
+        out.push_str(&skeleton(state.connection.last_market_data_at.as_deref()));
+    }
+    out.push_str("<table>\n");
+    row(&mut out, "Allocation", "allocation", &c.allocation);
+    row(&mut out, "Free cash", "free-cash", &c.free_cash);
+    row(&mut out, "Reserved cash", "reserved-cash", &c.reserved_cash);
+    row(&mut out, "Equity", "equity", &c.equity);
+    row(&mut out, "Result today", "result-today", &c.result_today);
+    out.push_str("</table>\n</section>\n");
+    out
+}
+
+fn trades(state: &InstanceViewState) -> String {
+    let t = &state.trades;
+    let mut out = String::from("<section id=\"trades\">\n<h2>Trades</h2>\n");
+    if t.rows.is_empty() {
+        out.push_str("<p>No trades yet.</p>\n");
+    } else {
+        out.push_str(
+            "<table>\n<thead><tr><th>Status</th><th>Entered</th><th>Exited</th><th>Result</th>\
+             <th>Records</th></tr></thead>\n<tbody>\n",
+        );
+        for r in &t.rows {
+            let link = |label: &str, path: &Option<String>| {
+                path.as_ref().map_or_else(String::new, |p| {
+                    format!("<a href=\"/records/{}\">{label}</a> ", esc(p))
+                })
+            };
+            let _ = writeln!(
+                out,
+                "<tr data-position-id=\"{}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{}</td></tr>",
+                esc(&r.position_id),
+                esc(&r.status),
+                esc(&r.entry_time),
+                esc(r.exit_time.as_deref().unwrap_or("—")),
+                esc(r.result.as_deref().unwrap_or("open")),
+                link("entry", &r.entry_record),
+                link("exit", &r.exit_record),
+            );
+        }
+        out.push_str("</tbody>\n</table>\n");
+        let _ = writeln!(
+            out,
+            "<p class=\"paging\">Page {} of {} trades.",
+            t.page, t.total
+        );
+        if let Some(n) = t.newer {
+            let _ = write!(out, " <a rel=\"prev\" href=\"/?trades_page={n}\">newer</a>");
+        }
+        if let Some(n) = t.older {
+            let _ = write!(out, " <a rel=\"next\" href=\"/?trades_page={n}\">older</a>");
+        }
+        out.push_str("</p>\n");
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+/// The halt banners (contracts/dashboard-http.md §4 `#halts`): one `div.halt` per halt in force,
+/// each with its cause, what was measured, the limit, since when, what clears it, and that exits
+/// and protective stops keep working. Empty and hidden when there is none, so the script can fill
+/// it when one starts.
+pub fn halts(halts: &[HaltBanner]) -> String {
+    let hidden = if halts.is_empty() { " hidden" } else { "" };
+    let mut out = format!("<section id=\"halts\" role=\"alert\"{hidden}>\n");
+    for halt in halts {
+        let _ = writeln!(
+            out,
+            "<div class=\"halt\" data-rule=\"{}\"><strong>Halted: {}.</strong> \
+             Measured <span data-field=\"halt-measured\">{}</span> against <span \
+             data-field=\"halt-limit\">{}</span>, since {}. Resumes: {}. {}</div>",
+            esc(&halt.rule),
+            esc(&halt.cause),
+            esc(&halt.measured),
+            esc(&halt.limit),
+            esc(&halt.since),
+            esc(&halt.resume),
+            EXITS_KEEP_WORKING,
+        );
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+fn risk_row(entry: &RiskPanelEntry) -> String {
+    let class = match entry.status {
+        Status::WellInside => "inside",
+        Status::Close => "close",
+        Status::Tripped { .. } => "tripped",
+        Status::NotMeasured { .. } => "unmeasured",
+    };
+    let evaluated = match &entry.scope {
+        Scope::PerAction {
+            at: Some(at),
+            record: Some(record),
+        } => format!("<a href=\"{}\">{}</a>", esc(record), esc(at)),
+        Scope::PerAction { .. } | Scope::InstanceLevel => "—".to_owned(),
+    };
+    format!(
+        "<tr data-limit=\"{key}\" data-status=\"{code}\"><th scope=\"row\">{name}</th>\
+         <td>{limit}</td><td>{measured}</td>\
+         <td><progress class=\"bar\" data-pct=\"{pct}\" max=\"100\" value=\"{pct}\"></progress></td>\
+         <td><span class=\"status {class}\">{text}</span></td><td>{evaluated}</td></tr>\n",
+        key = esc(&entry.key),
+        code = entry.status.code(),
+        name = help_term(&entry.key, &entry.name),
+        limit = esc(&entry.limit),
+        measured = esc(entry.measured.as_deref().unwrap_or("—")),
+        pct = entry.fraction_pct,
+        text = esc(&entry.status_text),
+    )
+}
+
+fn risk(state: &InstanceViewState) -> String {
+    let mut out = String::from(
+        "<section id=\"risk\">\n<h2>Risk limits</h2>\n<table>\n<thead><tr><th>Limit</th>\
+         <th>In force</th><th>Measured</th><th>Used</th><th>Status</th><th>Last evaluated</th>\
+         </tr></thead>\n<tbody>\n",
+    );
+    for entry in &state.risk {
+        out.push_str(&risk_row(entry));
+    }
+    out.push_str("</tbody>\n</table>\n</section>\n");
+    out
+}
+
+/// The activity feed: filled by the script from the `activity` events (backlog first); a stored
+/// view has none.
+fn activity(state: &InstanceViewState) -> String {
+    if state.mode_label == "final" || state.final_state.is_some() {
+        return "<section id=\"activity\">\n<h2>Activity</h2>\n<p>Instance stopped — no live \
+                activity. <a href=\"/records/latest\">Latest Decision Record</a></p>\n</section>\n"
+            .to_owned();
+    }
+    "<section id=\"activity\">\n<h2>Activity</h2>\n\
+     <button type=\"button\" id=\"feed-toggle\" aria-pressed=\"false\">Pause feed</button>\n\
+     <ol id=\"activity-list\" aria-live=\"polite\"></ol>\n</section>\n"
+        .to_owned()
+}
+
+/// The whole Instance view page for `state`.
+pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String {
+    let title = format!(
+        "actrader — {} {} ({})",
+        state.header.pair, state.header.interval, state.header.state
+    );
+    let mut body = String::new();
+    body.push_str("<main>\n");
+    // The 001-004 status sections come first (the market header is the first `<header>`).
+    body.push_str(legacy);
+    body.push_str(&header(state));
+    body.push_str(&integrity_warning(&state.integrity));
+    body.push_str(&final_state(state));
+    body.push_str(&halts(&state.halts));
+    body.push_str(&first_cycle(state));
+    body.push_str(&no_action_note(state));
+    let last_data = state.connection.last_market_data_at.as_deref();
+    let chart_wait = if state.chart.candles.is_empty() {
+        skeleton(last_data)
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        body,
+        "<section id=\"chart\">\n<h2>Chart</h2>\n{chart_wait}{}</section>\n",
+        chart::render_svg(&state.chart)
+    );
+    body.push_str(&position(state));
+    body.push_str(&orders(state));
+    body.push_str(&capital(state));
+    body.push_str(&risk(state));
+    body.push_str(&activity(state));
+    body.push_str(&trades(state));
+    body.push_str("</main>\n");
+    page(
+        &Shell {
+            title: &title,
+            mode: &state.mode_label,
+            version: state.version,
+            session,
+        },
+        &body,
+    )
+}
+
+/// The page shown before the refresher has published its first state: panels as skeletons that
+/// say what they wait for (FR-026).
+pub fn loading(mode: &str, session: &str, header_title: &str, state: &str) -> String {
+    let body = format!(
+        "<main>\n<header id=\"instance-header\"><h1>{}</h1>\n\
+         <p class=\"simulated\" data-field=\"simulated\">{}</p>\n\
+         <p>State: <span data-field=\"state\">{}</span></p></header>\n\
+         <div class=\"skeleton\" aria-busy=\"true\">loading — last data at unknown</div>\n</main>\n",
+        esc(header_title),
+        esc(super::view::SIMULATED_LABEL),
+        esc(state)
+    );
+    page(
+        &Shell {
+            title: header_title,
+            mode,
+            version: 0,
+            session,
+        },
+        &body,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_before_the_first_state_is_a_skeleton_never_blank() {
+        let page = loading("live", "s", "actrader — BTC/USDT 5m (Running)", "Running");
+        assert!(page.contains(
+            "<div class=\"skeleton\" aria-busy=\"true\">loading — last data at unknown</div>"
+        ));
+        assert!(page.contains("<main>"));
+    }
+
+    #[test]
+    fn a_skeleton_names_the_time_of_the_last_data_when_known() {
+        assert!(
+            skeleton(Some("2026-12-21T09:59:58Z")).contains("last data at 2026-12-21T09:59:58Z")
+        );
+        assert!(skeleton(None).contains("last data at unknown"));
+    }
+
+    #[test]
+    fn the_integrity_warning_is_empty_when_the_check_passed() {
+        assert_eq!(integrity_warning(&Integrity::ok()), "");
+        let failed = integrity_warning(&Integrity::failed(3, "abc"));
+        assert!(failed.contains("id=\"integrity-warning\""));
+        assert!(
+            failed.contains("record integrity check failed at entry 3 — run: actrader verify abc")
+        );
+    }
+}

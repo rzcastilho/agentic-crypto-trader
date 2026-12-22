@@ -17,6 +17,7 @@ use tracing::instrument::WithSubscriber as _;
 use super::oplog::Oplog;
 use super::risk_state_file;
 use super::warnings;
+use crate::dashboard::activity::{ActivityKind, ActivitySink, AgentState as ActivityAgentState};
 
 use super::policy_inputs;
 use super::record::{
@@ -54,6 +55,7 @@ use crate::policy::risk_state::{
 use crate::policy::{PolicyEvaluation, Verdict, evaluate};
 use crate::sizing::NOT_APPLICABLE;
 use rust_decimal::Decimal;
+use uuid::Uuid;
 
 /// How long after a candle's close the Instance may learn of it and still decide on it. Shared
 /// with 002's candle-missed grace: one constant.
@@ -168,6 +170,9 @@ pub struct CycleRunner {
     state_label: &'static str,
     /// The market view of the last scheduled close: what an event cycle shows the agents.
     last_close: Option<CandleClose>,
+    /// Told, after the fact, what each cycle does so the dashboard can follow it; `None` tells no
+    /// one. Never awaited, never able to fail a cycle (feature 007, research D7).
+    activity: Option<ActivitySink>,
 }
 
 /// Why an event cycle starts: the move the Position Monitor saw (feature 006, FR-023).
@@ -236,6 +241,74 @@ impl CycleRunner {
             lifecycle: None,
             state_label: RUNNING,
             last_close: None,
+            activity: None,
+        }
+    }
+
+    /// Tell `activity` what each cycle does, for the dashboard's feed.
+    #[must_use]
+    pub fn with_activity(mut self, activity: ActivitySink) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
+    fn announce(&self, cycle: Uuid, kind: ActivityKind, summary: &str, record: Option<Uuid>) {
+        if let Some(activity) = &self.activity {
+            activity.emit(Some(cycle), kind, summary, record);
+        }
+    }
+
+    /// Announce what the agents did, from the ledger of the cycle just run: each role's turn, the
+    /// proposal and the risk verdicts.
+    fn announce_agents(&self, record: &DecisionRecordV2) {
+        if self.activity.is_none() {
+            return;
+        }
+        let cycle = *record.record_id.as_uuid();
+        for report in &record.reports {
+            let role = report.role.as_str().to_owned();
+            self.announce(
+                cycle,
+                ActivityKind::AgentWorking { role: role.clone() },
+                &format!("{role} is working"),
+                None,
+            );
+            let state = if report.validation_error.is_some() {
+                ActivityAgentState::Failed
+            } else {
+                ActivityAgentState::Ok
+            };
+            self.announce(
+                cycle,
+                ActivityKind::AgentFinished {
+                    role: role.clone(),
+                    state,
+                },
+                &format!("{role} finished: {state:?}").to_lowercase(),
+                None,
+            );
+        }
+        if let Some(proposal) = record.proposals.last() {
+            self.announce(
+                cycle,
+                ActivityKind::Proposal,
+                &format!(
+                    "entry proposed: stop {}, reference price {}",
+                    proposal.stop_price, proposal.effective_reference_price
+                ),
+                None,
+            );
+        }
+        for verdict in &record.verdicts {
+            let name = format!("{:?}", verdict.verdict).to_lowercase();
+            self.announce(
+                cycle,
+                ActivityKind::Verdict {
+                    verdict: name.clone(),
+                },
+                &format!("risk manager verdict: {name}"),
+                None,
+            );
         }
     }
 
@@ -479,6 +552,16 @@ impl CycleRunner {
         if event.is_some() {
             record.trigger = Trigger::Event;
         }
+        let cycle_uuid = *record.record_id.as_uuid();
+        self.announce(
+            cycle_uuid,
+            ActivityKind::CycleStarted,
+            &format!(
+                "cycle started for the candle closing at {}",
+                format_rfc3339(close_time)
+            ),
+            None,
+        );
         let gate = if late {
             record.outcome = Outcome::Skipped;
             record.skip_reason = Some(SkipReason::CandleCloseLearnedLate);
@@ -545,6 +628,7 @@ impl CycleRunner {
             record.invocations = result.ledger.invocations;
             record.ai_cost = ai_cost(&result.ledger.usage);
             record.usage = result.ledger.usage;
+            self.announce_agents(&record);
         }
         // The halts are looked at again right before an entry is evaluated (FR-029).
         let evaluated_at = self.clock.now().max(cycle_time);
@@ -559,6 +643,15 @@ impl CycleRunner {
             None => discarded_entry(&record),
         };
         let evaluation = self.evaluate_action(&record, &close, evaluated_at);
+        let policy_summary = evaluation.as_ref().map(|e| {
+            let failed: Vec<String> = e
+                .results
+                .iter()
+                .filter(|r| r.result == crate::policy::ResultKind::Fail)
+                .map(|r| r.rule.as_str().to_owned())
+                .collect();
+            (e.verdict == Verdict::Approved, failed)
+        });
         let effect = streak_effect(&record);
         let time_exit_candles = record.proposals.last().and_then(|p| p.time_exit_candles);
         let approved = evaluation
@@ -568,6 +661,32 @@ impl CycleRunner {
         let handled = self.write_v3(record, evaluation, discard, mode, started)?;
         self.risk.after_cycle(effect);
         self.persist_risk();
+        if let Handled::Recorded { outcome, .. } = &handled {
+            if let Some((passed, failed_rules)) = policy_summary {
+                let summary = if passed {
+                    "policy engine: every rule passed".to_owned()
+                } else {
+                    format!("policy engine: failed {}", failed_rules.join(", "))
+                };
+                self.announce(
+                    cycle_uuid,
+                    ActivityKind::PolicyResult {
+                        passed,
+                        failed_rules,
+                    },
+                    &summary,
+                    Some(cycle_uuid),
+                );
+            }
+            self.announce(
+                cycle_uuid,
+                ActivityKind::Outcome {
+                    outcome: outcome.as_str().to_owned(),
+                },
+                &format!("cycle outcome: {}", outcome.as_str()),
+                Some(cycle_uuid),
+            );
+        }
         if let (Some(action), Handled::Recorded { appended, .. }) = (approved, &handled) {
             self.execute_approved(action, appended.seq, time_exit_candles, close.close_time)
                 .await;

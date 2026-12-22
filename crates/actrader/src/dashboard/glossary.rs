@@ -1,0 +1,166 @@
+//! Plain-language help for the terms the two pages use (research D15, FR-019). Keyed by stable
+//! term ids; the limit and halt-rule entries use the configuration names of `LimitKey`.
+
+/// `(term id, one-to-two-sentence help)`.
+pub const TERMS: &[(&str, &str)] = &[
+    (
+        "stop",
+        "The price at which a position is closed automatically to cap the loss. It is set when the position opens.",
+    ),
+    (
+        "target",
+        "The price at which a position is closed automatically to take the profit. It is set when the position opens.",
+    ),
+    (
+        "slippage",
+        "The difference between the price expected for an order and the price it actually fills at. Paper trading simulates it.",
+    ),
+    (
+        "drawdown",
+        "How far the value of the Instance has fallen from its highest point so far, as a share of that point.",
+    ),
+    (
+        "reward-to-risk",
+        "How much profit the target would bring for each unit of loss the stop would cost. 2 means the target is twice as far as the stop.",
+    ),
+    (
+        "position",
+        "The amount of the asset the Instance currently holds after an entry, until an exit closes it.",
+    ),
+    (
+        "entry",
+        "An order that opens a position: the Instance buys the asset.",
+    ),
+    (
+        "exit",
+        "An order that closes a position: the stop, the target, or a decision to leave early.",
+    ),
+    (
+        "paper-trading",
+        "Trading with simulated money against real market prices. No real order is sent and no real money is at risk.",
+    ),
+    (
+        "closeness",
+        "How near the current price is to the stop or the target, as a distance and as a share of the entry price.",
+    ),
+    (
+        "risk_per_trade",
+        "The most a single trade may lose if its stop is hit, as a share of the allocation.",
+    ),
+    (
+        "position_value_cap",
+        "The largest value a single position may have, as a share of the allocation.",
+    ),
+    (
+        "min_reward_to_risk",
+        "The smallest reward-to-risk ratio an entry must offer to be allowed.",
+    ),
+    (
+        "liquidity_fraction",
+        "The largest share of recent market volume a single order may take, so the order does not move the price.",
+    ),
+    (
+        "pair_exposure",
+        "The most of the allocation that may be held in this pair at one time.",
+    ),
+    (
+        "placement_window",
+        "How soon after the candle closes an entry order may still be placed.",
+    ),
+    (
+        "entries_per_day",
+        "The most entries the Instance may open in one day (universal time).",
+    ),
+    (
+        "instance_daily_loss",
+        "The most this Instance may lose in one day. When it is reached, new entries halt until the daily reset; exits keep working.",
+    ),
+    (
+        "instance_drawdown",
+        "The largest fall from its highest value this Instance may suffer. When it is reached, new entries halt until the Operator resumes; exits keep working.",
+    ),
+    (
+        "account_daily_loss",
+        "The most all Instances on the account together may lose in one day.",
+    ),
+    (
+        "account_drawdown",
+        "The largest fall from its highest value the whole account may suffer.",
+    ),
+    (
+        "spread_limit",
+        "The widest gap between the best buy and sell price at which an entry is still allowed.",
+    ),
+    (
+        "loss_cooldown",
+        "A pause on new entries after repeated losses. Exits keep working while it lasts.",
+    ),
+    (
+        "approval_expiry",
+        "How long an approved entry stays valid before it is dropped because the market has moved on.",
+    ),
+];
+
+/// The help text of `term`, if it has one.
+pub fn lookup(term: &str) -> Option<&'static str> {
+    TERMS
+        .iter()
+        .find(|(id, _)| *id == term)
+        .map(|(_, text)| *text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::limits::LimitKey;
+    use crate::policy::risk_state::HaltRule;
+
+    const REQUIRED: [&str; 10] = [
+        "stop",
+        "target",
+        "slippage",
+        "drawdown",
+        "reward-to-risk",
+        "position",
+        "entry",
+        "exit",
+        "paper-trading",
+        "closeness",
+    ];
+
+    fn sentences(text: &str) -> usize {
+        text.split(['.', '!', '?'])
+            .filter(|s| !s.trim().is_empty())
+            .count()
+    }
+
+    #[test]
+    fn every_required_term_limit_and_halt_rule_has_a_short_entry() {
+        let mut wanted: Vec<&str> = REQUIRED.to_vec();
+        wanted.extend(LimitKey::ALL.into_iter().map(LimitKey::key));
+        for rule in [HaltRule::InstanceDailyLoss, HaltRule::InstanceDrawdown] {
+            wanted.push(match rule {
+                HaltRule::InstanceDailyLoss => "instance_daily_loss",
+                HaltRule::InstanceDrawdown => "instance_drawdown",
+            });
+        }
+        for term in wanted {
+            let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
+            assert!(
+                (1..=2).contains(&sentences(text)),
+                "{term}: {} sentences",
+                sentences(text)
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_terms_have_no_entry_and_ids_are_unique() {
+        assert_eq!(lookup("no-such-term"), None);
+        let mut ids: Vec<_> = TERMS.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        let before = ids.len();
+        ids.dedup();
+        assert_eq!(before, ids.len());
+    }
+}

@@ -19,6 +19,8 @@ use crate::audit::trail::TrailError;
 use crate::clock::Clock;
 use crate::config::ResolvedConfig;
 use crate::dashboard;
+use crate::dashboard::activity::{ActivityKind, ActivityLog, ActivitySink};
+use crate::dashboard::guard::{Guard, OsSecretSource, SessionSecret};
 use crate::domain::pair::Pair;
 use crate::domain::state::InstanceState;
 use crate::error::AppError;
@@ -108,6 +110,20 @@ impl StopCause {
             Self::Operator => "stopped by operator",
             Self::Signal => "stopped by signal",
         }
+    }
+}
+
+/// How long a stopping dashboard may take to finish its open responses: more than the 1 s
+/// heartbeat that ends an event stream.
+const DRAIN_LIMIT: Duration = Duration::from_secs(3);
+
+/// Wait for the dashboard server to finish, dropping it if a client holds it past [`DRAIN_LIMIT`].
+async fn drain(mut server: JoinHandle<std::io::Result<()>>) {
+    if tokio::time::timeout(DRAIN_LIMIT, &mut server)
+        .await
+        .is_err()
+    {
+        server.abort();
     }
 }
 
@@ -232,14 +248,16 @@ impl Started {
         if let Some(cycle) = self.cycle {
             cycle.finish().await;
         }
+        // The listener closes now, but an open `/events` stream ends only once it reads a terminal
+        // state: record it before waiting for the server, or the two wait for each other.
         let _ = self.shutdown.send(());
-        let _ = self.server.await;
         transition(
             &self.owned,
             &self.oplog,
             InstanceState::Stopped,
             cause.stopped_reason(),
         )?;
+        drain(self.server).await;
         self.owned.clear_stop_request();
         Ok(self.owned.snapshot())
     }
@@ -305,6 +323,7 @@ fn log_transition(oplog: &Oplog, from: InstanceState, to: InstanceState, reason:
 struct PolicyLifecycle {
     owned: Arc<OwnedInstance>,
     oplog: Oplog,
+    activity: ActivitySink,
 }
 
 impl PolicyLifecycle {
@@ -330,6 +349,8 @@ impl PolicyLifecycle {
 impl crate::audit::cycle::Lifecycle for PolicyLifecycle {
     fn policy_halted(&self, reason: &str) {
         self.move_to(InstanceState::Halted, reason);
+        self.activity
+            .emit(None, ActivityKind::Halt, &format!("halted: {reason}"), None);
     }
 
     fn policy_resumed(&self, reason: &str) {
@@ -477,12 +498,19 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
 
     let sink = SharedMarket::default();
     let audit_head = SharedAudit::default();
+    // What the Instance does, for the dashboard's feed: the dashboard reads it, the cycle runner
+    // and the execution task tell it after the fact (feature 007, D7).
+    let activity = ActivityLog::new();
+    let activity_sink = activity.sink(Arc::clone(&deps.clock));
     match serve(
         &owned,
         listener,
         fault,
         Arc::clone(&sink),
         Arc::clone(&audit_head),
+        deps.paths.records_dir(&owned.snapshot().id),
+        Arc::clone(&deps.clock),
+        activity,
     ) {
         Ok((shutdown, server)) => {
             let mut driver_config = DriverConfig::new(
@@ -514,8 +542,8 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 Err(failure) => {
                     let reason = load_failure_reason(&failure);
                     let _ = shutdown.send(());
-                    let _ = server.await;
                     transition(&owned, &oplog, InstanceState::Failed, &reason)?;
+                    drain(server).await;
                     return Err(AppError::runtime(
                         reason,
                         "the Instance was recorded as Failed; nothing is running",
@@ -544,7 +572,9 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             .with_lifecycle(Arc::new(PolicyLifecycle {
                 owned: Arc::clone(&owned),
                 oplog: oplog.clone(),
-            }));
+                activity: activity_sink.clone(),
+            }))
+            .with_activity(activity_sink.clone());
             let runner = match &deps.agents {
                 Some(team) => runner.with_agents(team.clone()),
                 None => runner,
@@ -578,10 +608,12 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             };
             let halt_for_execution = Arc::clone(&owned);
             let halt_log_for_execution = oplog.clone();
+            let halt_activity = activity_sink.clone();
             let on_execution_halt: HaltFn = Arc::new(move |reason: &str| {
                 halt_with_reason(&halt_for_execution, &halt_log_for_execution, reason);
+                halt_activity.emit(None, ActivityKind::Halt, &format!("halted: {reason}"), None);
             });
-            let execution = crate::execution::task::spawn(
+            let execution = crate::execution::task::spawn_observed(
                 execution_config,
                 owned.snapshot().id,
                 runner.shared_trail(),
@@ -594,6 +626,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 ticks_in,
                 closes_in,
                 cycle_out,
+                Some(activity_sink),
             );
             // Approved entries go from the cycle runner to the Executor (feature 006, US1).
             let runner = runner.with_execution(execution.0.clone());
@@ -705,18 +738,26 @@ fn bind(port: u16) -> Result<(StdListener, SocketAddr), AppError> {
 
 type Serving = (oneshot::Sender<()>, JoinHandle<std::io::Result<()>>);
 
+#[allow(clippy::too_many_arguments)]
 fn serve(
     owned: &OwnedInstance,
     listener: StdListener,
     fault: Option<&str>,
     market: SharedMarket,
     audit: SharedAudit,
+    records_dir: std::path::PathBuf,
+    clock: Arc<dyn Clock>,
+    activity: ActivityLog,
 ) -> Result<Serving, String> {
     if let Some(cause) = fault {
         return Err(cause.to_owned());
     }
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-    let app = dashboard::router(owned.shared(), market, audit);
+    let (source, _refresher) =
+        dashboard::source::live(owned.shared(), market, audit, records_dir, clock, activity);
+    let guard = Guard::new(port, SessionSecret::generate(&OsSecretSource));
+    let app = dashboard::router(source, guard);
     let (tx, rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(listener, app)

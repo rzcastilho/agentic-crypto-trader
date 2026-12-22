@@ -88,7 +88,7 @@ const ALLOWED: [&str; 9] = [
 ];
 
 /// `crate::` imports only `task.rs` may use.
-const TASK_ONLY: [&str; 6] = [
+const TASK_ONLY: [&str; 7] = [
     "exchange::ExchangeAdapter",
     // The in-memory exchange its unit tests run against.
     "exchange::fake",
@@ -97,6 +97,9 @@ const TASK_ONLY: [&str; 6] = [
     // The ticks and candle closes the task consumes.
     "market::driver::CandleClose",
     "market::MarketTick",
+    // The fire-and-forget observer of fills and position changes for the dashboard's feed
+    // (feature 007, D7): it is told after the fact and nothing flows back.
+    "dashboard::activity",
 ];
 
 #[test]

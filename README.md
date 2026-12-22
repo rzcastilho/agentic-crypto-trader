@@ -15,12 +15,36 @@ actrader verify <id>           # checks the Instance's audit trail; exit 0 intac
 actrader verify <id> --json    # one document, shaped by the verify-report schema
 actrader record show <id>      # the latest Decision Record: agents, proposal, verdicts, outcome
 actrader record show <id> --id <record-id> [--json]
+actrader dashboard <id>        # reopen a stopped Instance's dashboard, read-only (Ctrl-C to exit)
 ```
 
 `start` refuses a pair the exchange does not list or does not trade on spot (exit 2, with the
 closest matches), and an interval the exchange does not offer. It exits 1 when the exchange cannot
 be reached or the history cannot be loaded within 60 seconds. Neither case leaves a running
 Instance.
+
+## Dashboard
+
+`actrader start` serves the Instance's dashboard on `127.0.0.1` and prints its address (`actrader
+list` shows it too). Open it in a browser; nothing else is needed.
+
+- **Instance page** (`/`): a `SIMULATED — paper trading` header, the pair and interval, the
+  chart with trade markers, the open position and its orders, capital, the current cycle and the
+  activity feed, and the risk panel listing every limit with how close it is, in words. A halt
+  shows as a banner on every page. It updates live (server-sent events) without reloading and
+  says so when the feed is stale or the Instance process is gone.
+- **Decision Record page** (`/records/<id>`, `/records/latest`): one cycle read as a story —
+  summary, market snapshot, each agent's report, the proposal, objections, Policy results, orders
+  and fills, and the result with the maximum loss. Agent text is shown literally, never as
+  markup. Terms such as *stop* or *drawdown* carry a plain-language explanation on hover or
+  keyboard focus. Trails that fail verification show a warning.
+- **Reopen**: `actrader dashboard <id>` serves a stopped Instance's final stored state from its
+  records. It writes nothing, and refuses a running Instance (it names that Instance's address).
+
+The dashboard is read-only and private: it listens on the loopback only, refuses any request with
+a foreign `Host`, answers every state-changing method with `403`/`405`, loads no external
+resource, and logs method and route template only. It never contacts the exchange or a model
+provider. Contracts: `specs/007-instance-dashboard/contracts/`.
 
 ## Market status
 

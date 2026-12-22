@@ -4,6 +4,7 @@ use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use actrader::audit::records::{RecordIndex, RecordsError};
 use actrader::audit::verify::{Note, NoteKind};
 use actrader::audit::{self, perms};
 use actrader::cli::{self, Cli, Command};
@@ -82,11 +83,108 @@ fn run(cli: Cli) -> Result<(), AppError> {
             risk(&paths, &store, &args.id, args.json)
         }
         Command::Verify(args) => verify(&args.id, args.json),
+        Command::Dashboard(args) => {
+            // Validate first (exit 2): nothing is resolved, read or bound for a bad argument.
+            let (id, port) = args.validate()?;
+            let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    AppError::runtime(
+                        format!("cannot start the async runtime: {e}"),
+                        "nothing is served",
+                        "check system resource limits and try again",
+                    )
+                })?;
+            runtime.block_on(reopen_dashboard(paths, id, port.map(u16::from)))
+        }
         Command::Trades(args) => trades(&args.instance, args.json),
         Command::Record {
             command: cli::RecordCommand::Show(args),
         } => record_show(&args.instance, args.record_id.as_deref(), args.json),
     }
+}
+
+/// `dashboard`: serve a non-running Instance's stored records read-only until SIGINT/SIGTERM
+/// (contracts/cli.md). No exchange adapter, gateway, news client or execution task exists in this
+/// process, and nothing under the data directory is written, locked or created.
+async fn reopen_dashboard(
+    paths: Paths,
+    id: actrader::ids::InstanceId,
+    port: Option<u16>,
+) -> Result<(), AppError> {
+    use actrader::dashboard::guard::{Guard, OsSecretSource, SessionSecret};
+    use actrader::dashboard::source::{self, Liveness};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    if !paths.record_file(&id).is_file() {
+        return Err(AppError::not_found(
+            format!("no Instance \"{id}\""),
+            "nothing read",
+            "run `actrader list`",
+        ));
+    }
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (record, liveness) = Store::new(paths.clone(), Arc::clone(&clock)).peek(&id)?;
+    if liveness == Liveness::Alive {
+        let address = record
+            .dashboard_address
+            .as_deref()
+            .unwrap_or("not published yet");
+        return Err(AppError::runtime(
+            format!("Instance {id} is running; its dashboard is {address}"),
+            "nothing was started",
+            format!("open {address}"),
+        ));
+    }
+    let source = source::stored(record, liveness, paths.records_dir(&id), clock.now())?;
+    let listen_failed = |port: u16, e: std::io::Error| {
+        AppError::runtime(
+            format!("cannot listen on 127.0.0.1:{port}: {e}"),
+            "nothing is served",
+            "choose another --port, or omit it to use a free port",
+        )
+    };
+    let wanted = port.unwrap_or(0);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", wanted))
+        .await
+        .map_err(|e| listen_failed(wanted, e))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|e| listen_failed(wanted, e))?;
+    let signals = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    );
+    let (mut int, mut term) = match signals {
+        (Ok(int), Ok(term)) => (int, term),
+        (Err(e), _) | (_, Err(e)) => {
+            return Err(AppError::runtime(
+                format!("cannot listen for interrupt signals: {e}"),
+                "nothing is served",
+                "check system resource limits and try again",
+            ));
+        }
+    };
+    let guard = Guard::new(bound.port(), SessionSecret::generate(&OsSecretSource));
+    let app = actrader::dashboard::router(source, guard);
+    print_stdout(&format!("http://127.0.0.1:{}/\n", bound.port()));
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = term.recv() => {}
+            }
+        })
+        .await
+        .map_err(|e| {
+            AppError::runtime(
+                format!("the dashboard stopped serving: {e}"),
+                "nothing was changed",
+                "run `actrader dashboard` again",
+            )
+        })
 }
 
 /// `record show`: read-only, no writer lock, any lifecycle state (contracts/cli.md).
@@ -116,43 +214,18 @@ fn record_show(instance: &str, record_id: Option<&str>, json: bool) -> Result<()
             "wait for a candle to close, or check the id with `actrader record show` on the latest",
         )
     };
-    let bytes = match std::fs::read(&trail) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(none_yet()),
-        Err(e) => {
-            return Err(AppError::runtime(
-                format!("cannot read {}: {e}", trail.display()),
+    let loaded = RecordIndex::build(&trail)
+        .and_then(|index| index.load(wanted.as_ref()))
+        .map_err(|e| match e {
+            RecordsError::Unreadable { path, cause } => AppError::runtime(
+                format!("cannot read {}: {cause}", path.display()),
                 "nothing was changed",
                 "check the file and that you own the state directory",
-            ));
-        }
-    };
-    let mut found = None;
-    let mut execution = Vec::new();
-    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let Ok(envelope) = audit::formats::decode_envelope(line) else {
-            continue;
-        };
-        if envelope.kind == audit::envelope::EntryKind::Execution {
-            if let Ok(entry) = audit::formats::decode_execution(&envelope) {
-                execution.push(entry);
-            }
-            continue;
-        }
-        if envelope.kind != audit::envelope::EntryKind::Decision {
-            continue;
-        }
-        let Ok(record) = audit::formats::decode_decision_v4(&envelope) else {
-            continue;
-        };
-        let wanted_here = wanted.is_none_or(|w| w == record.base.base.record_id);
-        if wanted_here && (wanted.is_none() || found.is_none()) {
-            found = Some((envelope.seq, envelope.v, record));
-        }
-    }
-    let (seq, format, record) = found.ok_or_else(none_yet)?;
-    let cycle_id = *record.base.base.record_id.as_uuid();
-    execution.retain(|entry| entry.cycle_id == Some(cycle_id));
+            ),
+            _ => none_yet(),
+        })?;
+    let (seq, format, record, execution) =
+        (loaded.seq, loaded.format, loaded.record, loaded.execution);
     let text = if json {
         output::record_show_json(&id.to_string(), seq, format, &record.base)
     } else {

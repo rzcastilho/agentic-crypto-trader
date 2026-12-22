@@ -93,7 +93,10 @@ fn page_shows_instance_fields_and_security_headers() {
             .contains("<title>actrader — BTC/USDT 1h (Running)</title>")
     );
 
-    assert_eq!(request(s.address, "POST", "/").status, 405);
+    // A state-changing request without the dashboard's own Origin is refused by the guard
+    // (007 FR-028) before routing; 405 for guard-passing methods is covered in
+    // dashboard_http_base.
+    assert_eq!(request(s.address, "POST", "/").status, 403);
     assert_eq!(s.get("/elsewhere").status, 404);
     let head = request(s.address, "HEAD", "/");
     assert_eq!(head.status, 200);

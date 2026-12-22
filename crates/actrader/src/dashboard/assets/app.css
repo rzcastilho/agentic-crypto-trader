@@ -1,0 +1,92 @@
+/* actrader dashboard styles. Status is never colour alone: every state also has text. */
+:root { color-scheme: light dark; --ok: #1a7f37; --bad: #b3261e; --line: #8884; --focus: #0b57d0; }
+body { font-family: system-ui, sans-serif; margin: 1.5rem auto; max-width: 64rem; padding: 0 1rem; line-height: 1.4; }
+h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+h2 { font-size: 1.05rem; margin: 0 0 .5rem; }
+section, header { margin: 0 0 1.25rem; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: .4rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .25rem .6rem; border-bottom: 1px solid var(--line); }
+th[scope="row"] { font-weight: 600; width: 14rem; }
+.simulated { font-weight: 700; letter-spacing: .03em; margin: 0 0 .5rem; }
+.simulated::before { content: "\25A0  "; }
+#instance-header.fresh { border-left: .4rem solid var(--ok); }
+#instance-header.stale { border-left: .4rem solid var(--bad); }
+#instance-header.stale [data-field="data-state"]::before { content: "\26A0  "; }
+#instance-header.fresh [data-field="data-state"]::before { content: "\2713  "; }
+#disconnected { margin-top: .5rem; padding: .4rem .6rem; border: 1px solid var(--bad); font-weight: 600; }
+#chart svg { width: 100%; height: auto; background: transparent; }
+.candle line { stroke: currentColor; stroke-width: 1; }
+.candle.up rect { fill: var(--ok); stroke: var(--ok); }
+.candle.down rect { fill: var(--bad); stroke: var(--bad); }
+.tick { font-size: 10px; fill: currentColor; opacity: .7; }
+.gap { fill: var(--line); }
+.price-line line { stroke-width: 1; stroke-dasharray: 6 3; stroke: currentColor; }
+.price-line.stop line { stroke: var(--bad); }
+.price-line.target line { stroke: var(--ok); }
+.price-line text { font-size: 10px; fill: currentColor; }
+.marker circle { fill: var(--focus); stroke: #fff; stroke-width: 1.5; }
+.marker[data-kind="exit"] circle { fill: #7a3e00; }
+.marker:focus { outline: none; }
+.marker:focus circle, .marker:hover circle { stroke: var(--focus); stroke-width: 3; r: 7; }
+.chart-gap, .chart-note { font-size: .85rem; margin: .25rem 0 0; }
+.term { border-bottom: 1px dotted currentColor; cursor: help; }
+.term:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+.help { display: none; position: absolute; max-width: 22rem; padding: .4rem .6rem; border: 1px solid var(--line); background: Canvas; font-weight: 400; }
+.term:hover + .help, .term:focus + .help { display: block; }
+.skeleton { padding: 1rem; border: 1px dashed var(--line); font-style: italic; }
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton { background: linear-gradient(90deg, transparent, var(--line), transparent) 0 0 / 200% 100%; animation: shimmer 1.6s linear infinite; }
+}
+@keyframes shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .skeleton { animation: none; } }
+.paging a { margin-left: .75rem; }
+
+/* Decision Record page: one cycle told in order. */
+#decision-record { max-width: 60rem; }
+#decision-record section { margin: 1.5rem 0; padding-top: .5rem; border-top: 1px solid currentColor; }
+#decision-record h2 { margin: 0 0 .5rem; }
+#decision-record .agent { margin: 1rem 0; padding-left: .75rem; border-left: .25rem solid currentColor; }
+/* Agent text is data, never markup: keep its line breaks and wrap long lines. */
+.agent-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0; }
+.truncated, .no-output, .discrepancy { font-style: italic; }
+/* PASS / FAILED are words first; the border is only a second cue. */
+#policy tr[data-result="fail"] { border-left: .4rem solid currentColor; font-weight: bold; }
+#policy tr[data-result="fail"] .result::before { content: "✗ "; }
+#policy tr[data-result="pass"] .result::before { content: "✓ "; }
+#policy td, #policy th { vertical-align: top; }
+tr.highlight, p.highlight { outline: .15rem solid currentColor; outline-offset: .1rem; background: Mark; color: MarkText; }
+.warning { border: .15rem solid currentColor; padding: .25rem .5rem; }
+
+/* Halt banners and the risk panel: every state is also a word. */
+#halts[hidden] { display: none; }
+#halts { border: .2rem solid var(--bad); }
+#halts .halt { margin: .25rem 0; }
+#halts .halt strong::before { content: "\26A0  "; }
+#risk .bar { width: 8rem; height: .7rem; }
+#risk .status.close::before { content: "\25B2  "; }
+#risk .status.tripped { font-weight: 700; }
+#risk .status.tripped::before { content: "\2717  "; }
+#risk .status.inside::before { content: "\2713  "; }
+#risk .status.unmeasured { font-style: italic; }
+#risk tr[data-status="tripped"] { border-left: .4rem solid var(--bad); }
+/* Activity feed. */
+#activity ol { list-style: none; margin: .5rem 0 0; padding: 0; max-height: 18rem; overflow-y: auto; }
+#activity li { padding: .15rem 0; border-bottom: 1px solid var(--line); }
+#activity time { opacity: .7; margin-right: .25rem; }
+#activity button:disabled { opacity: .5; }
+#activity button:focus, #activity a:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* First cycle, notes and warnings: each is a sentence first, a border second. */
+#first-cycle, #no-action-note, #final-state { border-left: .4rem solid var(--focus); }
+#integrity-warning { margin: 0 0 1rem; padding: .5rem .75rem; border: .2rem solid var(--bad); font-weight: 700; }
+#integrity-warning::before { content: "\26A0  "; }
+#final-state[hidden], #first-cycle[hidden] { display: none; }
+/* Disconnected or stopped: the banner says so; figures say they are the last known; controls
+   are off. Links stay usable. */
+#disconnected { border-width: .2rem; }
+#disconnected::before { content: "\26A0  "; }
+html[data-last-known] [data-field]::after { content: " (last known)"; font-style: italic; opacity: .7; }
+html[data-last-known] #instance-header [data-field="state"]::after,
+html[data-last-known] [data-field="simulated"]::after { content: ""; }
+html[data-last-known] .marker { pointer-events: none; }
+button:disabled, button[disabled] { opacity: .5; cursor: not-allowed; text-decoration: line-through; }

@@ -13,6 +13,7 @@ pub mod paper_account_file;
 pub mod perms;
 pub mod policy_inputs;
 pub mod record;
+pub mod records;
 pub mod retention;
 pub mod risk_state_file;
 pub mod summary;
