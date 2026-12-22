@@ -1,0 +1,336 @@
+//! Command-line definitions (contracts/cli.md). Values are plain strings so the domain parsers
+//! produce the contract error messages. No option accepts a credential (FR-010).
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::config::resolve::{
+    Layer, NOT_STARTED, RawSettings, consistency_errors, load_layers, parse_or_collect, resolve,
+    value_errors,
+};
+use crate::config::{ResolvedConfig, Source};
+use crate::domain::interval::Interval;
+use crate::domain::pair::Pair;
+use crate::error::{AppError, ValueError};
+use crate::ids::InstanceId;
+use crate::paths::Paths;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "actrader",
+    version,
+    about = "Agentic crypto trader (paper mode only)"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Start a paper Instance in the foreground and serve its dashboard
+    Start(StartArgs),
+    /// List every Instance with its state and dashboard address
+    List(ListArgs),
+    /// Show one Instance: state, times, and every setting with its source
+    Status(StatusArgs),
+    /// Stop a running Instance; stopping one that has ended is not an error
+    Stop(StopArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Print one JSON document instead of a table
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StopArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+}
+
+/// Parse an Instance identifier given on the command line (malformed → exit 2).
+pub fn parse_id(text: &str) -> Result<InstanceId, AppError> {
+    text.parse()
+        .map_err(|e: ValueError| AppError::invalid(e.problem, "nothing was changed", e.fix))
+}
+
+#[derive(Debug, Args)]
+pub struct StartArgs {
+    /// Trading pair as BASE/QUOTE, e.g. BTC/USDT
+    pub pair: String,
+    /// Candle interval: 5m, 15m, 30m, 1h, 4h, 1d
+    pub interval: String,
+    /// Mode (only paper is available in this version)
+    #[arg(long)]
+    pub mode: Option<String>,
+    /// Exchange (binance)
+    #[arg(long)]
+    pub exchange: Option<String>,
+    /// Allocation in quote-asset units, e.g. 1000
+    #[arg(long, allow_hyphen_values = true)]
+    pub allocation: Option<String>,
+    /// Dashboard port, 1024-65535 (default: OS-assigned)
+    #[arg(long, allow_hyphen_values = true)]
+    pub port: Option<String>,
+    /// Risk limit override as KEY=VALUE; repeatable
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub limit: Vec<String>,
+    /// Name of a profile in the account's `profiles` directory, layered over `config.toml`
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
+}
+
+/// Map a clap parse failure to the three-part error shape (exit 2). Only option names and fixed
+/// text are shown: a mistyped option may carry a credential as its value or as the next word, so
+/// no argument value is echoed (FR-010).
+pub fn usage_error(err: &clap::Error) -> AppError {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    let offending = match err.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(arg)) => Some(arg.as_str()),
+        _ => None,
+    };
+    let what = match (err.kind(), offending) {
+        (ErrorKind::UnknownArgument, Some(arg)) if arg.starts_with('-') => {
+            let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+            format!("unknown option \"{name}\"")
+        }
+        (ErrorKind::UnknownArgument, _) => "unexpected extra argument".to_owned(),
+        (ErrorKind::InvalidSubcommand, _) => "unknown command".to_owned(),
+        (ErrorKind::MissingRequiredArgument, _) => match err.get(ContextKind::InvalidArg) {
+            Some(ContextValue::Strings(names)) => {
+                format!("missing required argument {}", names.join(" "))
+            }
+            _ => "missing required argument".to_owned(),
+        },
+        (ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand, _) => "no command given".to_owned(),
+        _ => {
+            let text = err.to_string();
+            let first = text.lines().next().unwrap_or_default();
+            first.strip_prefix("error: ").unwrap_or(first).to_owned()
+        }
+    };
+    AppError::invalid(
+        what,
+        NOT_STARTED,
+        "run `actrader --help` or `actrader start --help` to see the accepted arguments",
+    )
+}
+
+impl StartArgs {
+    /// Defaults, then `config.toml`, then the profile, then the command line, validated as a
+    /// whole: every problem found is reported, and nothing is created before they are all clear.
+    pub fn resolve(&self, paths: &Paths) -> Result<ResolvedConfig, AppError> {
+        let (layers, errors) = load_layers(paths, self.profile.as_deref());
+        self.resolve_over(layers, errors)
+    }
+
+    /// The command line alone on top of the built-in defaults, with no files consulted.
+    pub fn resolve_command_line(&self) -> Result<ResolvedConfig, AppError> {
+        self.resolve_over(Vec::new(), Vec::new())
+    }
+
+    fn resolve_over(
+        &self,
+        mut layers: Vec<Layer>,
+        mut errors: Vec<AppError>,
+    ) -> Result<ResolvedConfig, AppError> {
+        let source = Source::CommandLine;
+        let pair = parse_or_collect::<Pair>("pair", &self.pair, &source, &mut errors);
+        let interval =
+            parse_or_collect::<Interval>("interval", &self.interval, &source, &mut errors);
+        let raw = RawSettings {
+            mode: self.mode.clone(),
+            exchange: self.exchange.clone(),
+            allocation: self.allocation.clone(),
+            port: self.port.clone(),
+            limits: self.limit.clone(),
+        };
+        let (layer, layer_errors) = raw.parse(&source);
+        errors.extend(layer_errors);
+        // Positionals that failed to parse are stood in for, so the remaining values are still
+        // checked and every problem is reported together; the interval rule needs a real one.
+        let consistent = interval.is_some();
+        layers.push(Layer::new(source, layer));
+        let config = resolve(
+            pair.unwrap_or_else(|| "BTC/USDT".parse().expect("placeholder pair")),
+            interval.unwrap_or(Interval::H1),
+            &layers,
+        );
+        errors.extend(value_errors(&config));
+        if consistent {
+            errors.extend(consistency_errors(&config));
+        }
+        AppError::combine(errors).map(|()| config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(pair: &str, interval: &str) -> StartArgs {
+        StartArgs {
+            pair: pair.to_owned(),
+            interval: interval.to_owned(),
+            mode: None,
+            exchange: None,
+            allocation: None,
+            port: None,
+            limit: Vec::new(),
+            profile: None,
+        }
+    }
+
+    #[test]
+    fn positionals_only_gives_defaults() {
+        let c = args("BTC/USDT", "1h").resolve_command_line().unwrap();
+        assert_eq!(c.pair.value.to_string(), "BTC/USDT");
+        assert_eq!(c.allocation.source, Source::Default);
+    }
+
+    #[test]
+    fn options_are_stamped_as_command_line() {
+        let mut a = args("ETH/USDT", "15m");
+        a.allocation = Some("250.5".into());
+        a.port = Some("5050".into());
+        a.mode = Some("paper".into());
+        let c = a.resolve_command_line().unwrap();
+        assert_eq!(c.allocation.source, Source::CommandLine);
+        assert_eq!(c.port.unwrap().value.get(), 5050);
+        assert_eq!(c.mode.source, Source::CommandLine);
+    }
+
+    #[test]
+    fn bad_values_exit_2_and_name_the_setting() {
+        let err = args("BTC/USDT", "2m").resolve_command_line().unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.render()
+                .contains("setting: interval (from command line)")
+        );
+        let mut a = args("BTC/USDT", "1h");
+        a.mode = Some("live".into());
+        assert_eq!(a.resolve_command_line().unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn several_bad_values_are_all_reported() {
+        let mut a = args("BTCUSDT", "2m");
+        a.mode = Some("live".into());
+        a.allocation = Some("0".into());
+        a.port = Some("80".into());
+        a.limit = vec!["risk_per_trade=3%".into(), "bogus=1".into()];
+        let err = a.resolve_command_line().unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        let text = err.render();
+        for setting in ["pair", "interval", "allocation", "port", "risk per trade"] {
+            assert!(
+                text.contains(&format!("setting: {setting} (from command line)")),
+                "{text}"
+            );
+        }
+        assert!(text.contains("bogus"), "{text}");
+        assert!(text.contains("only paper mode"), "{text}");
+    }
+
+    #[test]
+    fn limit_options_are_stamped_as_command_line() {
+        let mut a = args("BTC/USDT", "1h");
+        a.limit = vec!["risk_per_trade=0.5%".into(), "entries_per_day=6".into()];
+        let c = a.resolve_command_line().unwrap();
+        let risk = c.limit(crate::config::limits::LimitKey::RiskPerTrade);
+        assert_eq!(risk.value.to_string(), "0.5");
+        assert_eq!(risk.source, Source::CommandLine);
+    }
+
+    #[test]
+    fn approval_expiry_longer_than_interval_is_refused() {
+        let mut a = args("BTC/USDT", "15m");
+        a.limit = vec!["approval_expiry=20m".into()];
+        let text = a.resolve_command_line().unwrap_err().render();
+        assert!(
+            text.contains("setting: approval expiry (from command line)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("setting: interval (from command line)"),
+            "{text}"
+        );
+    }
+
+    fn usage(argv: &[&str]) -> AppError {
+        let err = Cli::try_parse_from(argv).unwrap_err();
+        usage_error(&err)
+    }
+
+    #[test]
+    fn usage_errors_use_the_three_part_shape_and_exit_2() {
+        let err = usage(&["actrader", "start", "BTC/USDT"]);
+        assert_eq!(err.exit_code(), 2);
+        let text = err.render();
+        assert!(text.starts_with("error: "), "{text}");
+        assert!(
+            text.contains("\n  done: no Instance was started\n"),
+            "{text}"
+        );
+        assert!(text.contains("\n  fix: "), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    #[test]
+    fn unknown_option_is_named_without_its_value() {
+        let base = ["actrader", "start", "BTC/USDT", "1h"];
+        for extra in [
+            &["--api-key=sk-secret-123"][..],
+            &["--api-key", "sk-secret-123"][..],
+        ] {
+            let argv: Vec<&str> = base.iter().chain(extra).copied().collect();
+            let text = usage(&argv).render();
+            assert!(text.contains("--api-key"), "{text}");
+            assert!(!text.contains("sk-secret-123"), "{text}");
+        }
+    }
+
+    #[test]
+    fn extra_positional_is_not_echoed() {
+        let text = usage(&["actrader", "start", "BTC/USDT", "1h", "sk-secret-123"]).render();
+        assert!(!text.contains("sk-secret-123"), "{text}");
+        assert_eq!(usage(&["actrader", "bogus"]).exit_code(), 2);
+    }
+
+    #[test]
+    fn bad_values_never_echo_a_control_sequence() {
+        let a = args("BTC/USDT", "\u{1b}[31m2m");
+        assert!(
+            !a.resolve_command_line()
+                .unwrap_err()
+                .render()
+                .contains('\u{1b}')
+        );
+    }
+
+    #[test]
+    fn clap_has_no_credential_option() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let start = cmd.find_subcommand("start").unwrap();
+        for arg in start.get_arguments() {
+            let id = arg.get_id().as_str();
+            for banned in ["key", "secret", "token", "password", "credential"] {
+                assert!(!id.contains(banned), "{id}");
+            }
+        }
+    }
+}

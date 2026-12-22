@@ -1,0 +1,251 @@
+//! Per-user locations and owner-only file helpers (research R8, FR-015).
+//!
+//! `ACTRADER_HOME=<h>` puts configuration in `<h>/config` and state in `<h>/state`; otherwise the
+//! platform locations from `directories` are used. Permissions use std `*Ext` traits only.
+
+use std::ffi::OsString;
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+
+use crate::error::AppError;
+use crate::ids::InstanceId;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    config_dir: PathBuf,
+    state_dir: PathBuf,
+}
+
+impl Paths {
+    pub fn from_home(home: &Path) -> Self {
+        Self {
+            config_dir: home.join("config"),
+            state_dir: home.join("state"),
+        }
+    }
+
+    /// `home_override` is the value of `ACTRADER_HOME`, when set. An empty value counts as unset.
+    pub fn resolve(home_override: Option<OsString>) -> Result<Self, AppError> {
+        if let Some(home) = home_override.filter(|h| !h.is_empty()) {
+            return Ok(Self::from_home(Path::new(&home)));
+        }
+        let dirs = ProjectDirs::from("", "", "actrader").ok_or_else(|| {
+            AppError::runtime(
+                "cannot determine the per-user configuration and state locations",
+                "nothing was read or written",
+                "set ACTRADER_HOME to a directory you own",
+            )
+        })?;
+        Ok(Self {
+            config_dir: dirs.config_dir().to_path_buf(),
+            state_dir: dirs.data_local_dir().to_path_buf(),
+        })
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn profiles_dir(&self) -> PathBuf {
+        self.config_dir.join("profiles")
+    }
+
+    pub fn profile_file(&self, name: &str) -> PathBuf {
+        self.profiles_dir().join(format!("{name}.toml"))
+    }
+
+    pub fn instances_dir(&self) -> PathBuf {
+        self.state_dir.join("instances")
+    }
+
+    pub fn record_file(&self, id: &InstanceId) -> PathBuf {
+        self.instances_dir().join(format!("{id}.json"))
+    }
+
+    pub fn lock_file(&self, id: &InstanceId) -> PathBuf {
+        self.instances_dir().join(format!("{id}.lock"))
+    }
+
+    pub fn stop_file(&self, id: &InstanceId) -> PathBuf {
+        self.instances_dir().join(format!("{id}.stop"))
+    }
+}
+
+/// Create `path` and any missing parents with mode 0700; tighten `path` itself if it existed.
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    tighten_permissions(path)
+}
+
+/// Create a new file with mode 0600; fails with `AlreadyExists` rather than overwriting.
+pub fn create_new_private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Replace `path` with `contents` atomically (temporary file in the same directory, then rename).
+/// The result is owner-only.
+pub fn write_private_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let _ = std::fs::remove_file(&tmp);
+    let result = (|| {
+        let mut file = create_new_private_file(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
+    tighten_permissions(path)
+}
+
+/// Clear group and other permission bits, keeping the owner bits.
+pub fn tighten_permissions(path: &Path) -> io::Result<()> {
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(path, Permissions::from_mode(mode & !0o077))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode_of(p: &std::path::Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn actrader_home_splits_config_and_state() {
+        let p = Paths::from_home("/h".as_ref());
+        assert_eq!(p.config_dir(), std::path::Path::new("/h/config"));
+        assert_eq!(p.state_dir(), std::path::Path::new("/h/state"));
+    }
+
+    #[test]
+    fn accessors_follow_the_documented_layout() {
+        let p = Paths::from_home("/h".as_ref());
+        let id: InstanceId = "0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a".parse().unwrap();
+        assert_eq!(
+            p.config_file(),
+            std::path::Path::new("/h/config/config.toml")
+        );
+        assert_eq!(
+            p.profile_file("fast"),
+            std::path::Path::new("/h/config/profiles/fast.toml")
+        );
+        assert_eq!(
+            p.instances_dir(),
+            std::path::Path::new("/h/state/instances")
+        );
+        assert_eq!(
+            p.record_file(&id),
+            std::path::Path::new("/h/state/instances/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a.json")
+        );
+        assert_eq!(
+            p.lock_file(&id),
+            std::path::Path::new("/h/state/instances/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a.lock")
+        );
+        assert_eq!(
+            p.stop_file(&id),
+            std::path::Path::new("/h/state/instances/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a.stop")
+        );
+    }
+
+    #[test]
+    fn override_wins_and_empty_override_is_ignored() {
+        let p = Paths::resolve(Some("/custom".into())).unwrap();
+        assert_eq!(p.config_dir(), std::path::Path::new("/custom/config"));
+        // An empty value falls through to the platform default (or an error when none exists),
+        // never to a relative path.
+        if let Ok(p) = Paths::resolve(Some("".into())) {
+            assert!(p.config_dir().is_absolute());
+        }
+    }
+
+    #[test]
+    fn platform_default_ends_in_actrader_when_home_is_known() {
+        if let Ok(p) = Paths::resolve(None) {
+            assert!(p.config_dir().ends_with("actrader"));
+            assert!(p.state_dir().is_absolute());
+        }
+    }
+
+    #[test]
+    fn creates_nested_directories_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deep = tmp.path().join("a/b/c");
+        create_private_dir_all(&deep).unwrap();
+        for d in [tmp.path().join("a"), tmp.path().join("a/b"), deep] {
+            assert_eq!(mode_of(&d), 0o700, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn tightens_existing_directory_group_and_other_bits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("loose");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir_all(&d).unwrap();
+        assert_eq!(mode_of(&d), 0o700);
+    }
+
+    #[test]
+    fn create_new_file_is_owner_only_and_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("x.lock");
+        drop(create_new_private_file(&f).unwrap());
+        assert_eq!(mode_of(&f), 0o600);
+        let err = create_new_private_file(&f).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_with_owner_only_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("rec.json");
+        write_private_file_atomic(&f, b"one").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).unwrap();
+        write_private_file_atomic(&f, b"two").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two");
+        assert_eq!(mode_of(&f), 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
+        assert_eq!(leftovers.len(), 1, "temp file left behind");
+    }
+
+    #[test]
+    fn tighten_permissions_clears_group_and_other_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("f");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o664)).unwrap();
+        tighten_permissions(&f).unwrap();
+        assert_eq!(mode_of(&f), 0o600);
+    }
+}

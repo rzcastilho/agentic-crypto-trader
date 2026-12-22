@@ -1,0 +1,926 @@
+//! Instance record I/O (data-model.md §4, research R12–R14). The write path (`OwnedInstance`)
+//! reserves the id, holds the lifecycle lock, writes the record atomically, and persists validated
+//! transitions. The read path (`Store`) lists and reads records from any process, detects crashed
+//! owners through the lock, and requests and awaits stops.
+
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::clock::{Clock, format_rfc3339};
+use crate::config::{Allocation, ResolvedConfig, SettingView};
+use crate::domain::interval::Interval;
+use crate::domain::mode::{Exchange, Mode};
+use crate::domain::pair::Pair;
+use crate::domain::state::InstanceState;
+use crate::error::AppError;
+use crate::ids::{IdGenerator, InstanceId};
+use crate::paths::{self, Paths};
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Reason recorded when a dead owner is detected (data-model.md §5).
+pub const CRASH_REASON: &str = "process exited without a clean stop";
+
+/// How long `stop` waits for the owner to confirm (research R14).
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a pending stop re-reads the record (research R14).
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// How many times a colliding id is regenerated before giving up.
+const ID_ATTEMPTS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transition {
+    pub from: Option<InstanceState>,
+    pub to: InstanceState,
+    pub reason: String,
+    pub at: String,
+}
+
+/// The persisted Instance record (`<state>/instances/<id>.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub schema_version: u32,
+    pub id: InstanceId,
+    pub exchange: Exchange,
+    pub pair: Pair,
+    pub interval: Interval,
+    pub mode: Mode,
+    pub allocation: Allocation,
+    pub settings: Vec<SettingView>,
+    pub state: InstanceState,
+    pub state_reason: String,
+    pub state_changed_at: String,
+    pub transitions: Vec<Transition>,
+    pub dashboard_address: Option<String>,
+    pub pid: u32,
+    pub started_at: String,
+    pub stopped_at: Option<String>,
+}
+
+/// The record shared between the lifecycle code (writer) and the dashboard (reader).
+pub type SharedRecord = Arc<RwLock<Record>>;
+
+fn storage_error(action: &str, path: &Path, cause: &io::Error) -> AppError {
+    let place = path.parent().unwrap_or(path);
+    AppError::runtime(
+        format!("cannot {action} {}: {cause}", path.display()),
+        "no Instance was started",
+        format!(
+            "make sure {} exists and is writable by you, or set ACTRADER_HOME to a directory you own",
+            place.display()
+        ),
+    )
+}
+
+/// An Instance record owned by this process: holds the exclusive lifecycle lock until dropped.
+pub struct OwnedInstance {
+    shared: SharedRecord,
+    record_path: PathBuf,
+    stop_path: PathBuf,
+    clock: Arc<dyn Clock>,
+    /// Held for the process lifetime; the OS releases it on any exit (research R13).
+    _lock: File,
+}
+
+impl std::fmt::Debug for OwnedInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedInstance")
+            .field("record_path", &self.record_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwnedInstance {
+    /// Reserve a fresh id, take its lock, and write the Starting record.
+    pub fn create(
+        paths: &Paths,
+        clock: Arc<dyn Clock>,
+        ids: &dyn IdGenerator,
+        config: &ResolvedConfig,
+        dashboard_address: Option<String>,
+    ) -> Result<Self, AppError> {
+        let dir = paths.instances_dir();
+        paths::create_private_dir_all(&dir).map_err(|e| storage_error("create", &dir, &e))?;
+
+        let (id, lock) = reserve(paths, ids)?;
+        let now = format_rfc3339(clock.now());
+        let record = Record {
+            schema_version: SCHEMA_VERSION,
+            id,
+            exchange: config.exchange.value,
+            pair: config.pair.value.clone(),
+            interval: config.interval.value,
+            mode: config.mode.value,
+            allocation: config.allocation.value,
+            settings: config.settings(),
+            state: InstanceState::Starting,
+            state_reason: "starting".to_owned(),
+            state_changed_at: now.clone(),
+            transitions: vec![Transition {
+                from: None,
+                to: InstanceState::Starting,
+                reason: "starting".to_owned(),
+                at: now.clone(),
+            }],
+            dashboard_address,
+            pid: std::process::id(),
+            started_at: now,
+            stopped_at: None,
+        };
+        let record_path = paths.record_file(&id);
+        if let Err(e) = write_record(&record_path, &record) {
+            let _ = std::fs::remove_file(paths.lock_file(&id));
+            return Err(storage_error("write", &record_path, &e));
+        }
+        Ok(Self {
+            shared: Arc::new(RwLock::new(record)),
+            record_path,
+            stop_path: paths.stop_file(&id),
+            clock,
+            _lock: lock,
+        })
+    }
+
+    pub fn shared(&self) -> SharedRecord {
+        Arc::clone(&self.shared)
+    }
+
+    pub fn snapshot(&self) -> Record {
+        self.shared.read().expect("record lock poisoned").clone()
+    }
+
+    /// Validate, append, and atomically persist a transition; only then publish it to readers.
+    pub fn persist_transition(&self, to: InstanceState, reason: &str) -> Result<(), AppError> {
+        let mut next = self.snapshot();
+        if !next.state.can_transition_to(to) {
+            return Err(AppError::runtime(
+                format!("illegal state transition {} -> {to}", next.state),
+                "the record was not changed",
+                "this is a bug; please report it",
+            ));
+        }
+        apply_transition(&mut next, to, reason, format_rfc3339(self.clock.now()));
+        write_record(&self.record_path, &next)
+            .map_err(|e| storage_error("write", &self.record_path, &e))?;
+        *self.shared.write().expect("record lock poisoned") = next;
+        Ok(())
+    }
+
+    /// Whether an Operator has asked this Instance to stop (`<id>.stop` exists).
+    pub fn stop_requested(&self) -> bool {
+        self.stop_path.exists()
+    }
+
+    /// Remove the stop marker once the request has been honoured.
+    pub fn clear_stop_request(&self) {
+        let _ = std::fs::remove_file(&self.stop_path);
+    }
+}
+
+/// Append a transition to `record` and update every field it drives.
+fn apply_transition(record: &mut Record, to: InstanceState, reason: &str, now: String) {
+    record.transitions.push(Transition {
+        from: Some(record.state),
+        to,
+        reason: reason.to_owned(),
+        at: now.clone(),
+    });
+    record.state = to;
+    record.state_reason = reason.to_owned();
+    record.state_changed_at = now.clone();
+    if to.is_terminal() {
+        record.stopped_at = Some(now);
+    }
+    if !matches!(
+        to,
+        InstanceState::Starting | InstanceState::Running | InstanceState::Stopping
+    ) {
+        record.dashboard_address = None;
+    }
+}
+
+/// Reserve an unused id by creating its lock file exclusively, then lock it.
+fn reserve(paths: &Paths, ids: &dyn IdGenerator) -> Result<(InstanceId, File), AppError> {
+    for _ in 0..ID_ATTEMPTS {
+        let id = ids.next_id();
+        let path = paths.lock_file(&id);
+        match paths::create_new_private_file(&path) {
+            Ok(file) => {
+                file.try_lock()
+                    .map_err(|e| storage_error("lock", &path, &io::Error::other(e.to_string())))?;
+                return Ok((id, file));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(storage_error("create", &path, &e)),
+        }
+    }
+    Err(AppError::runtime(
+        "could not reserve a unique Instance id",
+        "no Instance was started",
+        "retry; if it persists, remove stale files from the instances directory",
+    ))
+}
+
+fn write_record(path: &Path, record: &Record) -> io::Result<()> {
+    let mut json = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
+    json.push(b'\n');
+    paths::write_private_file_atomic(path, &json)
+}
+
+/// Read one record file, refusing a `schema_version` newer than this build understands.
+pub fn read_record(path: &Path) -> io::Result<Record> {
+    let bytes = std::fs::read(path)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if let Some(version) = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        && version > u64::from(SCHEMA_VERSION)
+    {
+        return Err(io::Error::other(format!(
+            "schema_version {version} is newer than this actrader supports ({SCHEMA_VERSION}); \
+             upgrade actrader to read it"
+        )));
+    }
+    serde_json::from_value(value).map_err(io::Error::other)
+}
+
+/// A record file that could not be read, reported without failing the whole listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// Newest `started_at` first.
+    pub records: Vec<Record>,
+    pub errors: Vec<RecordError>,
+}
+
+/// What `stop` found and did (contracts/cli.md "stop" table).
+#[derive(Debug)]
+pub enum StopOutcome {
+    /// The owner confirmed the stop.
+    Stopped(Record),
+    /// The record was already Stopped.
+    AlreadyStopped(Record),
+    /// The Instance is Failed (or just found dead); nothing was running.
+    NotRunning(Record),
+}
+
+fn read_error(action: &str, path: &Path, cause: &dyn std::fmt::Display) -> AppError {
+    AppError::runtime(
+        format!("cannot {action} {}: {cause}", path.display()),
+        "nothing was changed",
+        "check the file and that you own the state directory, or set ACTRADER_HOME",
+    )
+}
+
+/// Open the lifecycle lock file, creating it when absent (an absent lock means a dead owner).
+fn open_lock(path: &Path) -> io::Result<File> {
+    match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match paths::create_new_private_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => File::open(path),
+                other => other,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Reads every Instance record on disk; works from any process (research R12–R14).
+pub struct Store {
+    paths: Paths,
+    clock: Arc<dyn Clock>,
+}
+
+impl Store {
+    pub fn new(paths: Paths, clock: Arc<dyn Clock>) -> Self {
+        Self { paths, clock }
+    }
+
+    /// Every readable record, newest first, after crash detection; unreadable ones are collected.
+    pub fn list(&self) -> Result<Listing, AppError> {
+        let dir = self.paths.instances_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Listing::default()),
+            Err(e) => return Err(read_error("read", &dir, &e)),
+        };
+        let mut listing = Listing::default();
+        for entry in entries {
+            let path = entry.map_err(|e| read_error("read", &dir, &e))?.path();
+            let is_record = path.extension().is_some_and(|e| e == "json")
+                && !path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            if !is_record {
+                continue;
+            }
+            match read_record(&path).and_then(|r| self.refresh(r)) {
+                Ok(record) => listing.records.push(record),
+                Err(e) => listing.errors.push(RecordError {
+                    path,
+                    message: e.to_string(),
+                }),
+            }
+        }
+        listing
+            .records
+            .sort_by(|a, b| (&b.started_at, b.id).cmp(&(&a.started_at, a.id)));
+        listing.errors.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(listing)
+    }
+
+    /// One record after crash detection. Unknown id → exit 3.
+    pub fn get(&self, id: &InstanceId) -> Result<Record, AppError> {
+        let path = self.paths.record_file(id);
+        let record = match read_record(&path) {
+            Ok(record) => record,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(AppError::not_found(
+                    format!("no Instance with id {id}"),
+                    "nothing was changed",
+                    "run `actrader list` to see the Instances and their ids",
+                ));
+            }
+            Err(e) => return Err(read_error("read", &path, &e)),
+        };
+        self.refresh(record)
+            .map_err(|e| read_error("update", &path, &e))
+    }
+
+    /// Crash detection (research R13): a non-terminal record whose lock can be taken has no
+    /// owner. Re-read under the lock so two detectors append Failed only once.
+    fn refresh(&self, record: Record) -> io::Result<Record> {
+        if record.state.is_terminal() {
+            return Ok(record);
+        }
+        let lock = open_lock(&self.paths.lock_file(&record.id))?;
+        match lock.try_lock() {
+            Ok(()) => {
+                let path = self.paths.record_file(&record.id);
+                let mut current = read_record(&path)?;
+                if !current.state.is_terminal() {
+                    let now = format_rfc3339(self.clock.now());
+                    apply_transition(&mut current, InstanceState::Failed, CRASH_REASON, now);
+                    write_record(&path, &current)?;
+                    let _ = std::fs::remove_file(self.paths.stop_file(&record.id));
+                }
+                Ok(current)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(record),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// Ask a live owner to stop by creating `<id>.stop`. Returns `false` (and writes nothing)
+    /// when the owner is already gone or the Instance already ended.
+    pub fn request_stop(&self, record: &Record) -> Result<bool, AppError> {
+        let path = self.paths.stop_file(&record.id);
+        let live = self
+            .refresh(record.clone())
+            .map_err(|e| read_error("check", &path, &e))?;
+        if live.state.is_terminal() {
+            return Ok(false);
+        }
+        match paths::create_new_private_file(&path) {
+            Ok(mut file) => {
+                let note = format!(
+                    "stop requested by operator at {}\n",
+                    format_rfc3339(self.clock.now())
+                );
+                file.write_all(note.as_bytes())
+                    .map_err(|e| read_error("write", &path, &e))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(read_error("write", &path, &e)),
+        }
+        Ok(true)
+    }
+
+    /// Poll every 100 ms until the Instance is terminal; exit 1 when `timeout` passes first.
+    pub fn await_stopped(&self, id: &InstanceId, timeout: Duration) -> Result<Record, AppError> {
+        let began = Instant::now();
+        loop {
+            let record = self.get(id)?;
+            if record.state.is_terminal() {
+                return Ok(record);
+            }
+            if began.elapsed() >= timeout {
+                return Err(AppError::runtime(
+                    format!(
+                        "Instance {id} did not confirm that it stopped within {} s",
+                        timeout.as_secs_f64().round()
+                    ),
+                    "the stop request is still in place; the Instance may yet stop",
+                    format!("run `actrader status {id}` to see its current state"),
+                ));
+            }
+            std::thread::sleep(STOP_POLL);
+        }
+    }
+
+    /// The whole `stop` command: request, wait, and say what happened.
+    pub fn stop(&self, id: &InstanceId, timeout: Duration) -> Result<StopOutcome, AppError> {
+        let record = self.get(id)?;
+        match record.state {
+            InstanceState::Stopped => return Ok(StopOutcome::AlreadyStopped(record)),
+            InstanceState::Failed => return Ok(StopOutcome::NotRunning(record)),
+            _ => {}
+        }
+        if !self.request_stop(&record)? {
+            return Ok(StopOutcome::NotRunning(self.get(id)?));
+        }
+        let record = self.await_stopped(id, timeout)?;
+        Ok(match record.state {
+            InstanceState::Stopped => StopOutcome::Stopped(record),
+            _ => StopOutcome::NotRunning(record),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::clock::SteppingClock;
+    use crate::ids::SequenceIdGenerator;
+    use time::macros::datetime;
+
+    struct FixedId(InstanceId);
+
+    impl IdGenerator for FixedId {
+        fn next_id(&self) -> InstanceId {
+            self.0
+        }
+    }
+
+    fn clock() -> Arc<dyn Clock> {
+        Arc::new(SteppingClock::new(
+            datetime!(2026-12-20 12:00:00 UTC),
+            time::Duration::seconds(1),
+        ))
+    }
+
+    fn config() -> ResolvedConfig {
+        ResolvedConfig::with_defaults("BTC/USDT".parse().unwrap(), Interval::H1)
+    }
+
+    fn create(paths: &Paths) -> OwnedInstance {
+        OwnedInstance::create(
+            paths,
+            clock(),
+            &SequenceIdGenerator::new(),
+            &config(),
+            Some("http://127.0.0.1:4000/".to_owned()),
+        )
+        .unwrap()
+    }
+
+    fn on_disk(paths: &Paths, inst: &OwnedInstance) -> Record {
+        read_record(&paths.record_file(&inst.snapshot().id)).unwrap()
+    }
+
+    #[test]
+    fn create_writes_starting_record_with_every_field() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.record_file(&inst.snapshot().id)).unwrap())
+                .unwrap();
+        let obj = json.as_object().unwrap();
+        for key in [
+            "schema_version",
+            "id",
+            "exchange",
+            "pair",
+            "interval",
+            "mode",
+            "allocation",
+            "settings",
+            "state",
+            "state_reason",
+            "state_changed_at",
+            "transitions",
+            "dashboard_address",
+            "pid",
+            "started_at",
+            "stopped_at",
+        ] {
+            assert!(obj.contains_key(key), "missing {key}");
+        }
+        assert_eq!(obj.len(), 16, "no extra fields");
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["state"], "Starting");
+        assert_eq!(json["state_reason"], "starting");
+        assert_eq!(json["pair"], "BTC/USDT");
+        assert_eq!(json["interval"], "1h");
+        assert_eq!(json["mode"], "paper");
+        assert_eq!(json["allocation"], "1000");
+        assert_eq!(json["dashboard_address"], "http://127.0.0.1:4000/");
+        assert_eq!(json["stopped_at"], serde_json::Value::Null);
+        assert_eq!(json["pid"], std::process::id());
+        assert_eq!(json["transitions"][0]["from"], serde_json::Value::Null);
+        assert_eq!(json["transitions"][0]["to"], "Starting");
+        let settings = json["settings"].as_array().unwrap();
+        assert_eq!(settings.len(), 19, "six settings and thirteen limits");
+        for s in settings {
+            for k in ["key", "label", "value", "source"] {
+                assert!(s.get(k).is_some(), "setting without {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn second_reservation_of_the_same_id_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let first = create(&paths);
+        let id = first.snapshot().id;
+        let err =
+            OwnedInstance::create(&paths, clock(), &FixedId(id), &config(), None).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(on_disk(&paths, &first).id, id, "first record untouched");
+    }
+
+    #[test]
+    fn lock_is_held_while_owned_and_free_after_drop() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        let lock_path = paths.lock_file(&inst.snapshot().id);
+        let probe = File::open(&lock_path).unwrap();
+        assert!(probe.try_lock().is_err(), "lock must be held");
+        drop(inst);
+        assert!(probe.try_lock().is_ok(), "lock must be released on drop");
+    }
+
+    #[test]
+    fn transitions_update_every_field_and_leave_no_tmp_file() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        let r = on_disk(&paths, &inst);
+        assert_eq!(r.state, InstanceState::Running);
+        assert_eq!(r.state_reason, "startup complete");
+        assert_ne!(r.state_changed_at, r.started_at);
+        assert_eq!(r.transitions.len(), 2);
+        assert_eq!(r.transitions[1].from, Some(InstanceState::Starting));
+        assert!(r.dashboard_address.is_some());
+        assert!(r.stopped_at.is_none());
+
+        inst.persist_transition(InstanceState::Stopping, "stop requested by operator")
+            .unwrap();
+        inst.persist_transition(InstanceState::Stopped, "stopped by operator")
+            .unwrap();
+        let r = on_disk(&paths, &inst);
+        assert_eq!(r.state, InstanceState::Stopped);
+        assert_eq!(r.stopped_at.as_deref(), Some(r.state_changed_at.as_str()));
+        assert!(
+            r.dashboard_address.is_none(),
+            "address cleared when terminal"
+        );
+        assert_eq!(r.transitions.len(), 4);
+
+        let leftovers: Vec<_> = std::fs::read_dir(paths.instances_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn illegal_transition_is_refused_and_record_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        let err = inst
+            .persist_transition(InstanceState::Stopped, "nope")
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(on_disk(&paths, &inst).state, InstanceState::Starting);
+        assert_eq!(inst.snapshot().state, InstanceState::Starting);
+    }
+
+    #[test]
+    fn files_are_owner_only() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        let id = inst.snapshot().id;
+        let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(paths.instances_dir()), 0o700);
+        assert_eq!(mode(paths.record_file(&id)), 0o600);
+        assert_eq!(mode(paths.lock_file(&id)), 0o600);
+    }
+
+    #[test]
+    fn unwritable_state_location_is_a_runtime_error_naming_the_path() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("state"), b"in the way").unwrap();
+        let paths = Paths::from_home(home.path());
+        let err = OwnedInstance::create(
+            &paths,
+            clock(),
+            &SequenceIdGenerator::new(),
+            &config(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let text = err.render();
+        assert!(text.contains(&paths.instances_dir().display().to_string()));
+        assert!(text.contains("fix:"));
+    }
+
+    // ---- read path (US3) ----
+
+    fn store(paths: &Paths) -> Store {
+        Store::new(paths.clone(), clock())
+    }
+
+    fn create_shared(
+        paths: &Paths,
+        clock: &Arc<dyn Clock>,
+        ids: &SequenceIdGenerator,
+    ) -> OwnedInstance {
+        OwnedInstance::create(paths, Arc::clone(clock), ids, &config(), None).unwrap()
+    }
+
+    /// A Running Instance whose process has died: the lock is released, the record is not terminal.
+    fn crashed(paths: &Paths) -> InstanceId {
+        let inst = create(paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        let id = inst.snapshot().id;
+        drop(inst);
+        id
+    }
+
+    #[test]
+    fn list_is_sorted_newest_started_first() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let clk = clock();
+        let ids = SequenceIdGenerator::new();
+        let a = create_shared(&paths, &clk, &ids);
+        let b = create_shared(&paths, &clk, &ids);
+        let c = create_shared(&paths, &clk, &ids);
+        let listing = store(&paths).list().unwrap();
+        assert!(listing.errors.is_empty());
+        let got: Vec<_> = listing.records.iter().map(|r| r.id).collect();
+        let want = [c.snapshot().id, b.snapshot().id, a.snapshot().id];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn list_of_a_missing_state_directory_is_empty() {
+        let home = tempfile::tempdir().unwrap();
+        let listing = store(&Paths::from_home(home.path())).list().unwrap();
+        assert!(listing.records.is_empty() && listing.errors.is_empty());
+    }
+
+    #[test]
+    fn dead_owner_is_recorded_as_failed_once_and_stays_that_way() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let id = crashed(&paths);
+        let store = store(&paths);
+        let listing = store.list().unwrap();
+        let r = &listing.records[0];
+        assert_eq!(r.state, InstanceState::Failed);
+        assert_eq!(r.state_reason, CRASH_REASON);
+        assert!(r.stopped_at.is_some());
+        assert!(r.dashboard_address.is_none());
+        assert_eq!(
+            r.transitions.last().unwrap().from,
+            Some(InstanceState::Running)
+        );
+        let bytes = std::fs::read(paths.record_file(&id)).unwrap();
+        let again = store.get(&id).unwrap();
+        assert_eq!(again.state, InstanceState::Failed);
+        assert_eq!(std::fs::read(paths.record_file(&id)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn live_owner_is_left_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        let id = inst.snapshot().id;
+        let bytes = std::fs::read(paths.record_file(&id)).unwrap();
+        let r = store(&paths).get(&id).unwrap();
+        assert_eq!(r.state, InstanceState::Running);
+        assert_eq!(std::fs::read(paths.record_file(&id)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn two_concurrent_detectors_append_failed_exactly_once() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let id = crashed(&paths);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let (paths, barrier) = (paths.clone(), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    let store = Store::new(paths, clock());
+                    barrier.wait();
+                    store.get(&id).unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let r = read_record(&paths.record_file(&id)).unwrap();
+        let failed = r
+            .transitions
+            .iter()
+            .filter(|t| t.to == InstanceState::Failed)
+            .count();
+        assert_eq!(failed, 1);
+        assert_eq!(r.transitions.len(), 3);
+    }
+
+    #[test]
+    fn missing_lock_file_for_a_live_looking_record_means_dead() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let id = crashed(&paths);
+        std::fs::remove_file(paths.lock_file(&id)).unwrap();
+        let r = store(&paths).get(&id).unwrap();
+        assert_eq!(r.state, InstanceState::Failed);
+        assert_eq!(r.state_reason, CRASH_REASON);
+    }
+
+    #[test]
+    fn terminal_records_are_never_touched() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        for (to, why) in [
+            (InstanceState::Stopping, "stop requested by operator"),
+            (InstanceState::Stopped, "stopped by operator"),
+        ] {
+            inst.persist_transition(to, why).unwrap();
+        }
+        let id = inst.snapshot().id;
+        drop(inst);
+        std::fs::remove_file(paths.lock_file(&id)).unwrap();
+        let bytes = std::fs::read(paths.record_file(&id)).unwrap();
+        let r = store(&paths).get(&id).unwrap();
+        assert_eq!(r.state, InstanceState::Stopped);
+        assert_eq!(std::fs::read(paths.record_file(&id)).unwrap(), bytes);
+        assert!(!paths.lock_file(&id).exists(), "no lock file re-created");
+    }
+
+    #[test]
+    fn newer_schema_version_is_rejected_with_a_clear_message() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        let id = inst.snapshot().id;
+        let path = paths.record_file(&id);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["schema_version"] = 2.into();
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let err = read_record(&path).unwrap_err().to_string();
+        assert!(err.contains("schema_version 2"), "{err}");
+        assert!(err.contains("upgrade"), "{err}");
+        let store = store(&paths);
+        let listing = store.list().unwrap();
+        assert!(listing.records.is_empty());
+        assert_eq!(listing.errors.len(), 1);
+        assert_eq!(listing.errors[0].path, path);
+        assert!(listing.errors[0].message.contains("schema_version 2"));
+        assert_eq!(store.get(&id).unwrap_err().exit_code(), 1);
+    }
+
+    #[test]
+    fn corrupt_record_is_collected_and_does_not_hide_the_others() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        std::fs::write(paths.instances_dir().join("junk.json"), b"{").unwrap();
+        let listing = store(&paths).list().unwrap();
+        assert_eq!(listing.records.len(), 1);
+        assert_eq!(listing.records[0].id, inst.snapshot().id);
+        assert_eq!(listing.errors.len(), 1);
+    }
+
+    #[test]
+    fn unknown_id_is_not_found() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let id = SequenceIdGenerator::new().next_id();
+        let err = store(&paths).get(&id).unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+        assert!(err.render().contains(&id.to_string()));
+    }
+
+    #[test]
+    fn stop_marker_is_created_for_a_live_owner_polled_and_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        let id = inst.snapshot().id;
+        assert!(!inst.stop_requested());
+        let store = store(&paths);
+        assert!(store.request_stop(&inst.snapshot()).unwrap());
+        assert!(inst.stop_requested());
+        let mode = std::fs::metadata(paths.stop_file(&id))
+            .unwrap()
+            .permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        assert!(
+            store.request_stop(&inst.snapshot()).unwrap(),
+            "a second request is not an error"
+        );
+        inst.clear_stop_request();
+        assert!(!inst.stop_requested());
+        assert!(!paths.stop_file(&id).exists());
+    }
+
+    #[test]
+    fn no_stop_marker_is_written_when_the_owner_is_gone() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let id = crashed(&paths);
+        let store = store(&paths);
+        let record = read_record(&paths.record_file(&id)).unwrap();
+        assert!(!store.request_stop(&record).unwrap());
+        assert!(!paths.stop_file(&id).exists());
+        assert_eq!(store.get(&id).unwrap().state, InstanceState::Failed);
+    }
+
+    #[test]
+    fn await_stopped_times_out_when_the_owner_never_confirms() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        let id = inst.snapshot().id;
+        let err = store(&paths)
+            .await_stopped(&id, std::time::Duration::from_millis(250))
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let text = err.render();
+        assert!(text.contains(&format!("actrader status {id}")), "{text}");
+    }
+
+    #[test]
+    fn stop_outcomes_follow_the_contract_table() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let store = store(&paths);
+        let timeout = std::time::Duration::from_millis(250);
+
+        let dead = crashed(&paths);
+        assert!(matches!(
+            store.stop(&dead, timeout).unwrap(),
+            StopOutcome::NotRunning(r) if r.state == InstanceState::Failed
+        ));
+        assert!(matches!(
+            store.stop(&dead, timeout).unwrap(),
+            StopOutcome::NotRunning(_)
+        ));
+
+        let inst = create(&paths);
+        for (to, why) in [
+            (InstanceState::Stopping, "stop requested by operator"),
+            (InstanceState::Stopped, "stopped by operator"),
+        ] {
+            inst.persist_transition(to, why).unwrap();
+        }
+        assert!(matches!(
+            store.stop(&inst.snapshot().id, timeout).unwrap(),
+            StopOutcome::AlreadyStopped(_)
+        ));
+    }
+}
