@@ -69,12 +69,12 @@ Permitted prior outputs:
 ```json
 {
   "model": "claude-sonnet-5-5",
-  "max_tokens": 4096,
-  "system": "<instructions>",
+  "max_tokens": 16000,
+  "system": "<instructions>\n\nAnswer only by calling the `submit_market_analysis` tool, exactly once.",
   "messages": [{"role": "user", "content": "<content JSON text>"}],
   "tools": [{"name": "submit_market_analysis", "description": "Submit your analysis.",
              "input_schema": { /* role schema */ }}],
-  "tool_choice": {"type": "tool", "name": "submit_market_analysis"}
+  "tool_choice": {"type": "auto"}
 }
 ```
 

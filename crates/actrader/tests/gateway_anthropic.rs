@@ -62,13 +62,15 @@ fn the_request_has_the_contract_shape_and_the_key_only_in_its_header() {
         assert_eq!(r.header("content-type"), Some("application/json"));
         let body = r.json();
         assert_eq!(body["model"], "claude-sonnet-5-5");
-        assert_eq!(body["max_tokens"], 4096);
-        assert_eq!(body["system"], "be the analyst");
+        assert_eq!(body["max_tokens"], 16_000);
+        let system = body["system"].as_str().unwrap();
+        assert!(system.starts_with("be the analyst"), "{system}");
+        assert!(system.contains(TOOL), "{system}");
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], request().content);
         assert_eq!(body["tools"][0]["name"], TOOL);
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
-        assert_eq!(body["tool_choice"], json!({"type": "tool", "name": TOOL}));
+        assert_eq!(body["tool_choice"], json!({"type": "auto"}));
         assert!(!r.body.contains(KEY), "the key is in the header only");
     });
 }

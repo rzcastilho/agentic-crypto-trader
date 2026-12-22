@@ -74,9 +74,10 @@ Phase 0 output. Every unknown from the plan's Technical Context is resolved here
 
 - **Decision**: `POST {base}/v1/messages` with headers `x-api-key` (the only place the secret
   is exposed), `anthropic-version: 2023-06-01`, `content-type: application/json`; body
-  `{model, max_tokens: 4096, system, messages:[{role:"user", content}], tools:[{name,
-  description, input_schema}], tool_choice:{type:"tool", name}}`. The response's first
-  `content[]` block of `type:"tool_use"` with the forced name supplies the raw output; none →
+  `{model, max_tokens: 16000, system, messages:[{role:"user", content}], tools:[{name,
+  description, input_schema}], tool_choice:{type:"auto"}}`, with a line appended to `system` asking
+  for that tool. The response's first
+  `content[]` block of `type:"tool_use"` with the requested name supplies the raw output; none →
   `NoToolCall` (a validation failure, never an entry). `usage.input_tokens` /
   `usage.output_tokens` are recorded. Base URL `https://api.anthropic.com`, overridable by
   `ACTRADER_ANTHROPIC_URL` for the hermetic loopback stub (same pattern as
@@ -86,8 +87,9 @@ Phase 0 output. Every unknown from the plan's Technical Context is resolved here
   `ai.tier.market_analyst` etc. Unit prices config `ai.price.<tier>.input_per_mtok` /
   `output_per_mtok` (decimal quote-free USD); absent → "unknown". No `temperature` is sent
   (provider default; no system-controlled randomness).
-- **Rationale**: Operator decision (Clarification Q16); forced tool choice yields schema-shaped
-  JSON; the system still validates it with `deny_unknown_fields` (FR-023).
+- **Rationale**: Operator decision (Clarification Q16); a tool call yields schema-shaped JSON; the
+  system still validates it with `deny_unknown_fields` (FR-023). Forced tool choice was dropped on
+  2026-12-22: the default models answer it with a 400.
 - **Alternatives considered**: JSON-mode prompt with free text parsing (rejected: weaker
   shape guarantee); official SDK crate (none for Rust; third-party crates add surface).
 
