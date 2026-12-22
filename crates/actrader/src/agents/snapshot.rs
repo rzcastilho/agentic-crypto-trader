@@ -12,7 +12,9 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
 use super::roles::{NewsStatus, TrustLevel};
+use crate::audit::record::NoActionReason;
 use crate::clock::format_rfc3339;
+use crate::execution::position::PositionSnapshot;
 use crate::market::driver::CandleClose;
 use crate::news::{NewsError, RawNews, flags};
 
@@ -249,7 +251,59 @@ impl AgentSnapshot {
         self.value.get("evidence_keys").unwrap_or(&Value::Null)
     }
 
-    /// Whether the Instance holds a position (always `none` before execution exists).
+    /// Shows the agents the position the Executor holds and the cash free to enter with, as a
+    /// read-only view (FR-022). Flat leaves `position` as `none`; the figures an agent may cite
+    /// join the evidence index.
+    pub fn show_position(&mut self, snapshot: &PositionSnapshot) {
+        let shown = |value: &Decimal| value.to_string();
+        let mut cited: Vec<(&str, String)> = vec![("cash_free", shown(&snapshot.cash_free))];
+        self.value["cash_free"] = Value::String(shown(&snapshot.cash_free));
+        self.value["position"] = match &snapshot.position {
+            None => Value::String("none".to_owned()),
+            Some(position) => {
+                cited.extend([
+                    ("position.quantity", shown(&position.quantity)),
+                    ("position.average_entry", shown(&position.average_entry)),
+                    ("position.stop_price", shown(&position.stop_price)),
+                    ("position.unrealized", shown(&position.unrealized)),
+                ]);
+                if let Some(target) = &position.target_price {
+                    cited.push(("position.target_price", shown(target)));
+                }
+                json!({
+                    "quantity": shown(&position.quantity),
+                    "average_entry": shown(&position.average_entry),
+                    "stop_price": shown(&position.stop_price),
+                    "target_price": position.target_price.as_ref().map(shown),
+                    "unrealized": shown(&position.unrealized),
+                    "cash_free": shown(&snapshot.cash_free),
+                })
+            }
+        };
+        if let Some(evidence) = self
+            .value
+            .get_mut("evidence_keys")
+            .and_then(Value::as_object_mut)
+        {
+            for (key, text) in cited {
+                evidence.insert(key.to_owned(), Value::String(text));
+            }
+        }
+    }
+
+    /// Limits the cycle to position actions: the agents are told, and an entry the Strategist
+    /// proposes anyway is discarded for `reason` (FR-023, FR-026).
+    pub fn limit_to_position_actions(&mut self, reason: NoActionReason) {
+        self.value["allowed_outcomes"] = Value::String("position_actions_only".to_owned());
+        self.value["entries_not_permitted"] = serde_json::to_value(reason).unwrap_or(Value::Null);
+    }
+
+    /// Why an entry is not allowed in this cycle, when the cycle is limited to position actions.
+    pub fn entries_barred(&self) -> Option<NoActionReason> {
+        serde_json::from_value(self.value.get("entries_not_permitted")?.clone()).ok()
+    }
+
+    /// Whether the Instance holds a position (`none` while flat).
     pub fn position_open(&self) -> bool {
         self.value.get("position").is_some_and(|p| p != "none")
     }
@@ -304,6 +358,38 @@ impl AgentSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_position_block_shows_the_real_position_and_the_free_cash() {
+        use crate::execution::position::PositionView;
+        let dec = |text: &str| text.parse::<Decimal>().unwrap();
+        let mut snapshot = AgentSnapshot {
+            value: json!({"position": "none", "evidence_keys": {}}),
+        };
+        assert!(!snapshot.position_open());
+        snapshot.show_position(&PositionSnapshot {
+            position: Some(PositionView {
+                quantity: dec("0.6"),
+                average_entry: dec("100.2"),
+                stop_price: dec("98"),
+                target_price: Some(dec("104")),
+                unrealized: dec("-0.12"),
+            }),
+            pending_entry: false,
+            cash_free: dec("939.88"),
+        });
+        assert!(snapshot.position_open());
+        assert_eq!(snapshot.value["position"]["quantity"], "0.6");
+        assert_eq!(snapshot.value["position"]["target_price"], "104");
+        assert_eq!(snapshot.value["cash_free"], "939.88");
+        assert_eq!(snapshot.evidence_keys()["position.stop_price"], "98");
+        snapshot.show_position(&PositionSnapshot {
+            position: None,
+            pending_entry: false,
+            cash_free: dec("1000"),
+        });
+        assert!(!snapshot.position_open());
+    }
 
     #[test]
     fn unavailable_news_is_stated_and_position_is_none() {

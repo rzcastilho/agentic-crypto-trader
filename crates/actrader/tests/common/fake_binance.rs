@@ -68,6 +68,9 @@ struct Shared {
     retry_after: Mutex<Option<Option<u32>>>,
     /// The consumed request weight every answer reports; `None` keeps the default of 4.
     used_weight: Mutex<Option<u32>>,
+    /// Method, path, and query of every request no route answers (answered 404). Feature 006
+    /// asserts the program never reaches an order or signed endpoint.
+    unrouted: Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +355,17 @@ impl FakeBinance {
                     },
                 ),
             )
+            .fallback(
+                |State(shared): State<Arc<Shared>>, request: axum::extract::Request| async move {
+                    let line = format!(
+                        "{} {}",
+                        request.method(),
+                        request.uri().path_and_query().map_or("", |p| p.as_str())
+                    );
+                    shared.unrouted.lock().unwrap().push(line);
+                    StatusCode::NOT_FOUND
+                },
+            )
             .with_state(Arc::clone(&shared));
         runtime.spawn(async move {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
@@ -447,6 +461,11 @@ impl FakeBinance {
             .get(path)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Every request no route answers, as `METHOD /path?query`, in arrival order.
+    pub fn unrouted_requests(&self) -> Vec<String> {
+        self.shared.unrouted.lock().unwrap().clone()
     }
 
     /// Answer `path` with `status` and `body` for the next `times` requests (`None`: forever).

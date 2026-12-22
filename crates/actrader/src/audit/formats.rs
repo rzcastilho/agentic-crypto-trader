@@ -14,7 +14,9 @@
 //! and its tests stay green: it is the proof that an old trail still verifies. It is never
 //! regenerated. `v2 → v3` (feature 005) repeats the pattern: `mod entry_v3` and an upgrade in
 //! [`decode_decision_v3`], which gives a v1/v2 decision empty policy fields. A `risk_event` entry
-//! (`v = 1`) is read by `entry_v3`.
+//! (`v = 1`) is read by `entry_v3`. `v3 → v4` (feature 006) adds `mod entry_v4` and
+//! [`decode_decision_v4`], which gives a v1-v3 decision `trigger = scheduled`, no reference bid,
+//! `allowed_outcomes = all` and no discard; an `execution` entry (`v = 1`) is read by `entry_v4`.
 
 use std::fmt;
 
@@ -23,7 +25,8 @@ use serde::Deserialize;
 use super::RECORD_FORMAT_VERSION;
 use super::envelope::{EntryKind, Envelope};
 use super::record::{
-    Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, RiskEventEntry,
+    Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
+    ExecutionEntry, RiskEventEntry,
 };
 use crate::clock::format_rfc3339;
 
@@ -85,11 +88,24 @@ pub fn decode_envelope(line: &[u8]) -> Result<Envelope, DecodeError> {
 /// Decode the `entry` of an envelope whose hash and chain position already checked out.
 pub fn decode_entry(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
     match envelope.v {
+        _ if envelope.kind == EntryKind::Execution => entry_v4::facts(envelope),
         1 if envelope.kind == EntryKind::RiskEvent => entry_v3::facts(envelope),
         1 => entry_v1::facts(envelope),
         2 => entry_v2::facts(envelope),
-        _ => entry_v3::facts(envelope),
+        3 => entry_v3::facts(envelope),
+        _ => entry_v4::facts(envelope),
     }
+}
+
+/// The `execution` entry of a `kind = "execution"` envelope (envelope `v = 1`, body `v = 1`).
+pub fn decode_execution(envelope: &Envelope) -> Result<ExecutionEntry, DecodeError> {
+    if envelope.kind != EntryKind::Execution || envelope.v != 1 {
+        return Err(DecodeError::Unreadable(
+            "the entry is not an execution entry".into(),
+        ));
+    }
+    ExecutionEntry::from_json(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
 }
 
 /// The decision of a `kind = "decision"` envelope as the format 2 view: a v2 entry as stored, a
@@ -103,16 +119,26 @@ pub fn decode_decision(envelope: &Envelope) -> Result<DecisionRecordV2, DecodeEr
 /// stored, a v1 or v2 entry upgraded on read (empty `policy_evaluations`, `policy_note` and
 /// `risk_state` null; FR-036).
 pub fn decode_decision_v3(envelope: &Envelope) -> Result<DecisionRecordV3, DecodeError> {
+    decode_decision_v4(envelope).map(|r| r.base)
+}
+
+/// The decision of a `kind = "decision"` envelope as the current in-memory type: a v4 entry as
+/// stored, a v1-v3 entry upgraded on read (`trigger = scheduled`, `event_reference_bid` null,
+/// `allowed_outcomes = all`, `discard` null; feature 006).
+pub fn decode_decision_v4(envelope: &Envelope) -> Result<DecisionRecordV4, DecodeError> {
     if envelope.kind != EntryKind::Decision {
         return Err(DecodeError::Unreadable(
             "the entry is not a decision".into(),
         ));
     }
     match envelope.v {
-        1 => entry_v1::decision(envelope)
-            .map(|r| DecisionRecordV3::upgrade(DecisionRecordV2::upgrade_v1(&r))),
-        2 => entry_v2::decision(envelope).map(DecisionRecordV3::upgrade),
-        _ => entry_v3::decision(envelope),
+        1 => entry_v1::decision(envelope).map(|r| {
+            DecisionRecordV4::upgrade(DecisionRecordV3::upgrade(DecisionRecordV2::upgrade_v1(&r)))
+        }),
+        2 => entry_v2::decision(envelope)
+            .map(|r| DecisionRecordV4::upgrade(DecisionRecordV3::upgrade(r))),
+        3 => entry_v3::decision(envelope).map(DecisionRecordV4::upgrade),
+        _ => entry_v4::decision(envelope),
     }
 }
 
@@ -186,7 +212,7 @@ mod entry_v1 {
                     corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
                 })
             }
-            EntryKind::RiskEvent => Err(DecodeError::Unreadable(
+            EntryKind::RiskEvent | EntryKind::Execution => Err(DecodeError::Unreadable(
                 "a risk event is not a format 1 entry".into(),
             )),
         }
@@ -228,7 +254,7 @@ mod entry_v2 {
                     corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
                 })
             }
-            EntryKind::RiskEvent => Err(DecodeError::Unreadable(
+            EntryKind::RiskEvent | EntryKind::Execution => Err(DecodeError::Unreadable(
                 "a risk event is not a format 2 entry".into(),
             )),
         }
@@ -278,6 +304,65 @@ mod entry_v3 {
                     corrects: None,
                 })
             }
+            EntryKind::Execution => Err(DecodeError::Unreadable(
+                "an execution entry is not a format 3 entry".into(),
+            )),
+        }
+    }
+}
+
+/// Decoder for record format 4 (contracts/trail-entries-v4.md): a decision is the format 3 body
+/// plus the event-cycle fields; a correction keeps the v1 shape; a `risk_event` keeps the v3
+/// shape; an `execution` entry (envelope `v = 1`) is read here.
+mod entry_v4 {
+    use super::{
+        Correction, DecisionRecordV4, DecodeError, EntryFacts, EntryKind, Envelope, RiskEventEntry,
+        format_rfc3339,
+    };
+
+    pub(super) fn decision(envelope: &Envelope) -> Result<DecisionRecordV4, DecodeError> {
+        DecisionRecordV4::from_json(envelope.entry_bytes())
+            .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+    }
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        let unreadable =
+            |e: serde_json::Error| DecodeError::Unreadable(format!("the entry body: {e}"));
+        match envelope.kind {
+            EntryKind::Decision => {
+                let r = decision(envelope)?;
+                Ok(EntryFacts {
+                    record_id: r.base.base.record_id.to_string(),
+                    written_at: format_rfc3339(r.base.base.written_at),
+                    corrects: None,
+                })
+            }
+            EntryKind::Correction => {
+                let c: Correction =
+                    serde_json::from_str(envelope.entry_bytes()).map_err(unreadable)?;
+                Ok(EntryFacts {
+                    record_id: c.record_id.to_string(),
+                    written_at: format_rfc3339(c.written_at),
+                    corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
+                })
+            }
+            EntryKind::RiskEvent => {
+                let e: RiskEventEntry =
+                    serde_json::from_str(envelope.entry_bytes()).map_err(unreadable)?;
+                Ok(EntryFacts {
+                    record_id: e.event_id.to_string(),
+                    written_at: format_rfc3339(e.at),
+                    corrects: None,
+                })
+            }
+            EntryKind::Execution => {
+                let e = super::decode_execution(envelope)?;
+                Ok(EntryFacts {
+                    record_id: e.record_id.to_string(),
+                    written_at: format_rfc3339(e.written_at),
+                    corrects: None,
+                })
+            }
         }
     }
 }
@@ -296,10 +381,10 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_reported_even_when_it_added_fields() {
-        let text = line(4, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
+        let text = line(5, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
         assert_eq!(
             decode_envelope(text.as_bytes()).unwrap_err(),
-            DecodeError::Unsupported { version: 4 }
+            DecodeError::Unsupported { version: 5 }
         );
     }
 

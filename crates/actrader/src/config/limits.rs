@@ -254,7 +254,7 @@ fn syntax_error(key: LimitKey, text: &str) -> ValueError {
 }
 
 /// ASCII digits, optionally one `.` with digits on both sides. No sign, no padding.
-fn plain_number(s: &str, allow_fraction: bool) -> Option<Decimal> {
+pub(super) fn plain_number(s: &str, allow_fraction: bool) -> Option<Decimal> {
     let (int, frac) = match s.split_once('.') {
         Some((i, f)) if allow_fraction => (i, Some(f)),
         Some(_) => return None,

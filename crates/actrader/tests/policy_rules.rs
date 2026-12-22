@@ -230,6 +230,7 @@ fn holding(input: &mut EvaluationInput, quantity: &str, stop: &str) {
         quantity: dec(quantity),
         cost_basis: dec("1000"),
         stop_price: dec(stop),
+        ..OpenPosition::default()
     });
 }
 

@@ -14,8 +14,13 @@ use crate::domain::interval::Interval;
 
 time::serde::format_description!(day_format, Date, "[year]-[month]-[day]");
 
-/// The only sidecar format version in this feature.
-pub const FORMAT: u32 = 1;
+/// The sidecar format written by this version (feature 006 added the `OpenPosition` fields
+/// `average_entry`, `target_price` and `opened_at`). Format 1 files still read, with those fields
+/// defaulted.
+pub const FORMAT: u32 = 2;
+
+/// The first sidecar format (feature 005).
+pub const FORMAT_V1: u32 = 1;
 
 /// A rule that can halt an Instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +55,7 @@ pub struct Halt {
 }
 
 /// The open position the risk state tracks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenPosition {
     #[serde(with = "decimal")]
@@ -60,6 +65,15 @@ pub struct OpenPosition {
     pub cost_basis: Decimal,
     #[serde(with = "decimal")]
     pub stop_price: Decimal,
+    /// Volume-weighted entry fill price, fees excluded (zero when read from a format 1 file).
+    #[serde(default, with = "decimal")]
+    pub average_entry: Decimal,
+    /// The profit target in force, if any.
+    #[serde(default, with = "decimal_opt")]
+    pub target_price: Option<Decimal>,
+    /// First entry fill (absent when read from a format 1 file).
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub opened_at: Option<OffsetDateTime>,
 }
 
 /// What the Operator chooses for the drawdown peak when resuming.
@@ -586,6 +600,7 @@ mod tests {
             quantity: dec(1),
             cost_basis: dec(1000),
             stop_price: dec(900),
+            ..OpenPosition::default()
         });
         s
     }
@@ -701,6 +716,7 @@ mod tests {
             quantity: dec(1),
             cost_basis: dec(1000),
             stop_price: dec(800),
+            ..OpenPosition::default()
         });
         // Equity 900 on a peak of 1000 is a 10 % drawdown.
         let mut wide = limits();
@@ -722,6 +738,7 @@ mod tests {
             quantity: dec(1),
             cost_basis: dec(1000),
             stop_price: dec(800),
+            ..OpenPosition::default()
         });
         let mut wide = limits();
         wide.instance_daily_loss = dec(50);

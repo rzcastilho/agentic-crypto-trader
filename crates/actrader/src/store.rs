@@ -672,8 +672,8 @@ mod tests {
         let settings = json["settings"].as_array().unwrap();
         assert_eq!(
             settings.len(),
-            30,
-            "six settings, thirteen limits and eleven ai keys"
+            32,
+            "six settings, thirteen limits, eleven ai keys, slippage and event_move"
         );
         for s in settings {
             for k in ["key", "label", "value", "source"] {

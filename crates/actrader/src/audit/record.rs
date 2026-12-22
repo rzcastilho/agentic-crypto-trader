@@ -10,10 +10,12 @@ use time::{OffsetDateTime, UtcOffset};
 use rust_decimal::Decimal;
 
 use super::RECORD_FORMAT_V1;
+pub use super::execution_entry::*;
 use crate::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
 use crate::gateway::usage::{ModelUsage, UsageOutcome};
 use crate::ids::InstanceId;
 use crate::policy::PolicyEvaluation;
+use crate::policy::input::decimal_opt;
 use crate::policy::risk_state::{
     HaltRule, PeakChoice, ResumeCondition, RiskEventKind, RiskStateSummary,
 };
@@ -35,7 +37,7 @@ pub struct RecordError {
 }
 
 impl RecordError {
-    fn new(field: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(field: &'static str, message: impl Into<String>) -> Self {
         Self {
             field,
             message: message.into(),
@@ -88,6 +90,8 @@ impl Outcome {
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
     Scheduled,
+    /// A price-move event cycle (feature 006, FR-023); written from format 4.
+    Event,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +372,21 @@ pub enum NoActionReason {
     InstanceNotRunning,
     InvalidPositionAction,
     EntryWhilePositionOpen,
+    /// The cycle was an event cycle, which may only manage the position (FR-023).
+    EntryNotPermittedInEventCycle,
+    /// The Instance is Halted with a position, so the cycle may only manage it (FR-026).
+    EntryNotPermittedWhileHalted,
+}
+
+impl NoActionReason {
+    /// The Decision Record `discard.reason` of an entry the cycle was not allowed to make.
+    pub fn entry_discard(self) -> Option<&'static str> {
+        match self {
+            Self::EntryNotPermittedInEventCycle => Some("entries_not_permitted_in_event_cycle"),
+            Self::EntryNotPermittedWhileHalted => Some("entries_not_permitted_while_halted"),
+            _ => None,
+        }
+    }
 }
 
 /// Why a cycle was abandoned (data-model.md §1 `AbandonReason`).
@@ -675,6 +694,11 @@ impl DecisionRecordV3 {
             return Err(RecordError::new("versions.record_format", "must be 3"));
         }
         self.base.validate()?;
+        self.validate_policy_fields()
+    }
+
+    /// The policy-field rules shared by formats 3 and 4 (the format 2 body is validated apart).
+    fn validate_policy_fields(&self) -> Result<(), RecordError> {
         let acts = matches!(
             self.base.outcome,
             Outcome::EntryProposed | Outcome::PositionAction
@@ -754,9 +778,18 @@ impl DecisionRecordV3 {
     /// be a valid format 2 body.
     pub fn from_json(text: &str) -> Result<Self, RecordError> {
         let fail = |e: serde_json::Error| RecordError::new("record", e.to_string());
-        let Value::Object(mut object) = serde_json::from_str::<Value>(text).map_err(fail)? else {
+        let Value::Object(object) = serde_json::from_str::<Value>(text).map_err(fail)? else {
             return Err(RecordError::new("record", "is not an object"));
         };
+        let record = Self::from_object(object)?;
+        record.validate()?;
+        Ok(record)
+    }
+
+    /// Split the three added fields off `object` and read the rest as a strict format 2 body.
+    /// No validation.
+    fn from_object(mut object: Map<String, Value>) -> Result<Self, RecordError> {
+        let fail = |e: serde_json::Error| RecordError::new("record", e.to_string());
         let mut take = |name: &'static str| {
             object
                 .remove(name)
@@ -768,6 +801,191 @@ impl DecisionRecordV3 {
             policy_note: serde_json::from_value(note?).map_err(fail)?,
             risk_state: serde_json::from_value(risk?).map_err(fail)?,
             base: serde_json::from_value(Value::Object(object)).map_err(fail)?,
+        };
+        Ok(record)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decision Record v4 (feature 006, contracts/trail-entries-v4.md)
+// ---------------------------------------------------------------------------------------------
+
+/// The fourth record format (feature 006): format 3 plus the event-cycle fields.
+pub const RECORD_FORMAT_V4: u32 = 4;
+
+/// Which outcomes a cycle may produce (`DecisionRecordV4.allowed_outcomes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowedOutcomes {
+    All,
+    /// Event cycles and Halted-with-position cycles.
+    PositionActionsOnly,
+}
+
+/// What a discarded cycle was going to do (`Discard.original_decision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalDecision {
+    Entry,
+    PositionAction,
+}
+
+/// Discard reasons written in a Decision Record, before policy evaluation.
+pub const PRE_POLICY_DISCARD_REASONS: [&str; 6] = [
+    "exceeds_held",
+    "stop_not_tighter",
+    "no_position",
+    "position_exists",
+    "entries_not_permitted_in_event_cycle",
+    "entries_not_permitted_while_halted",
+];
+
+/// Discard reasons written in an `execution/action_discarded` entry, at execution.
+pub const EXECUTION_DISCARD_REASONS: [&str; 2] = ["insufficient_cash", "nonconforming"];
+
+/// An outcome discarded before policy evaluation; the cycle's outcome is then `no_action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Discard {
+    /// One of [`PRE_POLICY_DISCARD_REASONS`].
+    pub reason: String,
+    #[serde(with = "decimal_opt")]
+    pub requested: Option<Decimal>,
+    #[serde(with = "decimal_opt")]
+    pub held: Option<Decimal>,
+    pub original_decision: OriginalDecision,
+}
+
+/// One Decision Record, format 4 (`kind = "decision"`, envelope `v = 4`): every format 3 field
+/// (`base`, with `versions.record_format = 4`; `base.base.trigger` may now be `event`) plus
+/// `event_reference_bid`, `allowed_outcomes` and `discard`. Stored as one flat JSON object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionRecordV4 {
+    pub base: DecisionRecordV3,
+    /// Price recorded at the previous cycle's start (event cycles only).
+    pub event_reference_bid: Option<Decimal>,
+    pub allowed_outcomes: AllowedOutcomes,
+    pub discard: Option<Discard>,
+}
+
+const V4_FIELDS: [&str; 3] = ["event_reference_bid", "allowed_outcomes", "discard"];
+
+impl DecisionRecordV4 {
+    /// The format 4 view of a format 1-3 record, as read: scheduled, no reference bid, all
+    /// outcomes allowed, nothing discarded. Stored bytes are never rewritten.
+    pub fn upgrade(base: DecisionRecordV3) -> Self {
+        Self {
+            base,
+            event_reference_bid: None,
+            allowed_outcomes: AllowedOutcomes::All,
+            discard: None,
+        }
+    }
+
+    /// A record about to be written: format 4.
+    pub fn new(
+        mut base: DecisionRecordV3,
+        event_reference_bid: Option<Decimal>,
+        allowed_outcomes: AllowedOutcomes,
+        discard: Option<Discard>,
+    ) -> Self {
+        base.base.versions.record_format = RECORD_FORMAT_V4;
+        Self {
+            base,
+            event_reference_bid,
+            allowed_outcomes,
+            discard,
+        }
+    }
+
+    /// A scheduled cycle's record: every outcome allowed, nothing discarded.
+    pub fn scheduled(base: DecisionRecordV3) -> Self {
+        Self::new(base, None, AllowedOutcomes::All, None)
+    }
+
+    /// The rules of contracts/trail-entries-v4.md on top of the format 3 ones.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        if self.base.base.versions.record_format != RECORD_FORMAT_V4 {
+            return Err(RecordError::new("versions.record_format", "must be 4"));
+        }
+        self.base.base.validate()?;
+        self.base.validate_policy_fields()?;
+        if self.event_reference_bid.is_some() && self.base.base.trigger != Trigger::Event {
+            return Err(RecordError::new(
+                "event_reference_bid",
+                "is present only for an event cycle",
+            ));
+        }
+        if let Some(discard) = &self.discard {
+            if self.base.base.outcome != Outcome::NoAction {
+                return Err(RecordError::new(
+                    "discard",
+                    "a discarded cycle's outcome is no_action",
+                ));
+            }
+            if !PRE_POLICY_DISCARD_REASONS.contains(&discard.reason.as_str()) {
+                return Err(RecordError::new(
+                    "discard.reason",
+                    "must be a reason decided before policy evaluation",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The flat JSON object: every format 3 field plus the three format 4 fields. No validation.
+    pub fn to_value(&self) -> Result<Value, RecordError> {
+        let fail =
+            |e: serde_json::Error| RecordError::new("record", format!("cannot be serialised: {e}"));
+        let Value::Object(mut object) = self.base.to_value()? else {
+            return Err(RecordError::new("record", "is not an object"));
+        };
+        object.insert(
+            "event_reference_bid".into(),
+            serde_json::to_value(self.event_reference_bid.map(|d| d.to_string())).map_err(fail)?,
+        );
+        object.insert(
+            "allowed_outcomes".into(),
+            serde_json::to_value(self.allowed_outcomes).map_err(fail)?,
+        );
+        object.insert(
+            "discard".into(),
+            serde_json::to_value(&self.discard).map_err(fail)?,
+        );
+        Ok(Value::Object(object))
+    }
+
+    /// Validate, then serialise to the compact JSON stored in the envelope.
+    pub fn to_json(&self) -> Result<String, RecordError> {
+        self.validate()?;
+        serde_json::to_string(&self.to_value()?)
+            .map_err(|e| RecordError::new("record", format!("cannot be serialised: {e}")))
+    }
+
+    /// Read a stored format 4 entry: the three added fields are required, everything else must
+    /// be a valid format 3 body.
+    pub fn from_json(text: &str) -> Result<Self, RecordError> {
+        let fail = |e: serde_json::Error| RecordError::new("record", e.to_string());
+        let Value::Object(mut object) = serde_json::from_str::<Value>(text).map_err(fail)? else {
+            return Err(RecordError::new("record", "is not an object"));
+        };
+        let mut take = |name: &'static str| {
+            object
+                .remove(name)
+                .ok_or_else(|| RecordError::new(name, "is missing"))
+        };
+        let [bid, allowed, discard] = V4_FIELDS.map(&mut take);
+        let bid: Option<String> = serde_json::from_value(bid?).map_err(fail)?;
+        let event_reference_bid = bid
+            .map(|t| decimal_field("event_reference_bid", &t))
+            .transpose()?;
+        let allowed_outcomes = serde_json::from_value(allowed?).map_err(fail)?;
+        let discard = serde_json::from_value(discard?).map_err(fail)?;
+        let record = Self {
+            base: DecisionRecordV3::from_object(object)?,
+            event_reference_bid,
+            allowed_outcomes,
+            discard,
         };
         record.validate()?;
         Ok(record)
@@ -877,9 +1095,12 @@ impl DecisionRecordV2 {
         }
         if !matches!(
             self.versions.record_format,
-            RECORD_FORMAT_V2 | RECORD_FORMAT_V3
+            RECORD_FORMAT_V2 | RECORD_FORMAT_V3 | RECORD_FORMAT_V4
         ) {
-            return Err(RecordError::new("versions.record_format", "must be 2 or 3"));
+            return Err(RecordError::new(
+                "versions.record_format",
+                "must be 2, 3 or 4",
+            ));
         }
         self.validate_outcome()?;
         self.validate_agents()?;
@@ -913,10 +1134,10 @@ impl DecisionRecordV2 {
                 "is present exactly when the outcome is position_action",
             ));
         }
-        if acts_on_position && self.versions.record_format != RECORD_FORMAT_V3 {
+        if acts_on_position && self.versions.record_format < RECORD_FORMAT_V3 {
             return Err(RecordError::new(
                 "outcome",
-                "position_action is written only in a format 3 record",
+                "position_action is written only in a format 3 or later record",
             ));
         }
         let reason = self.outcome_reason.as_ref().map(|r| r.reason);

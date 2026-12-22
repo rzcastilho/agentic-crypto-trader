@@ -55,6 +55,7 @@ fn one_position_fails_for_an_open_position_and_for_a_pending_entry() {
                 quantity: Decimal::ONE,
                 cost_basis: Decimal::from(100),
                 stop_price: Decimal::from(95),
+                ..OpenPosition::default()
             });
         }),
     );

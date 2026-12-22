@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
 use crate::paths::write_private_file_atomic;
-use crate::policy::risk_state::{FORMAT, InstanceRiskState};
+use crate::policy::risk_state::{FORMAT, FORMAT_V1, InstanceRiskState};
 
 const FILE_NAME: &str = "risk_state.json";
 
@@ -37,17 +37,19 @@ pub fn read(records_dir: &Path) -> io::Result<Option<InstanceRiskState>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let state: InstanceRiskState = serde_json::from_slice(&bytes)
+    let mut state: InstanceRiskState = serde_json::from_slice(&bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("risk_state.json: {e}")))?;
-    if state.format != FORMAT {
+    if !(FORMAT_V1..=FORMAT).contains(&state.format) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "risk_state.json: unknown format {} (this version reads {FORMAT})",
+                "risk_state.json: unknown format {} (this version reads {FORMAT_V1} to {FORMAT})",
                 state.format
             ),
         ));
     }
+    // A format 1 file reads with the format 2 fields defaulted; the next write is format 2.
+    state.format = FORMAT;
     Ok(Some(state))
 }
 
@@ -63,6 +65,7 @@ pub fn load_or_fresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::risk_state::OpenPosition;
     use std::os::unix::fs::PermissionsExt as _;
     use time::macros::datetime;
 
@@ -113,6 +116,51 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, [FILE_NAME]);
+    }
+
+    #[test]
+    fn a_format_1_file_reads_with_the_new_position_fields_defaulted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = state();
+        s.position = Some(OpenPosition {
+            quantity: Decimal::from(2),
+            cost_basis: Decimal::from(200),
+            stop_price: Decimal::from(98),
+            ..OpenPosition::default()
+        });
+        let mut json: serde_json::Value = serde_json::to_value(&s).unwrap();
+        json["format"] = 1.into();
+        let position = json["position"].as_object_mut().unwrap();
+        for key in ["average_entry", "target_price", "opened_at"] {
+            assert!(position.remove(key).is_some(), "{key}");
+        }
+        std::fs::write(file(dir.path()), serde_json::to_vec(&json).unwrap()).unwrap();
+        let read = read(dir.path()).unwrap().unwrap();
+        assert_eq!(read.format, FORMAT);
+        let position = read.position.unwrap();
+        assert_eq!(position.quantity, Decimal::from(2));
+        assert_eq!(position.average_entry, Decimal::ZERO);
+        assert_eq!(position.target_price, None);
+        assert_eq!(position.opened_at, None);
+    }
+
+    #[test]
+    fn format_2_round_trips_the_new_position_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = state();
+        s.position = Some(OpenPosition {
+            quantity: Decimal::from(2),
+            cost_basis: Decimal::new(20020, 2),
+            stop_price: Decimal::from(98),
+            average_entry: Decimal::from(100),
+            target_price: Some(Decimal::from(110)),
+            opened_at: Some(datetime!(2026-06-01 12:05:00 UTC)),
+        });
+        assert_eq!(s.format, 2);
+        write(dir.path(), &s).unwrap();
+        let text = std::fs::read_to_string(file(dir.path())).unwrap();
+        assert!(text.contains("\"format\":2"), "{text}");
+        assert_eq!(read(dir.path()).unwrap(), Some(s));
     }
 
     #[test]

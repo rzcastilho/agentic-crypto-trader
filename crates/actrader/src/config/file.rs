@@ -7,6 +7,7 @@ use std::path::Path;
 use toml::{Table, Value};
 
 use super::ai;
+use super::execution::{self, ExecKey};
 use super::limits::{self, LimitKey};
 use super::resolve::{NOT_STARTED, refuse};
 use super::{Allocation, DashboardPort, SettingsLayer, Source};
@@ -14,7 +15,16 @@ use crate::domain::mode::{Exchange, Mode};
 use crate::error::{AppError, ValueError};
 
 /// Top-level keys the schema accepts; `limits` is the only table.
-const KEYS: [&str; 6] = ["mode", "exchange", "allocation", "port", "limits", "ai"];
+const KEYS: [&str; 8] = [
+    "mode",
+    "exchange",
+    "allocation",
+    "port",
+    "limits",
+    "ai",
+    "slippage",
+    "event_move",
+];
 
 /// Parse the text of one settings file into a layer stamped by `source`. Values that parse are
 /// kept; each problem becomes an error naming the setting, the file, and the fix.
@@ -70,6 +80,16 @@ pub fn parse(text: &str, source: &Source, path: &Path) -> (SettingsLayer, Vec<Ap
                     ),
                 )),
             },
+            "slippage" => collect(
+                &mut errors,
+                "slippage",
+                exec_param(ExecKey::Slippage, value).map(|v| layer.slippage = Some(v)),
+            ),
+            "event_move" => collect(
+                &mut errors,
+                "event_move",
+                exec_param(ExecKey::EventMove, value).map(|v| layer.event_move = Some(v)),
+            ),
             "ai" => ai::parse_table(value, source, path, &mut layer.ai, &mut errors),
             other => errors.push(unknown_key(other, source, path, &KEYS)),
         }
@@ -166,6 +186,15 @@ fn port(value: &Value) -> Result<DashboardPort, ValueError> {
         Value::Integer(i) => DashboardPort::from_integer(*i),
         Value::Float(_) => Err(float_error("port")),
         _ => Err(type_error("port", "an integer from 1024 to 65535")),
+    }
+}
+
+fn exec_param(key: ExecKey, value: &Value) -> Result<rust_decimal::Decimal, ValueError> {
+    match value {
+        Value::String(s) => execution::parse_percent(key, s),
+        Value::Integer(i) => execution::parse_percent_integer(key, *i),
+        Value::Float(_) => Err(execution::float_error(key)),
+        _ => Err(type_error(key.key(), "a quoted percentage or an integer")),
     }
 }
 

@@ -15,6 +15,7 @@ fn held() -> OpenPosition {
         quantity: dec("2"),
         cost_basis: dec("200"),
         stop_price: dec("98"),
+        ..OpenPosition::default()
     }
 }
 
@@ -465,7 +466,7 @@ mod cycle_group {
                 .map(|line| {
                     let envelope = Envelope::parse(line).unwrap();
                     assert!(envelope.hash_matches());
-                    assert_eq!(envelope.v, 3);
+                    assert_eq!(envelope.v, 4);
                     decode_decision_v3(&envelope).unwrap()
                 })
                 .collect()
@@ -508,6 +509,7 @@ mod cycle_group {
             quantity: "0.5".parse().unwrap(),
             cost_basis: Decimal::from(50),
             stop_price: Decimal::from(95),
+            ..OpenPosition::default()
         });
         risk.active_halts.push(Halt {
             rule: actrader::policy::risk_state::HaltRule::InstanceDrawdown,

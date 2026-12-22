@@ -713,6 +713,11 @@ impl MarketState {
         .collect()
     }
 
+    /// Whether the data is stale at `now` (any reason at all).
+    pub fn is_stale(&self, now: Now) -> bool {
+        !self.stale_reasons(now).is_empty()
+    }
+
     /// What the Operator can see at `now`. Anything the live feed has not delivered reads as
     /// "no data yet", which blocks entries (Constitution II).
     pub fn view(&self, now: Now) -> MarketView {

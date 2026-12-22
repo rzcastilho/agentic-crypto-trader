@@ -4,7 +4,7 @@
 //! runner dedups, judges lateness against the injected clock, builds the record by value, writes
 //! it through the [`TrailWriter`], and only then counts the cycle complete (FR-002, FR-008).
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -20,10 +20,11 @@ use super::warnings;
 
 use super::policy_inputs;
 use super::record::{
-    AbandonReason, DecisionRecord, DecisionRecordV2, DecisionRecordV3, NO_POLICY_EVALUATION,
-    NoActionReason, OperatorAction, Outcome, OutcomeReason, RECORD_FORMAT_V2, Reason,
-    RiskEventEntry, SKIP_CANDLE_CLOSE_LEARNED_LATE, SKIP_PREVIOUS_CYCLE_STILL_RUNNING,
-    STRATEGY_PROFILE, SizedTradeProposal, SkipReason, Trigger, Versions, VersionsV2,
+    AbandonReason, AllowedOutcomes, DecisionRecord, DecisionRecordV2, DecisionRecordV3,
+    DecisionRecordV4, Discard, NO_POLICY_EVALUATION, NoActionReason, OperatorAction,
+    OriginalDecision, Outcome, OutcomeReason, RECORD_FORMAT_V2, Reason, RiskEventEntry,
+    SKIP_CANDLE_CLOSE_LEARNED_LATE, SKIP_PREVIOUS_CYCLE_STILL_RUNNING, STRATEGY_PROFILE,
+    SizedTradeProposal, SkipReason, Trigger, Versions, VersionsV2,
 };
 use super::trail::{Appended, TrailError, TrailWriter};
 use crate::agents::outputs::PositionActionInput;
@@ -33,6 +34,9 @@ use crate::agents::roles::{EntryMethod, PositionActionKind};
 use crate::agents::snapshot::{self, NEWS_WINDOW_HOURS, SnapshotInputs};
 use crate::clock::{Clock, format_rfc3339};
 use crate::config::ResolvedConfig;
+use crate::execution::RecordRef;
+use crate::execution::executor::{ExecutableAction, pre_policy_discard};
+use crate::execution::task::ExecutionHandle;
 use crate::gateway::Gateway;
 use crate::gateway::usage::ai_cost;
 use crate::ids::{IdGenerator, InstanceId};
@@ -131,7 +135,8 @@ const HALTED: &str = "Halted";
 
 pub struct CycleRunner {
     instance_id: InstanceId,
-    writer: TrailWriter,
+    /// Shared with the execution task: both append to the one hash chain (feature 006).
+    writer: Arc<Mutex<TrailWriter>>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     running_since: OffsetDateTime,
@@ -155,10 +160,29 @@ pub struct CycleRunner {
     /// The approval of the current cycle: issued only after its record is durable, dropped at the
     /// next candle close (FR-009).
     approval: Option<Approval>,
+    /// Where an approved entry goes once its record is durable (feature 006); `None` records only.
+    execution: Option<ExecutionHandle>,
     /// Told when a policy halt starts or ends; `None` keeps the transitions to the record only.
     lifecycle: Option<Arc<dyn Lifecycle>>,
     /// The lifecycle state as this runner last left it: `Running` or `Halted`.
     state_label: &'static str,
+    /// The market view of the last scheduled close: what an event cycle shows the agents.
+    last_close: Option<CandleClose>,
+}
+
+/// Why an event cycle starts: the move the Position Monitor saw (feature 006, FR-023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventStart {
+    pub bid: Decimal,
+    pub reference: Decimal,
+    pub at: OffsetDateTime,
+}
+
+/// What the record of a cycle says about how it started and what it may decide.
+#[derive(Debug, Clone, Copy)]
+struct CycleMode {
+    event: Option<EventStart>,
+    allowed: AllowedOutcomes,
 }
 
 /// Whole milliseconds between two monotonic readings.
@@ -191,7 +215,7 @@ impl CycleRunner {
         let last_recorded_close = writer.head().last_close;
         Self {
             instance_id,
-            writer,
+            writer: Arc::new(Mutex::new(writer)),
             clock,
             ids,
             running_since,
@@ -208,8 +232,10 @@ impl CycleRunner {
             policy_limits,
             risk,
             approval: None,
+            execution: None,
             lifecycle: None,
             state_label: RUNNING,
+            last_close: None,
         }
     }
 
@@ -217,6 +243,13 @@ impl CycleRunner {
     #[must_use]
     pub fn with_lifecycle(mut self, lifecycle: Arc<dyn Lifecycle>) -> Self {
         self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    /// Hand approved entries to `execution` once their Decision Record is written.
+    #[must_use]
+    pub fn with_execution(mut self, execution: ExecutionHandle) -> Self {
+        self.execution = Some(execution);
         self
     }
 
@@ -249,8 +282,8 @@ impl CycleRunner {
     pub fn with_agents(mut self, team: AgentTeam) -> Self {
         self.team = Some(team);
         // The warning count is "since start": begin from zero.
-        if let Some(dir) = self.writer.path().parent()
-            && let Err(error) = warnings::reset(dir)
+        if let Some(dir) = self.risk_dir()
+            && let Err(error) = warnings::reset(&dir)
         {
             self.dispatched(|| tracing::warn!(%error, "cannot reset the agent warnings file"));
         }
@@ -267,7 +300,7 @@ impl CycleRunner {
 
     /// One operational-log `warn` per ignored control attempt, and the status sidecar (FR-026).
     fn warn_of_control_attempts(&self, record: &DecisionRecordV2) {
-        let dir = self.writer.path().parent();
+        let dir = self.risk_dir();
         for found in &record.ignored_control_attempts {
             let attempt = format!("{} = {}", found.key_path, found.attempted);
             let role = found.role.as_str();
@@ -280,7 +313,7 @@ impl CycleRunner {
                     "ignored a control attempt in agent output"
                 );
             });
-            let Some(dir) = dir else { continue };
+            let Some(dir) = dir.as_deref() else { continue };
             let latest = warnings::LatestAttempt {
                 at: format_rfc3339(self.clock.now()),
                 role: found.role,
@@ -304,8 +337,18 @@ impl CycleRunner {
         self.halted
     }
 
-    pub fn writer(&self) -> &TrailWriter {
-        &self.writer
+    /// The trail writer, locked for the caller's use.
+    pub fn writer(&self) -> MutexGuard<'_, TrailWriter> {
+        self.trail()
+    }
+
+    /// The writer the execution task appends through as well.
+    pub fn shared_trail(&self) -> Arc<Mutex<TrailWriter>> {
+        Arc::clone(&self.writer)
+    }
+
+    fn trail(&self) -> MutexGuard<'_, TrailWriter> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether this close is one to decide on (not a replay, not before Running).
@@ -319,10 +362,81 @@ impl CycleRunner {
 
     /// Handle one close, running the agent team when one is attached.
     pub async fn handle_async(&mut self, close: CandleClose) -> Result<Handled, TrailError> {
+        let bid = close.view.book.as_ref().map(|book| book.bid);
+        self.last_close = Some(close.clone());
+        self.tracked(bid, async |runner| runner.run_cycle(close, None).await)
+            .await
+    }
+
+    /// Handle an out-of-schedule event cycle: the same team on the last close's market view, but
+    /// limited to position actions (FR-023). Ignored before the first close, with no position, and
+    /// when the Instance has stopped recording.
+    pub async fn handle_event_async(&mut self, event: EventStart) -> Result<Handled, TrailError> {
+        let Some(mut close) = self.last_close.clone() else {
+            self.tell_execution(|execution| execution.cycle_ended(event.bid));
+            return Ok(Handled::Ignored);
+        };
+        // The record needs a candle close later than the previous record's; the move's own time
+        // serves, and a move within a millisecond of the last record waits for the next one.
+        let earliest = self
+            .last_recorded_close
+            .map_or(event.at, |last| last + time::Duration::milliseconds(1));
+        close.close_time = event.at.max(earliest);
+        if close.close_time > self.clock.now() || !self.position_open().await {
+            self.tell_execution(|execution| execution.cycle_ended(event.bid));
+            return Ok(Handled::Ignored);
+        }
+        self.tracked(Some(event.bid), async |runner| {
+            runner.run_cycle(close, Some(event)).await
+        })
+        .await
+    }
+
+    /// Whether the Executor holds a position (or, without one, the risk state says so).
+    async fn position_open(&self) -> bool {
+        match &self.execution {
+            Some(execution) => {
+                let snapshot = execution.snapshot().await;
+                snapshot.position.is_some() || snapshot.pending_entry
+            }
+            None => self.risk.position.is_some() || self.risk.pending_entry,
+        }
+    }
+
+    fn tell_execution(&self, tell: impl FnOnce(&ExecutionHandle)) {
+        if let Some(execution) = &self.execution {
+            tell(execution);
+        }
+    }
+
+    /// Tells the Position Monitor when a cycle starts and ends, whatever the cycle does, so it
+    /// never starts an event cycle while one runs (FR-023).
+    async fn tracked(
+        &mut self,
+        bid: Option<Decimal>,
+        cycle: impl AsyncFnOnce(&mut Self) -> Result<Handled, TrailError>,
+    ) -> Result<Handled, TrailError> {
+        if let Some(bid) = bid {
+            self.tell_execution(|execution| execution.cycle_started(bid));
+        }
+        let handled = cycle(self).await;
+        if let Some(bid) = bid {
+            self.tell_execution(|execution| execution.cycle_ended(bid));
+        }
+        handled
+    }
+
+    async fn run_cycle(
+        &mut self,
+        close: CandleClose,
+        event: Option<EventStart>,
+    ) -> Result<Handled, TrailError> {
         let Some(team) = self.team.clone() else {
             return self.handle(close);
         };
-        if !self.admits(close.close_time) {
+        let replay = event.is_none() && !self.admits(close.close_time);
+        let stopped = event.is_some() && (self.halted || close.close_time < self.running_since);
+        if replay || stopped {
             return Ok(Handled::Ignored);
         }
         // An approval lives for one cycle: the next candle close ends it.
@@ -335,14 +449,36 @@ impl CycleRunner {
             cycle_time,
             policy_inputs::last_close(&close, close.view.interval),
         )?;
-        if self.risk.is_halted() && self.risk.position.is_none() && !self.risk.pending_entry {
+        let halted = self.risk.is_halted();
+        let position_open = self.position_open().await;
+        if halted && !position_open {
             return Ok(Handled::Ignored);
         }
+        // An event cycle, and any cycle while Halted with a position, only manages the position;
+        // an entry in one is discarded and recorded (FR-023, FR-026).
+        let barred = if event.is_some() {
+            Some(NoActionReason::EntryNotPermittedInEventCycle)
+        } else if halted {
+            Some(NoActionReason::EntryNotPermittedWhileHalted)
+        } else {
+            None
+        };
+        let mode = CycleMode {
+            event,
+            allowed: if barred.is_some() {
+                AllowedOutcomes::PositionActionsOnly
+            } else {
+                AllowedOutcomes::All
+            },
+        };
         let started = self.clock.monotonic();
         let late =
             cycle_time - close_time > time::Duration::try_from(LATE_AFTER).unwrap_or_default();
         let deadline = cycle_deadline(&close);
         let mut record = self.skeleton(&close, cycle_time, late, deadline);
+        if event.is_some() {
+            record.trigger = Trigger::Event;
+        }
         let gate = if late {
             record.outcome = Outcome::Skipped;
             record.skip_reason = Some(SkipReason::CandleCloseLearnedLate);
@@ -369,7 +505,13 @@ impl CycleRunner {
                     recent_decisions: self.recent.clone(),
                 },
             );
-            if let Some(position) = &self.risk.position {
+            if let Some(reason) = barred {
+                agent_snapshot.limit_to_position_actions(reason);
+            }
+            // The agents see the position the Executor holds, read-only (FR-022).
+            if let Some(execution) = &self.execution {
+                agent_snapshot.show_position(&execution.snapshot().await);
+            } else if let Some(position) = &self.risk.position {
                 agent_snapshot.value["position"] = json!({
                     "quantity": position.quantity.to_string(),
                     "stop_price": position.stop_price.to_string(),
@@ -412,17 +554,88 @@ impl CycleRunner {
                 policy_inputs::last_close(&close, close.view.interval),
             )?;
         }
+        let discard = match self.discard_position_action(&mut record).await {
+            Some(discard) => Some(discard),
+            None => discarded_entry(&record),
+        };
         let evaluation = self.evaluate_action(&record, &close, evaluated_at);
         let effect = streak_effect(&record);
-        let handled = self.write_v3(record, evaluation, started)?;
+        let time_exit_candles = record.proposals.last().and_then(|p| p.time_exit_candles);
+        let approved = evaluation
+            .as_ref()
+            .filter(|e| e.verdict == Verdict::Approved)
+            .map(|e| e.action.clone());
+        let handled = self.write_v3(record, evaluation, discard, mode, started)?;
         self.risk.after_cycle(effect);
         self.persist_risk();
+        if let (Some(action), Handled::Recorded { appended, .. }) = (approved, &handled) {
+            self.execute_approved(action, appended.seq, time_exit_candles, close.close_time)
+                .await;
+        }
         Ok(handled)
+    }
+
+    /// The pre-policy check of a stated exit or stop adjustment against the position the Executor
+    /// publishes (data-model.md §5 checks 5–7). A mismatch ends the cycle as `no_action` with the
+    /// discard recorded; neither the Policy Engine nor the Executor sees it (FR-020, FR-021).
+    async fn discard_position_action(&self, record: &mut DecisionRecordV2) -> Option<Discard> {
+        let execution = self.execution.as_ref()?;
+        if record.outcome != Outcome::PositionAction {
+            return None;
+        }
+        let action = position_action(record.position_action.as_ref()?)?;
+        let (reason, requested, held) = pre_policy_discard(&action, &execution.snapshot().await)?;
+        record.outcome = Outcome::NoAction;
+        record.position_action = None;
+        record.outcome_reason = Some(OutcomeReason {
+            reason: Reason::NoAction(NoActionReason::InvalidPositionAction),
+            detail: format!(
+                "{} discarded before policy evaluation: {}",
+                action.action_type.as_str(),
+                reason.as_str()
+            ),
+        });
+        Some(Discard {
+            reason: reason.as_str().to_owned(),
+            requested,
+            held,
+            original_decision: OriginalDecision::PositionAction,
+        })
+    }
+
+    /// Hands the approved action of the cycle just recorded to the Executor. The approval is the
+    /// one issued from the durable record and is consumed here; a refusal or discard is recorded
+    /// by the Executor as an `execution` entry (FR-002).
+    async fn execute_approved(
+        &self,
+        action: crate::policy::input::Action,
+        record_seq: u64,
+        time_exit_candles: Option<u32>,
+        approving_close: OffsetDateTime,
+    ) {
+        let (Some(execution), Some(approval)) = (&self.execution, self.approval.clone()) else {
+            return;
+        };
+        let cycle_id = approval.cycle_id();
+        let report = execution
+            .execute(ExecutableAction::Approved {
+                action,
+                approval,
+                cycle_id,
+                record_ref: RecordRef {
+                    cycle_id,
+                    record_seq,
+                },
+                time_exit_candles,
+                approving_close,
+            })
+            .await;
+        self.dispatched(|| tracing::info!(?report, %cycle_id, "approved action executed"));
     }
 
     /// Where the risk-state sidecar lives: beside the trail.
     fn risk_dir(&self) -> Option<std::path::PathBuf> {
-        self.writer
+        self.trail()
             .path()
             .parent()
             .map(std::path::Path::to_path_buf)
@@ -436,6 +649,32 @@ impl CycleRunner {
         }
     }
 
+    /// Runs `change` on the risk state with the position and result fields the Executor writes
+    /// brought up to date first, then hands the result back to the Executor. The Executor is the
+    /// only writer of those fields (spec FR-027); everything else is this runner's. Without an
+    /// Executor the state is only this runner's.
+    fn with_shared_risk<R>(&mut self, change: impl FnOnce(&mut InstanceRiskState) -> R) -> R {
+        let shared = self
+            .execution
+            .as_ref()
+            .map(|execution| std::sync::Arc::clone(execution.risk()));
+        let Some(mut shared) = shared.as_ref().and_then(|shared| shared.lock().ok()) else {
+            return change(&mut self.risk);
+        };
+        let executor = &*shared;
+        self.risk.position.clone_from(&executor.position);
+        self.risk.pending_entry = executor.pending_entry;
+        self.risk.realized_today = executor.realized_today;
+        self.risk.entries_today = executor.entries_today;
+        self.risk.consecutive_losses = executor.consecutive_losses;
+        self.risk.third_loss_closed_at = executor.third_loss_closed_at;
+        self.risk.cooldown_until = executor.cooldown_until;
+        self.risk.last_exit_fill_at = executor.last_exit_fill_at;
+        let result = change(&mut self.risk);
+        shared.clone_from(&self.risk);
+        result
+    }
+
     /// Bring the risk state up to `now`, persist it, append a `risk_event` for each change and
     /// move the Instance between Running and Halted. When a halt trips but the trail cannot record
     /// it, the halt stays effective in memory and the failure is returned so the Instance halts
@@ -445,7 +684,8 @@ impl CycleRunner {
         now: OffsetDateTime,
         mark: Option<Decimal>,
     ) -> Result<(), TrailError> {
-        let events = self.risk.assess(now, mark, &self.policy_limits);
+        let limits = self.policy_limits.clone();
+        let events = self.with_shared_risk(|risk| risk.assess(now, mark, &limits));
         self.persist_risk();
         let before = self.state_label;
         let after = if self.risk.is_halted() || self.halted {
@@ -513,7 +753,8 @@ impl CycleRunner {
             state_before: before.to_owned(),
             state_after: after.to_owned(),
         };
-        match self.writer.append_risk_event(&entry) {
+        let written = self.trail().append_risk_event(&entry);
+        match written {
             Ok(_) => {
                 self.log_risk_event(event);
                 Ok(())
@@ -575,7 +816,7 @@ impl CycleRunner {
             acknowledged: true,
             peak: choice,
         });
-        match self.risk.apply_resume(choice, now) {
+        match self.with_shared_risk(|risk| risk.apply_resume(choice, now)) {
             Ok(event) => {
                 self.persist_risk();
                 let after = if self.risk.is_halted() {
@@ -624,7 +865,11 @@ impl CycleRunner {
             detail: SKIP_PREVIOUS_CYCLE_STILL_RUNNING.to_owned(),
         });
         self.approval = None;
-        self.write_v3(record, None, started)
+        let mode = CycleMode {
+            event: None,
+            allowed: AllowedOutcomes::All,
+        };
+        self.write_v3(record, None, None, mode, started)
     }
 
     /// The record of a cycle that has decided nothing yet.
@@ -697,7 +942,7 @@ impl CycleRunner {
                 close,
                 interval,
                 evaluated_at,
-                policy_inputs::records_writable(self.halted, self.writer.is_failed()),
+                policy_inputs::records_writable(self.halted, self.trail().is_failed()),
             ),
             risk: self.risk.clone(),
             interval,
@@ -711,6 +956,8 @@ impl CycleRunner {
         &mut self,
         mut record: DecisionRecordV2,
         evaluation: Option<PolicyEvaluation>,
+        discard: Option<Discard>,
+        mode: CycleMode,
         started: Duration,
     ) -> Result<Handled, TrailError> {
         let close_time = record.candle_close_time;
@@ -723,11 +970,16 @@ impl CycleRunner {
             .is_none()
             .then(|| NO_POLICY_EVALUATION.to_owned());
         let policy_evaluations: Vec<PolicyEvaluation> = evaluation.into_iter().collect();
-        let stored =
-            DecisionRecordV3::new(record, policy_evaluations, note, Some(self.risk.summary()));
-        match self.writer.append_decision_v3(&stored) {
+        let stored = DecisionRecordV4::new(
+            DecisionRecordV3::new(record, policy_evaluations, note, Some(self.risk.summary())),
+            mode.event.map(|event| event.reference),
+            mode.allowed,
+            discard,
+        );
+        let written = self.trail().append_decision_v4(&stored);
+        match written {
             Ok((appended, receipt)) => {
-                let record = &stored.base;
+                let record = &stored.base.base;
                 self.warn_of_control_attempts(record);
                 tracing::info!(
                     candle_close = %format_rfc3339(close_time),
@@ -738,6 +990,7 @@ impl CycleRunner {
                     "cycle complete"
                 );
                 self.approval = stored
+                    .base
                     .policy_evaluations
                     .iter()
                     .find(|e| e.verdict == Verdict::Approved)
@@ -745,7 +998,7 @@ impl CycleRunner {
                 self.last_recorded_close = Some(close_time);
                 self.remember(record);
                 let mut head = self.head.write().unwrap_or_else(|e| e.into_inner());
-                head.entries = self.writer.head().count;
+                head.entries = self.trail().head().count;
                 head.last_written_at = Some(record.written_at);
                 Ok(Handled::Recorded {
                     outcome: record.outcome,
@@ -851,7 +1104,8 @@ impl CycleRunner {
             versions: self.versions.clone(),
         };
         let write_started = self.clock.monotonic();
-        match self.writer.append_decision(&record) {
+        let written = self.trail().append_decision(&record);
+        match written {
             Ok(appended) => {
                 let write_ms = millis_between(write_started, self.clock.monotonic());
                 tracing::info!(
@@ -866,7 +1120,7 @@ impl CycleRunner {
                 );
                 self.last_recorded_close = Some(close_time);
                 let mut head = self.head.write().unwrap_or_else(|e| e.into_inner());
-                head.entries = self.writer.head().count;
+                head.entries = self.trail().head().count;
                 head.last_written_at = Some(record.written_at);
                 Ok(Handled::Recorded { outcome, appended })
             }
@@ -876,6 +1130,30 @@ impl CycleRunner {
             }
         }
     }
+}
+
+/// The pre-policy discard of an entry the cycle was not allowed to make (FR-023, FR-026): the
+/// Strategist asked for it, the cycle recorded `no_action`.
+fn discarded_entry(record: &DecisionRecordV2) -> Option<Discard> {
+    let Some(OutcomeReason {
+        reason: Reason::NoAction(reason),
+        ..
+    }) = &record.outcome_reason
+    else {
+        return None;
+    };
+    Some(Discard {
+        reason: reason.entry_discard()?.to_owned(),
+        requested: None,
+        held: None,
+        original_decision: OriginalDecision::Entry,
+    })
+}
+
+/// What starts the next cycle of a [`CycleTask`].
+enum Next {
+    Close(Box<CandleClose>),
+    Event(EventStart),
 }
 
 /// How the cycle just recorded moves the AI failure streak (research P12): a provider failure or a
@@ -988,8 +1266,20 @@ impl CycleTask {
     /// is logged and handed to `on_halt` (once), which moves the Instance to Halted (US3). No
     /// close is looked at after that, so no further cycle runs and nothing more is written.
     pub fn spawn(
+        runner: CycleRunner,
+        closes: mpsc::UnboundedReceiver<CandleClose>,
+        on_halt: impl FnOnce(&TrailError) + Send + 'static,
+    ) -> Self {
+        let (_no_events, events) = mpsc::unbounded_channel();
+        Self::spawn_with_events(runner, closes, events, on_halt)
+    }
+
+    /// As [`Self::spawn`], also running an event cycle for each `events` message (FR-023). An
+    /// event never overlaps a running cycle: it waits its turn like a close does.
+    pub fn spawn_with_events(
         mut runner: CycleRunner,
         mut closes: mpsc::UnboundedReceiver<CandleClose>,
+        mut events: mpsc::UnboundedReceiver<EventStart>,
         on_halt: impl FnOnce(&TrailError) + Send + 'static,
     ) -> Self {
         let (resumes, mut resume_requests) = mpsc::unbounded_channel::<PeakChoice>();
@@ -1000,9 +1290,10 @@ impl CycleTask {
             .unwrap_or_else(|| tracing::dispatcher::get_default(Dispatch::clone));
         let handle = tokio::spawn(
             async move {
+                let mut events_open = true;
                 'closes: loop {
                     // A resume request is applied between cycles, at the next risk evaluation.
-                    let close = tokio::select! {
+                    let next = tokio::select! {
                         biased;
                         Some(choice) = resume_requests.recv() => {
                             if let Err(error) = runner.resume(choice) {
@@ -1015,15 +1306,27 @@ impl CycleTask {
                             continue 'closes;
                         }
                         close = closes.recv() => match close {
-                            Some(close) => close,
+                            Some(close) => Next::Close(Box::new(close)),
                             None => break 'closes,
+                        },
+                        event = events.recv(), if events_open => match event {
+                            Some(event) => Next::Event(event),
+                            None => {
+                                events_open = false;
+                                continue 'closes;
+                            }
                         },
                     };
                     // Closes that arrive while this cycle runs wait here and are recorded as
                     // skipped once the running cycle's record is written (FR-004).
                     let mut overlapped = Vec::new();
                     let handled = {
-                        let cycle = runner.handle_async(close);
+                        let cycle = async {
+                            match next {
+                                Next::Close(close) => runner.handle_async(*close).await,
+                                Next::Event(event) => runner.handle_event_async(event).await,
+                            }
+                        };
                         tokio::pin!(cycle);
                         loop {
                             tokio::select! {
