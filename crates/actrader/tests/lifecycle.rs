@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::Output;
 use std::time::{Duration, Instant};
 
+use common::dashboard::SseReader;
 use common::{Home, Started, can_connect};
 use serde_json::Value;
 
@@ -579,4 +580,28 @@ fn a_halted_instance_is_listed_shown_and_served_and_stops_cleanly() {
         transitions(&record(&home, &s.id)),
         ["Starting", "Running", "Halted", "Stopping", "Stopped"]
     );
+}
+
+/// An open dashboard tab holds `GET /events`; stopping must end that stream, not wait for it.
+#[test]
+fn stop_completes_while_a_dashboard_page_is_listening() {
+    let home = Home::new();
+    let mut s = home.start(&["BTC/USDT", "1h"]);
+    let mut page = SseReader::connect(s.address, "/events", &[]);
+    let first = page
+        .next_event(Duration::from_secs(5))
+        .expect("first event");
+    assert_eq!(first.event, "state");
+
+    let id = s.id.clone();
+    let out = run(&home, &["stop", &id]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(wait_for_exit(&mut s).success());
+    assert_eq!(record(&home, &id)["state"], "Stopped");
+
+    let mut saw_stopped = false;
+    while let Some(event) = page.next_event(Duration::from_secs(2)) {
+        saw_stopped |= event.event == "stopped";
+    }
+    assert!(saw_stopped, "the page is told the Instance stopped");
 }

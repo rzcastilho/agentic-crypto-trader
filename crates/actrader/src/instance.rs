@@ -113,6 +113,20 @@ impl StopCause {
     }
 }
 
+/// How long a stopping dashboard may take to finish its open responses: more than the 1 s
+/// heartbeat that ends an event stream.
+const DRAIN_LIMIT: Duration = Duration::from_secs(3);
+
+/// Wait for the dashboard server to finish, dropping it if a client holds it past [`DRAIN_LIMIT`].
+async fn drain(mut server: JoinHandle<std::io::Result<()>>) {
+    if tokio::time::timeout(DRAIN_LIMIT, &mut server)
+        .await
+        .is_err()
+    {
+        server.abort();
+    }
+}
+
 /// A Running Instance: owns the record, the lock, and the serving task.
 pub struct Started {
     owned: Arc<OwnedInstance>,
@@ -234,14 +248,16 @@ impl Started {
         if let Some(cycle) = self.cycle {
             cycle.finish().await;
         }
+        // The listener closes now, but an open `/events` stream ends only once it reads a terminal
+        // state: record it before waiting for the server, or the two wait for each other.
         let _ = self.shutdown.send(());
-        let _ = self.server.await;
         transition(
             &self.owned,
             &self.oplog,
             InstanceState::Stopped,
             cause.stopped_reason(),
         )?;
+        drain(self.server).await;
         self.owned.clear_stop_request();
         Ok(self.owned.snapshot())
     }
@@ -526,8 +542,8 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 Err(failure) => {
                     let reason = load_failure_reason(&failure);
                     let _ = shutdown.send(());
-                    let _ = server.await;
                     transition(&owned, &oplog, InstanceState::Failed, &reason)?;
+                    drain(server).await;
                     return Err(AppError::runtime(
                         reason,
                         "the Instance was recorded as Failed; nothing is running",
