@@ -5,6 +5,8 @@
 //! included) and logs metadata only: never request content, at any level.
 
 pub mod anthropic;
+pub mod availability;
+pub mod claude_code;
 pub mod fake;
 pub mod provider;
 pub mod usage;
@@ -15,7 +17,9 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
+use tokio::sync::watch;
 
+use self::availability::AiAvailability;
 use self::provider::{ModelProvider, ProviderError, ProviderReply, ProviderRequest};
 use self::usage::{ModelUsage, PriceTable, UsageOutcome};
 use crate::agents::roles::{AgentRole, ModelTier};
@@ -219,6 +223,31 @@ pub struct Gateway {
     provider: Arc<dyn ModelProvider>,
     clock: Arc<dyn Clock>,
     config: GatewayConfig,
+    availability: watch::Sender<Option<AiAvailability>>,
+}
+
+/// Held while a request is in flight. Dropped with it still armed, after the cycle deadline, the
+/// request timed out; dropped earlier, the Instance is stopping and nothing is learnt.
+struct InFlight<'a> {
+    gateway: &'a Gateway,
+    deadline: OffsetDateTime,
+    began: Duration,
+    left: Duration,
+    first_failure: Option<OffsetDateTime>,
+    armed: bool,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let waited = self.gateway.clock.monotonic().saturating_sub(self.began);
+        if self.armed && (waited >= self.left || self.gateway.deadline_passed(self.deadline)) {
+            let error = ProviderError::Transport("the request timed out".to_owned());
+            let at = self
+                .first_failure
+                .unwrap_or_else(|| self.gateway.clock.now());
+            self.gateway.unavailable(&error, at);
+        }
+    }
 }
 
 impl Gateway {
@@ -231,7 +260,19 @@ impl Gateway {
             provider,
             clock,
             config,
+            availability: watch::Sender::new(None),
         }
+    }
+
+    /// Whether the provider answered the latest request; `None` until one fails.
+    pub fn subscribe_availability(&self) -> watch::Receiver<Option<AiAvailability>> {
+        self.availability.subscribe()
+    }
+
+    fn unavailable(&self, error: &ProviderError, first_failure: OffsetDateTime) {
+        self.availability.send_if_modified(|state| {
+            availability::failed(state, self.provider.name(), error, first_failure)
+        });
     }
 
     pub fn config(&self) -> &GatewayConfig {
@@ -310,6 +351,8 @@ impl Gateway {
 
         let mut usage = Vec::new();
         let mut transport_retry = false;
+        // The failure of an earlier attempt of this request, and when it ended.
+        let mut failure: Option<(ProviderError, OffsetDateTime)> = None;
         // Scan the whole request, the instructions included, before anything leaves (FR-032).
         if self.provider.holds_secret_in(&request.system)
             || self.provider.holds_secret_in(&request.content)
@@ -317,12 +360,18 @@ impl Gateway {
             let price = self.config.prices.for_tier(tier);
             let at = self.clock.now();
             let kind = UsageOutcome::RefusedSecret;
-            usage.push(ModelUsage::new(role, tier, &model, None, price, at, kind));
+            usage.push(
+                ModelUsage::new(role, tier, &model, None, price, at, kind)
+                    .with_provider(self.provider.name()),
+            );
             log_attempt(role, attempt, &model, kind, None, 0);
             return finish(Err(InvocationError::SecretInContent), usage, false);
         }
         loop {
             let Some(left) = self.remaining(deadline) else {
+                if let Some((error, at)) = &failure {
+                    self.unavailable(error, *at);
+                }
                 return finish(
                     Err(InvocationError::DeadlineReached),
                     usage,
@@ -331,7 +380,16 @@ impl Gateway {
             };
             let timeout = REQUEST_TIMEOUT.min(left);
             let began = self.clock.monotonic();
+            let mut in_flight = InFlight {
+                gateway: self,
+                deadline,
+                began,
+                left,
+                first_failure: failure.as_ref().map(|(_, at)| *at),
+                armed: true,
+            };
             let outcome = self.provider.complete(request.clone(), timeout).await;
+            in_flight.armed = false;
             let elapsed_ms =
                 u64::try_from(self.clock.monotonic().saturating_sub(began).as_millis())
                     .unwrap_or(u64::MAX);
@@ -343,8 +401,14 @@ impl Gateway {
                         ProviderReply::ToolInput(_) => UsageOutcome::Ok,
                         ProviderReply::NoToolCall => UsageOutcome::NoToolCall,
                     };
+                    if matches!(response.reply, ProviderReply::ToolInput(_)) {
+                        self.availability.send_if_modified(availability::succeeded);
+                    }
                     let units = Some((response.input_units, response.output_units));
-                    usage.push(ModelUsage::new(role, tier, &model, units, price, at, kind));
+                    usage.push(
+                        ModelUsage::new(role, tier, &model, units, price, at, kind)
+                            .with_provider(self.provider.name()),
+                    );
                     log_attempt(role, attempt, &model, kind, units, elapsed_ms);
                     return finish(
                         Ok(Reply {
@@ -361,14 +425,20 @@ impl Gateway {
                         ProviderError::Transport(_) => UsageOutcome::TransportError,
                         ProviderError::Rejected { .. } => UsageOutcome::Rejected,
                     };
-                    usage.push(ModelUsage::new(role, tier, &model, None, price, at, kind));
+                    usage.push(
+                        ModelUsage::new(role, tier, &model, None, price, at, kind)
+                            .with_provider(self.provider.name()),
+                    );
                     log_attempt(role, attempt, &model, kind, None, elapsed_ms);
                     let retryable =
                         matches!(error, ProviderError::Transport(_)) && !transport_retry;
+                    let first_failure = failure.as_ref().map_or(at, |(_, at)| *at);
                     if retryable && self.remaining(deadline).is_some() {
                         transport_retry = true;
+                        failure = Some((error, first_failure));
                         continue;
                     }
+                    self.unavailable(&error, first_failure);
                     return finish(
                         Err(InvocationError::Provider(error)),
                         usage,
@@ -421,6 +491,10 @@ mod tests {
     }
 
     impl ModelProvider for Ticking {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+
         fn complete(&self, req: ProviderRequest, timeout: Duration) -> ProviderFuture<'_> {
             self.clock.advance(self.by);
             self.inner.complete(req, timeout)
@@ -524,6 +598,11 @@ mod tests {
         let inv = call(&rig, Duration::from_secs(60)).await;
         assert!(inv.result.is_ok());
         assert!(inv.transport_retry);
+        assert!(
+            inv.usage
+                .iter()
+                .all(|u| u.provider.as_deref() == Some("scripted"))
+        );
         assert_eq!(rig.fake.captured().len(), 2);
         let outcomes: Vec<_> = inv.usage.iter().map(|u| u.outcome).collect();
         assert_eq!(outcomes, [UsageOutcome::TransportError, UsageOutcome::Ok]);

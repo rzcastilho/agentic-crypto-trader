@@ -550,3 +550,24 @@ pub fn checkpoint_path(home: &super::Home, id: &str) -> PathBuf {
         .join("state/instances")
         .join(format!("{id}.checkpoint.json"))
 }
+
+/// A format 5 record for `kind`: every usage entry names its provider.
+pub fn decision_v5(
+    ids: &dyn IdGenerator,
+    instance_id: InstanceId,
+    index: u64,
+    kind: V2Kind,
+) -> actrader::audit::record::DecisionRecordV4 {
+    let mut record = actrader::audit::record::DecisionRecordV4::scheduled(decision_v3(
+        ids,
+        instance_id,
+        index,
+        kind,
+    ));
+    let usage = &mut record.base.base.usage;
+    *usage = std::mem::take(usage)
+        .into_iter()
+        .map(|u| u.with_provider("anthropic"))
+        .collect();
+    record
+}

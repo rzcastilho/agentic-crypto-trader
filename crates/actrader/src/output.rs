@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
+use crate::audit::ai_availability_file::{Reported, UNKNOWN_DETAIL};
 use crate::audit::summary::{AuditSummary, CheckpointState};
 use crate::audit::verify::{NoteKind, VerificationReport};
 use crate::audit::warnings::AgentWarnings;
@@ -69,6 +70,11 @@ fn settings_tables(record: &Record) -> String {
     out.push_str(&table(["Limit", "Value", "Source"], &limits));
     out
 }
+
+/// Said after the start summary with the Claude Code provider (008 FR-025). It asks nothing.
+pub const CLAUDE_CODE_NOTICE: &str = "AI: agent requests use your Claude plan through Claude Code and share its limits.\n\
+     If usage credits are turned on in your Claude account, requests past the limit can cost money;\n\
+     turn them off or cap them there.\n";
 
 /// The startup summary printed once the Instance is Running.
 pub fn startup_summary(record: &Record, records_dir: &std::path::Path) -> String {
@@ -419,18 +425,34 @@ pub struct AiCredentialStatus {
     pub found: bool,
     /// `"secret store"` or `"environment"`.
     pub source: Option<&'static str>,
+    /// Whether the Instance's provider needs an API key at all (008).
+    pub required: bool,
 }
 
 impl AiCredentialStatus {
+    /// With Claude Code no key is looked up (FR-003, FR-020).
+    pub fn not_required() -> Self {
+        Self {
+            found: false,
+            source: None,
+            required: false,
+        }
+    }
+
     pub fn of(source: Option<crate::secrets::CredentialSource>) -> Self {
         Self {
             found: source.is_some(),
             source: source.map(crate::secrets::CredentialSource::label),
+            required: true,
         }
     }
 
     /// `ai credential: found (secret store)` / `ai credential: not found`.
     pub fn line(&self) -> String {
+        if !self.required {
+            return "ai credential: not needed (claude_code uses the Claude Code sign-in)"
+                .to_owned();
+        }
         match self.source {
             Some(source) => format!("ai credential: found ({source})"),
             None => "ai credential: not found".to_owned(),
@@ -547,6 +569,36 @@ pub fn status_text_paper(
         out.push_str(&agent_warnings_line(&audit.agent_warnings));
     }
     out
+}
+
+/// `status` with the AI availability line before `Started:`; unchanged while AI is available or
+/// there is nothing to report (contracts/ai-availability.md §3).
+pub fn with_ai_text(status: &str, reported: Option<&Reported>) -> String {
+    let line = match reported {
+        None => return status.to_owned(),
+        Some(Reported::Unknown) => {
+            format!("AI:        unknown — {UNKNOWN_DETAIL}. Exits keep working.\n")
+        }
+        Some(Reported::Known(state)) => {
+            if state.available {
+                return status.to_owned();
+            }
+            format!(
+                "AI:        UNAVAILABLE since {} — {}. No new entries; exits keep working.\n",
+                state.since.as_deref().unwrap_or("-"),
+                escape_controls(state.detail.as_deref().unwrap_or("-")),
+            )
+        }
+    };
+    status.replacen("\nStarted:   ", &format!("\n{line}Started:   "), 1)
+}
+
+/// `status --json` with the additive top-level `ai_availability`, `null` with nothing to report.
+pub fn with_ai_json(status: &str, reported: Option<&Reported>) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["ai_availability"] = reported.map(Reported::json).unwrap_or_default();
+    document(&value)
 }
 
 /// The `Agent warnings:` line of `status`; nothing while no control attempt was ignored.
@@ -1078,14 +1130,17 @@ fn enum_text<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_default()
 }
 
-fn units(report_usage: Option<&crate::gateway::usage::ModelUsage>) -> String {
-    match report_usage {
-        Some(u) => match (u.input_units, u.output_units) {
-            (Some(i), Some(o)) => format!("{i} in / {o} out tokens, cost {}", u.cost),
-            _ => format!("no response, cost {}", u.cost),
-        },
-        None => "no usage".to_owned(),
-    }
+/// One agent's usage as `record show` and the dashboard record page say it.
+pub(crate) fn units(report_usage: Option<&crate::gateway::usage::ModelUsage>) -> String {
+    let Some(u) = report_usage else {
+        return "no usage".to_owned();
+    };
+    let spent = match (u.input_units, u.output_units) {
+        (Some(i), Some(o)) => format!("{i} in / {o} out tokens, cost {}", u.cost),
+        _ => format!("no response, cost {}", u.cost),
+    };
+    let provider = u.provider.as_deref().unwrap_or("not recorded");
+    format!("{spent}, provider {provider}")
 }
 
 /// The format 4 part of `record show` (contracts/cli.md): what triggered the cycle, which
@@ -1562,11 +1617,18 @@ pub fn record_show_json(
     format: u32,
     record: &crate::audit::record::DecisionRecordV3,
 ) -> String {
+    let mut body = record.to_value().unwrap_or(serde_json::Value::Null);
+    // A record written before format 5 has no provider name: say so with `null`.
+    if let Some(usage) = body.get_mut("usage").and_then(|u| u.as_array_mut()) {
+        for entry in usage.iter_mut().filter_map(|u| u.as_object_mut()) {
+            entry.entry("provider").or_insert(serde_json::Value::Null);
+        }
+    }
     let document = serde_json::json!({
         "instance_id": instance_id,
         "seq": seq,
         "format": format,
-        "record": record.to_value().unwrap_or(serde_json::Value::Null),
+        "record": body,
     });
     format!("{document}\n")
 }

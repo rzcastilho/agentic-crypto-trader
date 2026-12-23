@@ -166,6 +166,10 @@ type Pin2<'a> = std::pin::Pin<
 >;
 
 impl ModelProvider for ScriptedProvider {
+    fn name(&self) -> &'static str {
+        "scripted"
+    }
+
     fn holds_secret_in(&self, text: &str) -> bool {
         let secret = self.secret.lock().unwrap_or_else(|e| e.into_inner());
         secret

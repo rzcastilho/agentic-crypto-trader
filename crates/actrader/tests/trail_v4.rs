@@ -324,7 +324,18 @@ fn v4_decision(
     index: u64,
     kind: V2Kind,
 ) -> DecisionRecordV4 {
-    DecisionRecordV4::scheduled(decision_v3(ids, instance_id, index, kind))
+    as_format_4(DecisionRecordV4::scheduled(decision_v3(
+        ids,
+        instance_id,
+        index,
+        kind,
+    )))
+}
+
+/// New records are format 5; this file is about the format 4 ones.
+fn as_format_4(mut record: DecisionRecordV4) -> DecisionRecordV4 {
+    record.base.base.versions.record_format = 4;
+    record
 }
 
 fn event_decision(
@@ -334,7 +345,7 @@ fn event_decision(
 ) -> DecisionRecordV4 {
     let mut v3 = decision_v3(ids, instance_id, index, V2Kind::Declined);
     v3.base.trigger = Trigger::Event;
-    DecisionRecordV4::new(
+    as_format_4(DecisionRecordV4::new(
         v3,
         Some(dec("100.89")),
         AllowedOutcomes::PositionActionsOnly,
@@ -344,7 +355,7 @@ fn event_decision(
             held: None,
             original_decision: OriginalDecision::Entry,
         }),
-    )
+    ))
 }
 
 /// Writes the committed mixed fixture. Refuses to overwrite.
@@ -480,12 +491,12 @@ fn validation_rejects_the_shapes_the_contract_forbids() {
     let mut discarded = event_decision(&ids, instance, 1);
     discarded.base = decision_v3(&ids, instance, 2, V2Kind::EntryProposed);
     discarded.base.base.trigger = Trigger::Event;
-    let discarded = DecisionRecordV4::new(
+    let discarded = as_format_4(DecisionRecordV4::new(
         discarded.base,
         None,
         AllowedOutcomes::PositionActionsOnly,
         event_decision(&ids, instance, 3).discard,
-    );
+    ));
     assert_eq!(discarded.to_json().unwrap_err().field, "discard");
     // Only the pre-policy reasons belong in a record.
     let mut reason = event_decision(&ids, instance, 4);

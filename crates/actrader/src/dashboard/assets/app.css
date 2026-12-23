@@ -59,6 +59,8 @@ tr.highlight, p.highlight { outline: .15rem solid currentColor; outline-offset: 
 
 /* Halt banners and the risk panel: every state is also a word. */
 #halts[hidden] { display: none; }
+#ai-unavailable[hidden] { display: none; }
+#ai-unavailable { border: .2rem solid var(--bad); }
 #halts { border: .2rem solid var(--bad); }
 #halts .halt { margin: .25rem 0; }
 #halts .halt strong::before { content: "\26A0  "; }

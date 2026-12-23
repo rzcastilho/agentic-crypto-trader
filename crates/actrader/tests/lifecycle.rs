@@ -175,9 +175,10 @@ fn status_reports_state_times_and_settings_with_sources() {
     let alloc = settings.iter().find(|s| s["key"] == "allocation").unwrap();
     assert_eq!(alloc["source"]["kind"], "command_line");
     // `market` (feature 002), `audit` (feature 003), `ai_credential` and `agent_warnings`
-    // (feature 004), `active_halts` (feature 005) and `paper` (feature 006) are the additive
-    // top-level keys; `instance` is unchanged.
-    assert_eq!(v.as_object().unwrap().len(), 7);
+    // (feature 004), `active_halts` (feature 005), `paper` (feature 006) and `ai_availability`
+    // (feature 008) are the additive top-level keys; `instance` is unchanged.
+    assert_eq!(v.as_object().unwrap().len(), 8);
+    assert_eq!(v["ai_availability"], Value::Null);
     assert_eq!(v["paper"]["venue"], "internal_simulator");
     assert_eq!(v["active_halts"], serde_json::json!([]));
     assert_eq!(v["agent_warnings"]["ignored_control_attempts"]["count"], 0);

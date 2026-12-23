@@ -16,6 +16,7 @@ pub mod execution;
 pub mod fake_announcements;
 pub mod fake_anthropic;
 pub mod fake_binance;
+pub mod fake_claude;
 pub mod policy;
 pub mod trail;
 

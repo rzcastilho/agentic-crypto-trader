@@ -4,12 +4,17 @@
 mod common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use actrader::audit::trail::TrailWriter;
+use actrader::clock::ManualClock;
 use actrader::dashboard::glossary;
+use actrader::ids::{IdGenerator, SequenceIdGenerator};
 use common::dashboard::{Fixture, LiveDashboard, aget, market_view, paper_file, start_live};
-use common::trail::{V2Kind, modify_line, remove_line};
+use common::trail::{V2Kind, decision_v5, modify_line, remove_line};
 use serde_json::Value;
+use time::macros::datetime;
 
 /// The committed trail: a v3 record (`TRADE`) whose entry filled and was closed by its stop,
 /// and a later record with nothing to act on (`LATEST`).
@@ -284,4 +289,43 @@ async fn every_link_opens_a_record_with_all_its_rules() {
             "{path}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_agent_shows_its_usage_and_provider_escaped() {
+    let fixture = Fixture::new().with_trail(&[V2Kind::Declined]);
+    let built = fixture.trail().clone();
+    let trail = fixture.records_dir().join("trail.jsonl");
+    let id = fixture.id.parse().expect("instance id");
+    let clock = Arc::new(ManualClock::new(datetime!(2026-12-20 18:00:00 UTC)));
+    let mut writer = TrailWriter::open(&trail, &fixture.paths.checkpoint_file(&id), clock).unwrap();
+    let ids = SequenceIdGenerator::new();
+    for _ in 0..100 {
+        ids.next_id();
+    }
+    let mut new = decision_v5(&ids, built.instance_id, 5, V2Kind::Declined);
+    for usage in &mut new.base.base.usage {
+        usage.provider = Some("<b>x</b>".into());
+    }
+    writer.append_decision_v4(&new).unwrap();
+    drop(writer);
+
+    let new_id = new.base.base.record_id;
+    let old_id = built.record_ids[0];
+    let d = started(fixture, None).await;
+    let page = aget(d.addr, &format!("/records/{old_id}")).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        page.body.contains("data-field=\"usage\">") && page.body.contains("provider not recorded"),
+        "{}",
+        page.body
+    );
+    let page = aget(d.addr, &format!("/records/{new_id}")).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        page.body.contains("provider &lt;b&gt;x&lt;/b&gt;"),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("<b>x</b>"));
 }

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::chart::{ChartModel, LineIn, LineKind, MarkerIn, MarkerKind};
 use super::risk_panel::{self, RiskPanelEntry};
+use crate::audit::ai_availability_file::{Reported, UNKNOWN_DETAIL};
 use crate::audit::execution_entry::{ExecOrigin, ExitType, OrderSide, PositionStatus};
 use crate::audit::records::RecordIndex;
 use crate::audit::trades::{TradePosition, Trades};
@@ -152,6 +153,36 @@ fn halts(state: Option<&InstanceRiskState>) -> Vec<HaltBanner> {
                 exits_keep_working: true,
             })
             .collect()
+    })
+}
+
+/// AI is unavailable, or its availability cannot be read (008,
+/// contracts/ai-availability.md §3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AiBanner {
+    /// A reason of the sidecar, or `unknown`.
+    pub reason: String,
+    pub detail: String,
+    pub since: Option<String>,
+    /// Always true: only new entries depend on the model.
+    pub exits_keep_working: bool,
+}
+
+fn ai_banner(reported: Option<&Reported>) -> Option<AiBanner> {
+    let (reason, detail, since) = match reported? {
+        Reported::Unknown => ("unknown", UNKNOWN_DETAIL.to_owned(), None),
+        Reported::Known(state) if state.available => return None,
+        Reported::Known(state) => (
+            state.reason.map_or("unknown", |r| r.as_str()),
+            state.detail.clone().unwrap_or_default(),
+            state.since.clone(),
+        ),
+    };
+    Some(AiBanner {
+        reason: reason.to_owned(),
+        detail,
+        since,
+        exits_keep_working: true,
     })
 }
 
@@ -299,6 +330,7 @@ pub struct InstanceViewState {
     pub connection: Connection,
     pub integrity: Integrity,
     pub halts: Vec<HaltBanner>,
+    pub ai_unavailable: Option<AiBanner>,
     pub first_cycle: Option<FirstCycle>,
     pub no_action_note: Option<NoActionNote>,
     pub position: PositionPanel,
@@ -323,6 +355,8 @@ pub struct Inputs<'a> {
     pub now: OffsetDateTime,
     /// The Instance's risk state (005 sidecar); `None` until its first risk evaluation.
     pub risk_state: Option<&'a InstanceRiskState>,
+    /// The AI availability sidecar; `None` with no file or a terminal Instance.
+    pub ai: Option<&'a Reported>,
     /// The latest policy evaluation on the trail, for the per-action limits.
     pub latest: Option<&'a PolicyEvaluation>,
     /// The limit in force for each key (the Instance's own settings).
@@ -657,6 +691,7 @@ pub fn build(inputs: &Inputs<'_>, previous: Option<&InstanceViewState>) -> Insta
         connection: connection(inputs.market),
         integrity: inputs.integrity.clone(),
         halts: halts(inputs.risk_state),
+        ai_unavailable: ai_banner(inputs.ai),
         first_cycle: first_cycle(inputs),
         no_action_note: no_action_note(inputs),
         final_state: final_state(inputs, &position),
@@ -784,6 +819,7 @@ mod tests {
     ) -> Inputs<'a> {
         Inputs {
             risk_state: None,
+            ai: None,
             latest: None,
             limit_of: &default_limit,
             record,

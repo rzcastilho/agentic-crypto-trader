@@ -97,6 +97,9 @@ pub struct ModelUsage {
     pub role: AgentRole,
     pub tier: ModelTier,
     pub model: String,
+    /// The provider that handled the request. Required from record format 5; absent before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// Provider token counts, or `null` when no response came back.
     pub input_units: Option<u64>,
     pub output_units: Option<u64>,
@@ -153,6 +156,7 @@ impl ModelUsage {
             role,
             tier,
             model: model.to_owned(),
+            provider: None,
             input_units: units.map(|u| u.0),
             output_units: units.map(|u| u.1),
             unit_prices,
@@ -160,6 +164,13 @@ impl ModelUsage {
             at,
             outcome,
         }
+    }
+
+    /// The same record, naming the provider that handled the request.
+    #[must_use]
+    pub fn with_provider(mut self, name: &str) -> Self {
+        self.provider = Some(name.to_owned());
+        self
     }
 }
 

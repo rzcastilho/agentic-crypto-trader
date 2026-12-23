@@ -258,3 +258,47 @@ fn ai_settings_are_not_among_the_limits_the_program_enforces() {
         assert!(!key.key().starts_with("ai"), "{}", key.key());
     }
 }
+
+#[test]
+fn claude_code_is_accepted_in_every_layer_that_accepts_anthropic() {
+    use actrader::config::Source;
+    use actrader::config::ai::{AiConfig, AiLayer, PROVIDER_CLAUDE_CODE, parse_table};
+
+    let path = PathBuf::from("settings.toml");
+    let sources = [
+        Source::AccountConfig { path: path.clone() },
+        Source::Profile {
+            name: "frugal".parse().unwrap(),
+            path: path.clone(),
+        },
+    ];
+    for source in sources {
+        let table: toml::Value = toml::Value::Table(
+            toml::from_str::<toml::Table>("provider = \"claude_code\"").unwrap(),
+        );
+        let mut layer = AiLayer::default();
+        let mut errors = Vec::new();
+        parse_table(&table, &source, &path, &mut layer, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut ai = AiConfig::default();
+        assert_eq!(ai.provider.value, "anthropic", "the default is unchanged");
+        ai.apply(&layer, &source);
+        assert_eq!(ai.provider.value, PROVIDER_CLAUDE_CODE);
+        assert_eq!(ai.provider.source, source);
+    }
+}
+
+#[test]
+fn an_unknown_provider_exits_2_naming_both() {
+    let home = Home::new();
+    write_account(&home, "[ai]\nprovider = \"openai\"\n");
+    let stderr = refused(&home, &["BTC/USDT", "1h"]);
+    let fix = stderr
+        .lines()
+        .find(|l| l.trim_start().starts_with("fix:"))
+        .unwrap_or_else(|| panic!("no fix line in:\n{stderr}"));
+    assert!(
+        fix.contains("\"anthropic\"") && fix.contains("\"claude_code\""),
+        "{fix}"
+    );
+}

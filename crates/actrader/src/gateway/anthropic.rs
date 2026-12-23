@@ -125,6 +125,10 @@ impl AnthropicProvider {
 }
 
 impl ModelProvider for AnthropicProvider {
+    fn name(&self) -> &'static str {
+        crate::config::ai::PROVIDER_ANTHROPIC
+    }
+
     fn complete(&self, req: ProviderRequest, timeout: Duration) -> ProviderFuture<'_> {
         Box::pin(self.send(req, timeout))
     }

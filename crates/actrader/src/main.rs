@@ -10,9 +10,11 @@ use actrader::audit::{self, perms};
 use actrader::cli::{self, Cli, Command};
 use actrader::clock::{Clock, SystemClock};
 use actrader::config::ResolvedConfig;
+use actrader::config::ai::PROVIDER_CLAUDE_CODE;
 use actrader::domain::state::InstanceState;
 use actrader::error::AppError;
 use actrader::exchange::{self, ConnectError};
+use actrader::gateway::claude_code;
 use actrader::ids::UuidV7Generator;
 use actrader::instance::{self, Deps};
 use actrader::output;
@@ -265,12 +267,21 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
     let record = store.get(&cli::parse_id(id)?)?;
     let market = store.market(&record);
     let audit = audit::summary::summarise(paths, &record.id);
-    // Only where the credential is, never the value; a store that cannot be used reads "not found".
-    let credential = output::AiCredentialStatus::of(
-        secrets::resolve(paths, std::env::var_os(secrets::ENV_VAR))
-            .ok()
-            .map(|c| c.source),
-    );
+    // The provider is the one this Instance was started with, not the one configured now. Only
+    // where a credential is, never the value; a store that cannot be used reads "not found".
+    let claude_code = record
+        .settings
+        .iter()
+        .any(|s| s.key == "ai.provider" && s.value == PROVIDER_CLAUDE_CODE);
+    let credential = if claude_code {
+        output::AiCredentialStatus::not_required()
+    } else {
+        output::AiCredentialStatus::of(
+            secrets::resolve(paths, std::env::var_os(secrets::ENV_VAR))
+                .ok()
+                .map(|c| c.source),
+        )
+    };
     // Policy halts are read from the risk-state sidecar, never from the trail.
     let halts: Vec<output::HaltView> = audit::risk_state_file::read(&paths.records_dir(&record.id))
         .ok()
@@ -289,7 +300,8 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
         .and_then(|view| view.book.as_ref())
         .map(|book| book.bid);
     let paper = output::PaperView::read(&paths.records_dir(&record.id), bid, record.state);
-    print_stdout(&if json {
+    let ai = audit::ai_availability_file::report(&paths.records_dir(&record.id), record.state);
+    let text = if json {
         output::with_paper_json(
             &output::status_json_halts(
                 &record,
@@ -309,6 +321,11 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
             &halts,
             paper.as_ref(),
         )
+    };
+    print_stdout(&if json {
+        output::with_ai_json(&text, ai.as_ref())
+    } else {
+        output::with_ai_text(&text, ai.as_ref())
     });
     Ok(())
 }
@@ -559,11 +576,18 @@ fn market_load_timeout() -> std::time::Duration {
 }
 
 async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
-    // The credential comes first: nothing is created or contacted without it (FR-029, FR-030).
-    let credential = secrets::resolve(&paths, std::env::var_os(secrets::ENV_VAR))?;
+    // Access to the model provider comes first: nothing is created or contacted without it
+    // (004 FR-029, FR-030; 008 FR-005). With Claude Code no API key is looked up (FR-003).
+    let access = if config.ai.provider.value == PROVIDER_CLAUDE_CODE {
+        let readiness = claude_code::start_check(|name| std::env::var_os(name)).await?;
+        instance::AiAccess::ClaudeCode(readiness.into_program()?)
+    } else {
+        let key = secrets::resolve(&paths, std::env::var_os(secrets::ENV_VAR))?;
+        instance::AiAccess::ApiKey(key)
+    };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let agents = instance::production_agents(
-        credential,
+        access,
         &config.ai,
         std::env::var(actrader::gateway::anthropic::URL_VAR).ok(),
         Arc::clone(&clock),
@@ -596,6 +620,9 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
             &started.records_dir(&deps.paths),
         ));
         print_stdout(&output::market_summary(&started.market_view()));
+        if config.ai.provider.value == PROVIDER_CLAUDE_CODE {
+            print_stdout(output::CLAUDE_CODE_NOTICE);
+        }
     }
     let cause = started.wait_for_stop().await;
     let record = started.stop(cause).await?;
