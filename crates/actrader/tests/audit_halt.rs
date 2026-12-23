@@ -135,6 +135,11 @@ impl Rig {
         read_lines(&self.deps.paths.trail_file(&self.id())).len()
     }
 
+    /// Entries the checkpoint vouches for: an append is complete once it is counted here.
+    fn checkpointed(&self) -> u64 {
+        Checkpoint::read(&self.deps.paths.checkpoint_file(&self.id())).map_or(0, |c| c.count)
+    }
+
     async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
         for _ in 0..200 {
             if done(self) {
@@ -164,7 +169,10 @@ const NO_RESUME: &str = "No automatic resume in this version: stop this Instance
 async fn a_trail_write_failure_halts_within_the_cycle_and_nothing_more_is_written() {
     let rig = rig().await;
     rig.close(1);
-    rig.until("the first record", |r| r.trail_len() == 1).await;
+    // The checkpoint, not the line: the line is there before it is synced, and a switch turned
+    // on in between would fail this first append.
+    rig.until("the first record", |r| r.checkpointed() == 1)
+        .await;
     assert_eq!(rig.started.snapshot().state, InstanceState::Running);
 
     rig.faults.trail.store(true, Ordering::SeqCst);
@@ -291,24 +299,35 @@ async fn when_the_lifecycle_record_cannot_be_written_the_reason_still_reaches_th
     assert!(page.body.contains("No automatic resume in this version"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_halted_process_that_dies_is_found_failed_with_the_halt_reason_kept() {
-    let rig = rig().await;
-    rig.faults.trail.store(true, Ordering::SeqCst);
-    rig.close(1);
-    rig.until("Halted", Rig::halted).await;
+#[test]
+fn a_halted_process_that_dies_is_found_failed_with_the_halt_reason_kept() {
+    // The Instance gets a runtime of its own: dropping it ends every task the Instance spawned,
+    // and with them the lifecycle lock, as the end of the process would.
+    let process = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rig = process.block_on(async {
+        let rig = rig().await;
+        rig.faults.trail.store(true, Ordering::SeqCst);
+        rig.close(1);
+        rig.until("Halted", Rig::halted).await;
+        rig
+    });
     let id = rig.id();
     let reason = rig.started.snapshot().state_reason;
     let paths = rig.deps.paths.clone();
     let clock = rig.clock.clone();
 
-    // The process goes away without a clean stop: the lifecycle lock is released.
+    // The process goes away without a clean stop.
     let Rig {
         _home: home,
         started,
         ..
     } = rig;
     drop(started);
+    drop(process);
     let found = Store::new(paths, clock).get(&id).unwrap();
     assert_eq!(found.state, InstanceState::Failed);
     assert_eq!(found.state_reason, "process exited without a clean stop");
