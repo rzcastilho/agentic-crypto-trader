@@ -68,6 +68,9 @@ pub type ProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ProviderResponse, ProviderError>> + Send + 'a>>;
 
 pub trait ModelProvider: Send + Sync {
+    /// The name written into usage records: `anthropic`, `claude_code`, or `scripted`.
+    fn name(&self) -> &'static str;
+
     /// Send one request, waiting at most `timeout`. Returns `Transport` on expiry.
     fn complete(&self, req: ProviderRequest, timeout: Duration) -> ProviderFuture<'_>;
 

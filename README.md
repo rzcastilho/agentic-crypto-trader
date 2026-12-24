@@ -121,7 +121,7 @@ ever ordered in this version), `abandoned` or `skipped`. Read it with `actrader 
 
 ### Credential
 
-`start` needs a model provider credential and refuses to start without one (exit 1, nothing
+With the default `anthropic` provider, `start` needs a model provider credential and refuses to start without one (exit 1, nothing
 created). It is never a command-line option. It is read from, in order:
 
 1. `<home>/config/secrets.toml`, key `ai_provider_api_key`. The file must be owner-only
@@ -142,7 +142,7 @@ An `[ai]` table in the account or profile configuration (the same layers as the 
 
 ```toml
 [ai]
-provider = "anthropic"                    # the only provider in this version
+provider = "anthropic"                    # or "claude_code", see "Claude Code provider"
 
 [ai.model]
 standard = "claude-sonnet-5-5"            # analysts
@@ -156,11 +156,63 @@ input_per_mtok = "3"
 output_per_mtok = "15"
 ```
 
+## Claude Code provider
+
+As an opt-in, the four agents can run through the [Claude Code](https://code.claude.com/docs)
+program on the same machine, under your own Claude subscription login, instead of the per-token
+Anthropic API. The default stays `anthropic`.
+
+### Setup
+
+1. Install Claude Code, version 2.1.356 or later.
+2. Sign in with your subscription, as the user that runs actrader: `claude auth login`.
+3. Select the provider:
+
+   ```toml
+   [ai]
+   provider = "claude_code"
+   ```
+
+No API key is needed, looked up or used. `claude` is found on `PATH`, or at
+`ACTRADER_CLAUDE_CODE_PATH` (an absolute path). `start` checks that the program runs and is signed
+in with a subscription, without making a model request, and creates no Instance when it is not.
+actrader never reads your login.
+
+### Limits, cost and terms
+
+- Agents share your plan's session and weekly limits with your own Claude use. At a limit, cycles
+  end with no entry and are tried again at the next candle. `status` and the dashboard show that AI
+  is unavailable and since when. Exits and protective stops keep working.
+- **Usage credits can cost money.** If they are turned on in your Claude account, requests past the
+  limit are billed, and actrader neither blocks nor detects this. Turn them off or set a monthly
+  spend limit on claude.ai under
+  [Settings > Usage](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans).
+- Cost is recorded as "unknown" unless you set `ai.price.*`. With prices set it is an estimate of
+  what the API would charge, not a bill.
+- The billing rules for this use of a subscription can change.
+- The provider's terms do not expressly cover unattended personal use. You decide whether yours
+  fits them, and accept that risk by selecting this provider.
+
+### What leaves the machine
+
+Each request runs `claude` once, with every tool disabled, no personal or project settings,
+memory, hooks or tool servers, and no saved session.
+
+- **Claude Code adds context to every request that actrader cannot remove: your account email**,
+  the date, the operating system, the shell, the working directory (`/`) and the model name.
+- The program gets a short allow-list of environment variables. API keys, actrader and exchange
+  secrets, proxy variables and `CLAUDE_CODE_OAUTH_TOKEN` are not passed, so a machine that needs a
+  proxy or that token cannot use this provider.
+- Policy your administrator manages for Claude Code still applies.
+- Stopping an Instance ends any request in progress. If actrader itself is killed (`SIGKILL`), a
+  request may keep running until it finishes.
+
 ## Environment
 
 | Variable | Effect |
 |---|---|
 | `ACTRADER_AI_API_KEY` | model provider credential, used when `secrets.toml` has none |
+| `ACTRADER_CLAUDE_CODE_PATH` | absolute path of the `claude` program, for the `claude_code` provider |
 | `ACTRADER_ANTHROPIC_URL` | override the model API base URL; `https://`, or `http://` for loopback hosts only |
 | `ACTRADER_HOME` | put configuration in `<home>/config` and state in `<home>/state` |
 | `ACTRADER_BINANCE_REST_URL` | override the exchange REST base URL; `http://` only for loopback hosts |

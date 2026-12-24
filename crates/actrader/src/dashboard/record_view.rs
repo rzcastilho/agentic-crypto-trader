@@ -86,6 +86,8 @@ pub struct AgentCard {
     pub state: String,
     pub reason: Option<String>,
     pub discrepancies: Vec<String>,
+    /// Tokens, cost and provider of the request behind this output.
+    pub usage: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +361,7 @@ fn snapshot(record: &crate::audit::record::DecisionRecordV4) -> SnapshotSection 
 fn agent_card(
     report: &AgentReport,
     discrepancies: &[crate::audit::record::Discrepancy],
+    usage: String,
 ) -> AgentCard {
     let output = report.structured_output.as_ref();
     let view = output
@@ -388,6 +391,7 @@ fn agent_card(
             .filter(|d| d.role == report.role)
             .map(|d| format!("{}: stated {}, computed {}", d.key, d.stated, d.computed))
             .collect(),
+        usage,
     }
 }
 
@@ -492,7 +496,10 @@ pub fn build(loaded: &LoadedRecord, ctx: &Context<'_>) -> DecisionRecordView {
     let agents: Vec<AgentCard> = base
         .reports
         .iter()
-        .map(|r| agent_card(r, &base.discrepancies))
+        .map(|r| {
+            let usage = crate::output::units(r.usage_ref.and_then(|i| base.usage.get(i)));
+            agent_card(r, &base.discrepancies, usage)
+        })
         .collect();
     let agents_note = agents
         .is_empty()
@@ -682,6 +689,11 @@ fn agents_markup(out: &mut String, view: &DecisionRecordView) {
                 esc(d)
             );
         }
+        let _ = writeln!(
+            out,
+            "<p data-field=\"usage\">Usage: {}</p>",
+            esc(&agent.usage)
+        );
         out.push_str("</article>\n");
     }
     out.push_str("</section>\n");

@@ -17,8 +17,10 @@ use super::{SettingView, Source, Sourced};
 use crate::agents::roles::{AgentRole, ModelTier};
 use crate::error::{AppError, ValueError};
 
-/// The only provider this version can talk to.
+/// The Anthropic API, the default.
 pub const PROVIDER_ANTHROPIC: &str = "anthropic";
+/// The installed Claude Code program, under the Operator's own subscription login (feature 008).
+pub const PROVIDER_CLAUDE_CODE: &str = "claude_code";
 
 pub const DEFAULT_MODEL_STANDARD: &str = "claude-sonnet-5-5";
 pub const DEFAULT_MODEL_ADVANCED: &str = "claude-opus-5-5";
@@ -189,12 +191,12 @@ fn text<'a>(setting: &str, value: &'a Value) -> Result<&'a str, ValueError> {
 
 fn provider(value: &Value) -> Result<String, ValueError> {
     let name = text("ai.provider", value)?;
-    if name == PROVIDER_ANTHROPIC {
+    if name == PROVIDER_ANTHROPIC || name == PROVIDER_CLAUDE_CODE {
         Ok(name.to_owned())
     } else {
         Err(ValueError::new(
             format!("ai.provider \"{name}\" is not supported"),
-            format!("use \"{PROVIDER_ANTHROPIC}\", the only provider this version supports"),
+            format!("use \"{PROVIDER_ANTHROPIC}\" or \"{PROVIDER_CLAUDE_CODE}\""),
         ))
     }
 }

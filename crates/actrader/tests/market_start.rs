@@ -240,6 +240,8 @@ fn the_snapshot_file_is_private_and_keeps_beating() {
 #[test]
 fn full_history_is_warmed_up_within_fifteen_seconds() {
     let (stub, home) = stub_home();
+    // A live feed: with a dead one the Instance also polls candles, on the same path.
+    let home = home.with_stream_url(stub.ws_url.clone());
     let s = home.start(&["BTC/USDT", "1h"]);
     assert!(
         s.summary

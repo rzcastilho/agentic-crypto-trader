@@ -48,21 +48,34 @@ pub struct Deps {
     pub agents: Option<crate::audit::cycle::AgentTeam>,
 }
 
-/// The production agent team: the Anthropic provider behind the gateway, the tier→model mapping
-/// and prices from the resolved `ai.*` settings. `url` is the `ACTRADER_ANTHROPIC_URL` override.
+/// What the selected provider needs to be reached (feature 008, data-model.md §1).
+#[derive(Debug)]
+pub enum AiAccess {
+    /// `ai.provider = "anthropic"`: the API key.
+    ApiKey(crate::secrets::AiCredential),
+    /// `ai.provider = "claude_code"`: the checked program.
+    ClaudeCode(crate::gateway::claude_code::ClaudeProgram),
+}
+
+/// The production agent team: the selected provider behind the gateway, the tier→model mapping
+/// and prices from the resolved `ai.*` settings. `url` is the `ACTRADER_ANTHROPIC_URL` override,
+/// used by the Anthropic provider only.
 pub fn production_agents(
-    credential: crate::secrets::AiCredential,
+    access: AiAccess,
     ai: &crate::config::ai::AiConfig,
     url: Option<String>,
     clock: Arc<dyn Clock>,
 ) -> Result<crate::audit::cycle::AgentTeam, AppError> {
-    let provider =
-        crate::gateway::anthropic::AnthropicProvider::from_env(credential.into_secret(), url)?;
-    let gateway = crate::gateway::Gateway::new(
-        Arc::new(provider),
-        clock,
-        crate::gateway::GatewayConfig::from_ai(ai),
-    );
+    let provider: Arc<dyn crate::gateway::provider::ModelProvider> = match access {
+        AiAccess::ApiKey(credential) => Arc::new(
+            crate::gateway::anthropic::AnthropicProvider::from_env(credential.into_secret(), url)?,
+        ),
+        AiAccess::ClaudeCode(program) => Arc::new(
+            crate::gateway::claude_code::ClaudeCodeProvider::new(program),
+        ),
+    };
+    let gateway =
+        crate::gateway::Gateway::new(provider, clock, crate::gateway::GatewayConfig::from_ai(ai));
     Ok(crate::audit::cycle::AgentTeam {
         gateway: Arc::new(gateway),
         news: production_news(),
@@ -142,6 +155,8 @@ pub struct Started {
     audit: SharedAudit,
     /// Compacts old bid/ask observations at start and every 24 hours; aborted on stop.
     retention: JoinHandle<()>,
+    /// Writes the AI availability sidecar on each change; ended with the Instance.
+    availability: Option<AvailabilityWriter>,
     /// The Instance's operational log (`oplog.jsonl`).
     oplog: Oplog,
     /// SIGINT and SIGTERM, registered before the Instance reports Running so no signal is missed.
@@ -247,6 +262,11 @@ impl Started {
         }
         if let Some(cycle) = self.cycle {
             cycle.finish().await;
+        }
+        // After the cycle, so that what its last request learnt is written.
+        if let Some((end, task)) = self.availability {
+            let _ = end.send(());
+            let _ = task.await;
         }
         // The listener closes now, but an open `/events` stream ends only once it reads a terminal
         // state: record it before waiting for the server, or the two wait for each other.
@@ -575,6 +595,13 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 activity: activity_sink.clone(),
             }))
             .with_activity(activity_sink.clone());
+            let availability = deps.agents.as_ref().map(|team| {
+                spawn_availability_writer(
+                    team.gateway.subscribe_availability(),
+                    deps.paths.records_dir(&owned.snapshot().id),
+                    &oplog,
+                )
+            });
             let runner = match &deps.agents {
                 Some(team) => runner.with_agents(team.clone()),
                 None => runner,
@@ -648,6 +675,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 execution,
                 audit: audit_head,
                 retention,
+                availability,
                 oplog,
                 signals,
             })
@@ -662,6 +690,43 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             ))
         }
     }
+}
+
+/// How to end the sidecar writer, and its task.
+type AvailabilityWriter = (oneshot::Sender<()>, JoinHandle<()>);
+
+/// Write the sidecar at every change the gateway publishes. A write that fails is logged and
+/// nothing else: it never touches a cycle.
+fn spawn_availability_writer(
+    mut changes: tokio::sync::watch::Receiver<Option<crate::gateway::availability::AiAvailability>>,
+    records_dir: std::path::PathBuf,
+    oplog: &Oplog,
+) -> AvailabilityWriter {
+    use tracing::instrument::WithSubscriber as _;
+    let (end, mut ended) = oneshot::channel();
+    let task = async move {
+        let write = |state: Option<crate::gateway::availability::AiAvailability>| {
+            if let Some(state) = state
+                && let Err(error) = audit::ai_availability_file::write(&records_dir, &state)
+            {
+                tracing::warn!(cause = %error, "the AI availability notice could not be written");
+            }
+        };
+        loop {
+            tokio::select! {
+                biased;
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let state = changes.borrow_and_update().clone();
+                    write(state);
+                }
+                _ = &mut ended => break,
+            }
+        }
+    };
+    (end, tokio::spawn(task.with_subscriber(oplog.dispatch())))
 }
 
 /// Ticks the market driver may queue for the execution task before it waits.

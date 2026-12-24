@@ -812,6 +812,8 @@ impl DecisionRecordV3 {
 
 /// The fourth record format (feature 006): format 3 plus the event-cycle fields.
 pub const RECORD_FORMAT_V4: u32 = 4;
+/// Format 4 plus the provider name in every usage entry (feature 008). Same in-memory type.
+pub const RECORD_FORMAT_V5: u32 = 5;
 
 /// Which outcomes a cycle may produce (`DecisionRecordV4.allowed_outcomes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -882,14 +884,14 @@ impl DecisionRecordV4 {
         }
     }
 
-    /// A record about to be written: format 4.
+    /// A record about to be written: format 5.
     pub fn new(
         mut base: DecisionRecordV3,
         event_reference_bid: Option<Decimal>,
         allowed_outcomes: AllowedOutcomes,
         discard: Option<Discard>,
     ) -> Self {
-        base.base.versions.record_format = RECORD_FORMAT_V4;
+        base.base.versions.record_format = RECORD_FORMAT_V5;
         Self {
             base,
             event_reference_bid,
@@ -905,8 +907,11 @@ impl DecisionRecordV4 {
 
     /// The rules of contracts/trail-entries-v4.md on top of the format 3 ones.
     pub fn validate(&self) -> Result<(), RecordError> {
-        if self.base.base.versions.record_format != RECORD_FORMAT_V4 {
-            return Err(RecordError::new("versions.record_format", "must be 4"));
+        if !matches!(
+            self.base.base.versions.record_format,
+            RECORD_FORMAT_V4 | RECORD_FORMAT_V5
+        ) {
+            return Err(RecordError::new("versions.record_format", "must be 4 or 5"));
         }
         self.base.base.validate()?;
         self.base.validate_policy_fields()?;
@@ -1095,16 +1100,37 @@ impl DecisionRecordV2 {
         }
         if !matches!(
             self.versions.record_format,
-            RECORD_FORMAT_V2 | RECORD_FORMAT_V3 | RECORD_FORMAT_V4
+            RECORD_FORMAT_V2 | RECORD_FORMAT_V3 | RECORD_FORMAT_V4 | RECORD_FORMAT_V5
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 2, 3 or 4",
+                "must be 2, 3, 4 or 5",
             ));
         }
+        self.validate_providers()?;
         self.validate_outcome()?;
         self.validate_agents()?;
         self.validate_entry_and_costs()
+    }
+
+    /// Format 5 names the provider of every request; older formats never do.
+    fn validate_providers(&self) -> Result<(), RecordError> {
+        let named = self.versions.record_format >= RECORD_FORMAT_V5;
+        let ok = self.usage.iter().all(|u| match &u.provider {
+            Some(name) => named && !name.is_empty(),
+            None => !named,
+        });
+        if ok {
+            return Ok(());
+        }
+        Err(RecordError::new(
+            "usage.provider",
+            if named {
+                "is required and must not be empty"
+            } else {
+                "is not part of this record format"
+            },
+        ))
     }
 
     fn validate_outcome(&self) -> Result<(), RecordError> {

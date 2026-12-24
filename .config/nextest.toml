@@ -1,0 +1,4 @@
+# A wall-clock latency assertion: run it with no other test competing for the CPU and the disk.
+[[profile.default.overrides]]
+filter = "test(=a_stop_reacts_within_a_hundred_milliseconds_in_process)"
+threads-required = "num-test-threads"

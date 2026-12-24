@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use super::activity::ActivityLog;
 use super::chart;
 use super::view::{self, InstanceViewState, Integrity};
+use crate::audit::ai_availability_file;
 use crate::audit::cycle::SharedAudit;
 use crate::audit::latest;
 use crate::audit::records::{RecordIndex, RecordsError};
@@ -301,6 +302,7 @@ impl Gatherer {
         }
         let risk_state = risk_state_file::read(records_dir).ok().flatten();
         let latest = self.latest_evaluation(&trail, trail_len);
+        let ai = ai_availability_file::report(records_dir, record.state);
         let limits = limits_of(record);
         let stored = self.candles.as_ref().map_or(&[][..], |(_, c)| c.as_slice());
         let trades = self
@@ -327,6 +329,7 @@ impl Gatherer {
                 now,
                 risk_state: risk_state.as_ref(),
                 latest: latest.as_ref(),
+                ai: ai.as_ref(),
                 limit_of: &|key| limits(key),
                 integrity,
             },

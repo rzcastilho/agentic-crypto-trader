@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use super::chart;
 use super::html::{Shell, esc, help_term, page};
 use super::risk_panel::{RiskPanelEntry, Scope, Status};
-use super::view::{EXITS_KEEP_WORKING, HaltBanner, InstanceViewState, Integrity, PositionPanel};
+use super::view::{
+    AiBanner, EXITS_KEEP_WORKING, HaltBanner, InstanceViewState, Integrity, PositionPanel,
+};
 
 fn field(out: &mut String, name: &str, value: &str) {
     let _ = write!(
@@ -377,6 +379,29 @@ pub fn halts(halts: &[HaltBanner]) -> String {
     out
 }
 
+/// The AI availability banner (`#ai-unavailable`), beside the halts. Empty and hidden when there
+/// is none, so the script can fill it when one starts.
+fn ai_unavailable(banner: Option<&AiBanner>) -> String {
+    let Some(banner) = banner else {
+        return "<section id=\"ai-unavailable\" role=\"status\" hidden>\n</section>\n".to_owned();
+    };
+    let heading = if banner.reason == "unknown" {
+        "AI availability unknown"
+    } else {
+        "AI unavailable"
+    };
+    let since = banner
+        .since
+        .as_ref()
+        .map(|at| format!(", since {}", esc(at)))
+        .unwrap_or_default();
+    format!(
+        "<section id=\"ai-unavailable\" role=\"status\">\n<strong>{heading}.</strong> \
+         {}{since}. {EXITS_KEEP_WORKING}\n</section>\n",
+        esc(&banner.detail),
+    )
+}
+
 fn risk_row(entry: &RiskPanelEntry) -> String {
     let class = match entry.status {
         Status::WellInside => "inside",
@@ -447,6 +472,7 @@ pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String 
     body.push_str(&integrity_warning(&state.integrity));
     body.push_str(&final_state(state));
     body.push_str(&halts(&state.halts));
+    body.push_str(&ai_unavailable(state.ai_unavailable.as_ref()));
     body.push_str(&first_cycle(state));
     body.push_str(&no_action_note(state));
     let last_data = state.connection.last_market_data_at.as_deref();

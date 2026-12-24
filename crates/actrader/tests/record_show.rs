@@ -4,11 +4,17 @@
 mod common;
 
 use std::process::Output;
+use std::sync::Arc;
 
+use actrader::audit::trail::TrailWriter;
+use actrader::clock::ManualClock;
 use actrader::ids::{IdGenerator, SequenceIdGenerator};
 use common::Home;
-use common::trail::{TrailBuilder, V2Kind, checkpoint_path, prepared_instance, trail_path};
+use common::trail::{
+    TrailBuilder, V2Kind, checkpoint_path, decision_v5, prepared_instance, trail_path,
+};
 use serde_json::Value;
+use time::macros::datetime;
 
 /// A stopped Instance whose trail holds `v1` v1 entries followed by one v2 entry per `kinds`.
 fn prepared(v1: u64, kinds: &[V2Kind]) -> (Home, String, common::trail::BuiltTrail) {
@@ -404,4 +410,49 @@ fn json_adds_the_policy_fields_for_every_format() {
     assert_eq!(doc["record"]["policy_evaluations"], serde_json::json!([]));
     assert!(doc["record"]["policy_note"].is_null());
     assert!(doc["record"]["risk_state"].is_null());
+}
+
+#[test]
+fn each_usage_line_names_its_provider_or_says_it_was_not_recorded() {
+    let (home, id, built) = prepared(0, &[V2Kind::Declined]);
+    let clock = Arc::new(ManualClock::new(datetime!(2026-12-20 18:00:00 UTC)));
+    let mut writer =
+        TrailWriter::open(&trail_path(&home, &id), &checkpoint_path(&home, &id), clock).unwrap();
+    let ids = SequenceIdGenerator::new();
+    for _ in 0..100 {
+        ids.next_id();
+    }
+    let new = decision_v5(&ids, built.instance_id, 5, V2Kind::Declined);
+    writer.append_decision_v4(&new).unwrap();
+    drop(writer);
+
+    let text = out(&show(&home, &[&id]));
+    assert!(text.contains("format v5)"), "{text}");
+    let usage: Vec<&str> = text.lines().filter(|l| l.contains("Usage:")).collect();
+    assert!(!usage.is_empty(), "{text}");
+    assert!(
+        usage.iter().all(|l| l.ends_with(", provider anthropic")),
+        "{usage:?}"
+    );
+    let json: Value = serde_json::from_str(&out(&show(&home, &[&id, "--json"]))).unwrap();
+    let usage = json["record"]["usage"].as_array().unwrap();
+    assert!(usage.iter().all(|u| u["provider"] == "anthropic"), "{json}");
+
+    let old = built.record_ids[0].to_string();
+    let text = out(&show(&home, &[&id, "--id", &old]));
+    let usage: Vec<&str> = text.lines().filter(|l| l.contains("Usage:")).collect();
+    assert!(!usage.is_empty(), "{text}");
+    assert!(
+        usage.iter().all(|l| l.ends_with(", provider not recorded")),
+        "{usage:?}"
+    );
+    let json: Value =
+        serde_json::from_str(&out(&show(&home, &[&id, "--id", &old, "--json"]))).unwrap();
+    let usage = json["record"]["usage"].as_array().unwrap();
+    assert!(
+        usage
+            .iter()
+            .all(|u| u.as_object().unwrap().get("provider") == Some(&Value::Null)),
+        "{json}"
+    );
 }

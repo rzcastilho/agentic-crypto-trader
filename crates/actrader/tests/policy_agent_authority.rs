@@ -263,7 +263,7 @@ impl Rig {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
                 (envelope.kind != actrader::audit::envelope::EntryKind::RiskEvent).then(|| {
-                    assert_eq!(envelope.v, 4);
+                    assert_eq!(envelope.v, 5);
                     decode_decision_v3(&envelope).unwrap()
                 })
             })

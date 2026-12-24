@@ -20,8 +20,8 @@ use super::checkpoint::Checkpoint;
 use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
 use super::record::{
     Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
-    EXECUTION_ENVELOPE_VERSION, ExecutionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3,
-    RECORD_FORMAT_V4, RecordError, RiskEventEntry,
+    EXECUTION_ENVELOPE_VERSION, ExecutionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3, RecordError,
+    RiskEventEntry,
 };
 use super::verify::record_id_at;
 use crate::clock::Clock;
@@ -406,7 +406,8 @@ impl TrailWriter {
         Ok((appended, receipt))
     }
 
-    /// Append one Decision Record of the current format (`v = 4`): the cycle's decision with its
+    /// Append one Decision Record of the current format (`v = 5`, or `4` for a record built as
+    /// that format): the cycle's decision with its
     /// policy evaluations and the event-cycle fields. The receipt comes back only once the entry
     /// is durable and the checkpoint is replaced (FR-009).
     pub fn append_decision_v4(
@@ -415,8 +416,10 @@ impl TrailWriter {
     ) -> Result<(Appended, AppendReceipt), TrailError> {
         let json = record.to_json().map_err(TrailError::Rejected)?;
         let close = record.base.base.candle_close_time;
-        self.check_decision_order(close, RECORD_FORMAT_V4)?;
-        let appended = self.append_entry(RECORD_FORMAT_V4, EntryKind::Decision, json)?;
+        // `to_json` validated the format as 4 or 5; the envelope carries the same number.
+        let version = record.base.base.versions.record_format;
+        self.check_decision_order(close, version)?;
+        let appended = self.append_entry(version, EntryKind::Decision, json)?;
         self.head.last_close = Some(close);
         let receipt = AppendReceipt::from_append(appended.seq);
         Ok((appended, receipt))

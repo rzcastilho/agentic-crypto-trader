@@ -46,6 +46,11 @@ description = "Run the ignored live Anthropic tests (real API; needs network and
 env = { ACTRADER_LIVE_AI = "1" }
 run = "cargo test -p actrader --test live_anthropic --locked -- --ignored"
 
+[tasks.test-live-claude-code]
+description = "Run the ignored live Claude Code tests (real program; needs a subscription login; uses plan allowance)"
+env = { ACTRADER_LIVE_CLAUDE = "1" }
+run = "cargo test -p actrader --test live_claude_code --locked -- --ignored --nocapture"
+
 [tasks.fixtures]
 description = "Regenerate the indicator oracle fixtures (ignored generator test)"
 run = "cargo test -p actrader --test indicator_oracle --locked -- --ignored generate_fixtures"

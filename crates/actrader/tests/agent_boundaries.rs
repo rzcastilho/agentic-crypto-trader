@@ -136,3 +136,33 @@ fn only_the_gateway_and_the_start_wiring_name_the_production_provider() {
         );
     }
 }
+
+// ---- 008: one door to another program ------------------------------------------------------
+
+#[test]
+fn only_the_claude_code_adapter_starts_a_process() {
+    for file in all_sources() {
+        let path = file.display().to_string();
+        if path.ends_with("gateway/claude_code.rs") {
+            continue;
+        }
+        let text = production_code(&file);
+        for word in ["process::Command", "Command::new", "process::{Command"] {
+            assert!(!text.contains(word), "{path} mentions `{word}`");
+        }
+    }
+}
+
+#[test]
+fn only_the_adapter_and_the_start_wiring_name_the_claude_code_provider() {
+    for file in all_sources() {
+        let path = file.display().to_string();
+        if path.ends_with("gateway/claude_code.rs") || path.ends_with("instance.rs") {
+            continue;
+        }
+        assert!(
+            !production_code(&file).contains("ClaudeCodeProvider"),
+            "{path} reaches the provider around the gateway"
+        );
+    }
+}

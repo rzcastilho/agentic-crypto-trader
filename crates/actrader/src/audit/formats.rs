@@ -311,7 +311,7 @@ mod entry_v3 {
     }
 }
 
-/// Decoder for record format 4 (contracts/trail-entries-v4.md): a decision is the format 3 body
+/// Decoder for record formats 4 and 5 (contracts/trail-entries-v4.md, trail-entry-v5.md): a decision is the format 3 body
 /// plus the event-cycle fields; a correction keeps the v1 shape; a `risk_event` keeps the v3
 /// shape; an `execution` entry (envelope `v = 1`) is read here.
 mod entry_v4 {
@@ -321,8 +321,14 @@ mod entry_v4 {
     };
 
     pub(super) fn decision(envelope: &Envelope) -> Result<DecisionRecordV4, DecodeError> {
-        DecisionRecordV4::from_json(envelope.entry_bytes())
-            .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+        let record = DecisionRecordV4::from_json(envelope.entry_bytes())
+            .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+        if record.base.base.versions.record_format != envelope.v {
+            return Err(DecodeError::Unreadable(
+                "the entry body: versions.record_format differs from the envelope".into(),
+            ));
+        }
+        Ok(record)
     }
 
     pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
@@ -381,10 +387,10 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_reported_even_when_it_added_fields() {
-        let text = line(5, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
+        let text = line(6, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
         assert_eq!(
             decode_envelope(text.as_bytes()).unwrap_err(),
-            DecodeError::Unsupported { version: 5 }
+            DecodeError::Unsupported { version: 6 }
         );
     }
 

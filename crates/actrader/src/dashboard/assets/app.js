@@ -288,6 +288,21 @@
     });
   }
 
+  // The AI availability banner, filled and emptied as the state changes; text nodes only.
+  function applyAi(state) {
+    var section = document.getElementById('ai-unavailable');
+    if (!section) { return; }
+    var ai = state.ai_unavailable;
+    section.replaceChildren();
+    section.hidden = !ai;
+    if (!ai) { return; }
+    var heading = ai.reason === 'unknown' ? 'AI availability unknown.' : 'AI unavailable.';
+    section.appendChild(el('strong', heading));
+    section.appendChild(document.createTextNode(
+      ' ' + ai.detail + (ai.since ? ', since ' + ai.since : '') +
+      '. Exits and protective stops keep working.'));
+  }
+
   // Risk rows: bar width from the fraction, the status always in words.
   function applyRisk(state) {
     var rows = document.querySelectorAll('#risk tr[data-limit]');
@@ -367,6 +382,7 @@
   function apply(state) {
     document.documentElement.setAttribute('data-version', String(state.version));
     applyHalts(state);
+    applyAi(state);
     if (document.getElementById('decision-record')) {
       applyRecord(state);
       return;
