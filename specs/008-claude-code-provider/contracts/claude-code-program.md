@@ -48,13 +48,15 @@ without a preceding valid `init` event is not accepted.
 | `is_error`, `billing_error` | `Rejected 402` | the Claude account refused the request for billing reasons |
 | `is_error`, `model_not_found` or status 404 | `Rejected 404` | the configured model is not available on this Claude plan |
 | `is_error`, `invalid_request` or another 4xx except 408 | `Rejected <status or 400>` | the request was refused |
-| `subtype = error_max_structured_output_retries` (the program marks it `is_error`) | `NoToolCall` with units | — |
+| `subtype = error_max_structured_output_retries` (the program marks it `is_error`) | `SchemaMismatch` with units and the fields at fault | — |
 | `is_error`, anything else | `Transport` | the Claude service failed temporarily |
 | `subtype = success`, `structured_output` is an object | `ToolInput` with units | — |
 | `subtype = success`, otherwise | `NoToolCall` with units | — |
 | No readable `result`, other subtype, or output too large | `Transport` | the Claude Code program gave no readable answer |
 
-The program's own text is never copied into a message, log or record. Nothing arriving after the
+The program's own text is never copied into a message, log or record. Of a schema error only the
+field paths are kept, and only when made of indexes and names of the request's own schema; the usage
+record's outcome stays `no_tool_call`. Nothing arriving after the
 time limit is used. `Rejected` is not retried; `Transport` is retried once by the gateway.
 
 The category is read from `error` on the `result` event or on an `assistant` event before it.

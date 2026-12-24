@@ -55,6 +55,7 @@ async fn every_role_schema_gets_a_tool_call_that_parses_or_fails_validation_clea
                 let _: Result<(), String> = validate(role, &raw);
             }
             ProviderReply::NoToolCall => panic!("{role}: the requested tool call returned none"),
+            ProviderReply::SchemaMismatch(fields) => panic!("{role}: schema mismatch: {fields:?}"),
         }
     }
 }

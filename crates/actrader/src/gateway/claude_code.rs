@@ -340,7 +340,9 @@ impl ClaudeCodeProvider {
         let ((), result) = exchanged?;
         // Whatever has not exited by then is killed with its group.
         let _ = tokio::time::timeout(reserve.min(EXIT_LIMIT), child.wait()).await;
-        result.map_or_else(unreadable, |(event, seen)| outcome(&event, &seen))
+        result.map_or_else(unreadable, |(event, seen)| {
+            outcome(&event, &seen, req.tool_schema)
+        })
     }
 }
 
@@ -468,8 +470,50 @@ fn refusal(result: &Value, seen: &Seen) -> Option<ProviderError> {
     )
 }
 
+/// No more fields than this are named for one refused answer.
+const FIELDS_LIMIT: usize = 10;
+
+/// The fields the program's schema errors point at (`/evidence/7/value:`), as
+/// `evidence[7].value`. Only indexes and names found in `schema` pass, so none of the program's
+/// or the model's own text does.
+fn mismatched_fields(result: &Value, schema: &str) -> Vec<String> {
+    let field = |pointer: &str| {
+        let mut path = String::new();
+        for part in pointer.split('/') {
+            if !part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit()) {
+                path.push_str(&format!("[{part}]"));
+            } else if !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                && schema.contains(&format!("\"{part}\":"))
+            {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(part);
+            } else {
+                return None;
+            }
+        }
+        Some(path)
+    };
+    let mut fields = Vec::new();
+    for error in result["errors"].as_array().into_iter().flatten() {
+        let pointers = error
+            .as_str()
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix('/')?.strip_suffix(':'));
+        for found in pointers.filter_map(field) {
+            if fields.len() < FIELDS_LIMIT && !fields.contains(&found) {
+                fields.push(found);
+            }
+        }
+    }
+    fields
+}
+
 /// The `result` event as a reply (§4).
-fn outcome(result: &Value, seen: &Seen) -> Result<ProviderResponse, ProviderError> {
+fn outcome(result: &Value, seen: &Seen, schema: &str) -> Result<ProviderResponse, ProviderError> {
     let units = |key: &str| result["usage"][key].as_u64().unwrap_or(0);
     let answered = |reply| {
         Ok(ProviderResponse {
@@ -486,7 +530,9 @@ fn outcome(result: &Value, seen: &Seen) -> Result<ProviderResponse, ProviderErro
     }
     // The answer did not fit the schema: a validation failure. The program marks it an error.
     if result["subtype"] == "error_max_structured_output_retries" {
-        return answered(ProviderReply::NoToolCall);
+        return answered(ProviderReply::SchemaMismatch(mismatched_fields(
+            result, schema,
+        )));
     }
     if result["is_error"] == true {
         return Err(ProviderError::Transport(

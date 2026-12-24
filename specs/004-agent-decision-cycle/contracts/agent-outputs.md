@@ -13,7 +13,8 @@ Common rules (all roles):
   and recorded as Ignored Control Attempts (research B15); any *other* unknown key fails.
 - `reasoning`: string (stored ≤ 8,000 chars). `invalidation`: non-empty string ≤ 1,000.
 - `evidence`: array (≤ 30) of `{"key": string, "value": decimal-string}`; keys index
-  `agent_snapshot.evidence_keys`.
+  `agent_snapshot.evidence_keys`. Only here may the decimal be negative
+  (`^-?[0-9]+(\.[0-9]+)?$`): indicators such as MACD are cited exactly as shown.
 - Validation errors are given back on the single retry as `path: problem` lines.
 
 ## Tool `submit_market_analysis` (market_analyst)

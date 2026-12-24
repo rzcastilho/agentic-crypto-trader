@@ -17,6 +17,7 @@ pub struct ProviderRequest {
 pub enum ProviderReply {
     ToolInput(serde_json::Value), // raw, unvalidated
     NoToolCall,                   // validation failure upstream, never an entry
+    SchemaMismatch(Vec<String>),  // refused by the provider against the schema: the fields at fault; same handling
 }
 
 pub struct ProviderResponse { pub reply: ProviderReply, pub input_units: u64, pub output_units: u64 }
