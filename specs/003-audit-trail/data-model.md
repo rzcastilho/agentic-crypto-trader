@@ -36,7 +36,7 @@ Schema: [contracts/trail-entry.schema.json](./contracts/trail-entry.schema.json)
 |---|---|---|
 | `record_id` | UUID v7 string | from injected `IdGenerator` (FR-020); unique, never reused |
 | `instance_id` | UUID string | owning Instance |
-| `cycle_time` | UTC time | handling start (candle close confirmed) |
+| `cycle_time` | UTC time | handling start (candle close confirmed); `candle_close_time` when the machine clock reads earlier |
 | `trigger` | `"scheduled"` | only value in this feature |
 | `candle_close_time` | UTC time | close time of the candle this cycle is for (dedup key) |
 | `written_at` | UTC time | time the record was assembled for writing |
