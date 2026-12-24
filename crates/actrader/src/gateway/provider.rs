@@ -28,6 +28,9 @@ pub enum ProviderReply {
     ToolInput(serde_json::Value),
     /// A response without the required tool call: a validation failure upstream, never an entry.
     NoToolCall,
+    /// The provider itself refused the tool input against the schema: also a validation failure.
+    /// Holds the fields at fault when known (`evidence[7].value`), never the model's text.
+    SchemaMismatch(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

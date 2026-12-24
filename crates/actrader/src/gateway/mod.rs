@@ -399,7 +399,11 @@ impl Gateway {
                 Ok(response) => {
                     let kind = match response.reply {
                         ProviderReply::ToolInput(_) => UsageOutcome::Ok,
-                        ProviderReply::NoToolCall => UsageOutcome::NoToolCall,
+                        // Trail format 5 has no outcome of its own for a mismatch; the report's
+                        // validation error tells the two apart.
+                        ProviderReply::NoToolCall | ProviderReply::SchemaMismatch(_) => {
+                            UsageOutcome::NoToolCall
+                        }
                     };
                     if matches!(response.reply, ProviderReply::ToolInput(_)) {
                         self.availability.send_if_modified(availability::succeeded);

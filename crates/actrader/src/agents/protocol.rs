@@ -200,6 +200,9 @@ async fn run_agent<T: Output>(request: Request<'_, T>) -> Result<Answer<T>, Fail
             crate::gateway::provider::ProviderReply::NoToolCall => {
                 Err("output: the response did not call the required tool".to_owned())
             }
+            crate::gateway::provider::ProviderReply::SchemaMismatch(fields) => {
+                Err(schema_mismatch(fields))
+            }
         };
         match parsed {
             Ok(typed) => {
@@ -233,6 +236,18 @@ async fn run_agent<T: Output>(request: Request<'_, T>) -> Result<Answer<T>, Fail
         }
     }
     unreachable!("the loop returns on its second attempt")
+}
+
+/// What the record and the retry say about an answer the provider refused against the schema.
+fn schema_mismatch(fields: &[String]) -> String {
+    if fields.is_empty() {
+        return "output: the answer did not match the tool's schema".to_owned();
+    }
+    fields
+        .iter()
+        .map(|field| format!("{field}: did not match the tool's schema"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn no_action(

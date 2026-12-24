@@ -105,11 +105,7 @@ async fn success_is_the_tool_input_with_cached_input_counted() {
 
 #[tokio::test]
 async fn an_answer_without_a_structured_object_is_no_tool_call_with_units() {
-    for scenario in [
-        Scenario::NoStructured,
-        Scenario::NotAnObject,
-        Scenario::MaxRetries,
-    ] {
+    for scenario in [Scenario::NoStructured, Scenario::NotAnObject] {
         let (_fake, result) = answer(scenario).await;
         let response = result.unwrap();
         assert_eq!(response.reply, ProviderReply::NoToolCall);
@@ -118,6 +114,31 @@ async fn an_answer_without_a_structured_object_is_no_tool_call_with_units() {
             (INPUT_UNITS, UNITS.3)
         );
     }
+}
+
+#[tokio::test]
+async fn an_answer_refused_by_the_schema_is_a_mismatch_with_units() {
+    let (_fake, result) = answer(Scenario::MaxRetries).await;
+    let response = result.unwrap();
+    assert_eq!(response.reply, ProviderReply::SchemaMismatch(vec![]));
+    assert_eq!(
+        (response.input_units, response.output_units),
+        (INPUT_UNITS, UNITS.3)
+    );
+}
+
+#[tokio::test]
+async fn a_mismatch_names_the_fields_of_the_schema_and_no_other_text() {
+    let refused = json!({"type":"result","subtype":"error_max_structured_output_retries",
+        "is_error":true,"errors":["Failed to provide valid structured output after 1 attempts \
+        — last StructuredOutput error: Output does not match required schema: \
+        /evidence/9/value: must match pattern \"^[0-9]+$\", /trend: PROGRAM-TEXT-MARKER, \
+        /trend: again, /secret_marker/0: x, /evidence/MARKER: x"]});
+    let (_fake, result) = answer(Scenario::Events(vec![init_event(), refused])).await;
+    assert_eq!(
+        result.unwrap().reply,
+        ProviderReply::SchemaMismatch(vec!["evidence[9].value".into(), "trend".into()])
+    );
 }
 
 #[tokio::test]

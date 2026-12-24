@@ -202,7 +202,9 @@ impl Problems {
             if item.key.trim().is_empty() {
                 self.add(&format!("evidence[{i}].key"), "must not be empty");
             }
-            self.decimal(&format!("evidence[{i}].value"), &item.value);
+            if let Err(problem) = evidence_decimal(&item.value) {
+                self.add(&format!("evidence[{i}].value"), problem);
+            }
         }
     }
 }
@@ -218,6 +220,15 @@ pub fn decimal(text: &str) -> Result<Decimal, String> {
     }
     text.parse::<Decimal>()
         .map_err(|_| format!("\"{text}\" is out of range"))
+}
+
+/// A cited figure: a decimal string that may be negative, as an indicator such as MACD can be.
+fn evidence_decimal(text: &str) -> Result<Decimal, String> {
+    match text.strip_prefix('-') {
+        Some(magnitude) => decimal(magnitude).map(|value| -value),
+        None => decimal(text),
+    }
+    .map_err(|_| format!("\"{text}\" is not a decimal string like \"12.5\" or \"-0.5\""))
 }
 
 impl MarketAnalysis {
@@ -491,6 +502,27 @@ mod tests {
         let mut raw = market();
         raw["view"] = json!("no_data");
         assert!(MarketAnalysis::parse(&raw).unwrap_err().contains("view:"));
+    }
+
+    #[test]
+    fn evidence_may_be_negative_but_prices_and_quantities_may_not() {
+        let mut raw = market();
+        raw["evidence"][0] = json!({"key":"4h.macd_histogram","value":"-0.00000001"});
+        assert!(MarketAnalysis::parse(&raw).is_ok());
+        for bad in ["-", "--1", "+1", "-.5", "- 1", "-1e3"] {
+            raw["evidence"][0]["value"] = json!(bad);
+            let error = MarketAnalysis::parse(&raw).unwrap_err();
+            assert!(error.contains("evidence[0].value"), "{bad}: {error}");
+        }
+        let mut raw = market();
+        raw["key_levels"][0]["price"] = json!("-99.5");
+        assert!(MarketAnalysis::parse(&raw).is_err());
+        let mut raw = entry();
+        raw["proposal"]["stop_price"] = json!("-95");
+        assert!(StrategistOutput::parse(&raw).is_err());
+        let mut raw = entry();
+        raw["proposal"]["requested_quantity"] = json!("-1");
+        assert!(StrategistOutput::parse(&raw).is_err());
     }
 
     #[test]

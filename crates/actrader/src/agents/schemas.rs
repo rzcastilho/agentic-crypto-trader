@@ -15,7 +15,7 @@ pub const SUBMIT_MARKET_ANALYSIS: &str = r##"{"type":"object","additionalPropert
 "invalidation":{"type":"string","minLength":1,"maxLength":1000},
 "evidence":{"$ref":"#/$defs/evidence"},
 "reasoning":{"type":"string"}},
-"$defs":{"evidence":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["key","value"],"properties":{"key":{"type":"string"},"value":{"type":"string","pattern":"^[0-9]+(\\.[0-9]+)?$"}}}}}}"##;
+"$defs":{"evidence":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["key","value"],"properties":{"key":{"type":"string"},"value":{"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}}}}}}"##;
 
 pub const SUBMIT_NEWS_ANALYSIS: &str = r##"{"type":"object","additionalProperties":false,
 "required":["view","confidence","events","source_reliability","invalidation","evidence","reasoning"],
@@ -27,7 +27,7 @@ pub const SUBMIT_NEWS_ANALYSIS: &str = r##"{"type":"object","additionalPropertie
 "invalidation":{"type":"string","minLength":1,"maxLength":1000},
 "evidence":{"$ref":"#/$defs/evidence"},
 "reasoning":{"type":"string"}},
-"$defs":{"evidence":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["key","value"],"properties":{"key":{"type":"string"},"value":{"type":"string","pattern":"^[0-9]+(\\.[0-9]+)?$"}}}}}}"##;
+"$defs":{"evidence":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["key","value"],"properties":{"key":{"type":"string"},"value":{"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}}}}}}"##;
 
 pub const SUBMIT_STRATEGY_DECISION: &str = r##"{"type":"object","additionalProperties":false,
 "required":["decision","invalidation","reasoning"],
@@ -52,7 +52,7 @@ pub const SUBMIT_STRATEGY_DECISION: &str = r##"{"type":"object","additionalPrope
  "properties":{"kind":{"enum":["hold","adjust_stop","partial_exit","full_exit"]},"new_stop":{"type":"string"},"quantity":{"type":"string"}}},
 "invalidation":{"type":"string","minLength":1,"maxLength":1000},
 "reasoning":{"type":"string"}},
-"$defs":{"evidence":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["key","value"],"properties":{"key":{"type":"string"},"value":{"type":"string","pattern":"^[0-9]+(\\.[0-9]+)?$"}}}}}}"##;
+"$defs":{"evidence":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["key","value"],"properties":{"key":{"type":"string"},"value":{"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}}}}}}"##;
 
 pub const SUBMIT_RISK_VERDICT: &str = r##"{"type":"object","additionalProperties":false,
 "required":["verdict","reasons","concerns","invalidation","reasoning"],

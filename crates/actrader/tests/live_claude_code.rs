@@ -38,7 +38,9 @@ fn snapshot() -> Value {
             candle("100.8", "102.0", "100.6", "101.7"),
             candle("101.7", "103.0", "101.4", "102.6"),
         ]},
-        "indicators": {"5m": {"ema_20": {"latest": "101.1"}, "rsi_14": {"latest": "61.2"}}},
+        "indicators": {"5m": {"ema_20": {"latest": "101.1"}, "rsi_14": {"latest": "61.2"},
+            // Negative, as MACD often is: evidence must be able to cite it.
+            "macd_histogram": {"latest": "-0.3"}}},
         "book": {"best_bid": "102.5", "best_ask": "102.6", "spread": "0.1"},
         "volume_24h": "35000",
         "position": "none",
@@ -130,6 +132,7 @@ async fn every_role_returns_output_its_parser_accepts_within_the_request_timeout
                 validate(role, &raw).unwrap_or_else(|why| panic!("{role}: {why}: {raw}"));
             }
             ProviderReply::NoToolCall => panic!("{role}: no structured output"),
+            ProviderReply::SchemaMismatch(fields) => panic!("{role}: schema mismatch: {fields:?}"),
         }
     }
 }
