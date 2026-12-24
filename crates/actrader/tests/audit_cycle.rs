@@ -419,3 +419,27 @@ async fn a_started_instance_records_each_live_close_and_stops_cleanly() {
         3
     );
 }
+
+/// The exchange's clock decides when a candle closes; this machine's may run a little behind it.
+#[test]
+fn a_machine_clock_behind_the_close_still_records_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(T0));
+    let (mut runner, _head) = open_runner(dir.path(), &clock, Arc::new(SequenceIdGenerator::new()));
+    let close_time = T0 + TimeDuration::hours(1);
+    clock.set_wall(close_time - TimeDuration::milliseconds(300));
+    let handled = runner.handle(close(1, 0)).unwrap();
+    assert!(matches!(
+        handled,
+        Handled::Recorded {
+            outcome: Outcome::NoAction,
+            ..
+        }
+    ));
+    let line = &read_lines(&dir.path().join("trail.jsonl"))[0];
+    let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(
+        entry["entry"]["cycle_time"],
+        entry["entry"]["candle_close_time"]
+    );
+}

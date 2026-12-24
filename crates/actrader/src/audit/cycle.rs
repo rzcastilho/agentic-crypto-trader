@@ -433,6 +433,14 @@ impl CycleRunner {
             && close_time >= self.running_since
     }
 
+    /// When handling of the candle that closed at `close_time` starts. The exchange says when a
+    /// candle closes and this machine's clock may run behind it, so the start is never put before
+    /// the close: such a record would be refused and halt the Instance. The snapshot carries the
+    /// measured offset.
+    fn cycle_time(&self, close_time: OffsetDateTime) -> OffsetDateTime {
+        self.clock.now().max(close_time)
+    }
+
     /// Handle one close, running the agent team when one is attached.
     pub async fn handle_async(&mut self, close: CandleClose) -> Result<Handled, TrailError> {
         let bid = close.view.book.as_ref().map(|book| book.bid);
@@ -515,7 +523,7 @@ impl CycleRunner {
         // An approval lives for one cycle: the next candle close ends it.
         self.approval = None;
         let close_time = close.close_time;
-        let cycle_time = self.clock.now();
+        let cycle_time = self.cycle_time(close_time);
         // Risk is assessed at every close, before the outcome is evaluated. A halted Instance
         // with no position has nothing to manage: no cycle runs and no decision is written.
         self.assess_risk(
@@ -973,7 +981,7 @@ impl CycleRunner {
         if !self.admits(close.close_time) {
             return Ok(Handled::Ignored);
         }
-        let cycle_time = self.clock.now();
+        let cycle_time = self.cycle_time(close.close_time);
         let started = self.clock.monotonic();
         let deadline = cycle_deadline(&close);
         let mut record = self.skeleton(&close, cycle_time, true, deadline);
@@ -1182,7 +1190,7 @@ impl CycleRunner {
         {
             return Ok(Handled::Ignored);
         }
-        let cycle_time = self.clock.now();
+        let cycle_time = self.cycle_time(close_time);
         let started = self.clock.monotonic();
         let lateness = cycle_time - close_time;
         let late = lateness > time::Duration::try_from(LATE_AFTER).unwrap_or_default();

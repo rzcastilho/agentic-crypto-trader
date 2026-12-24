@@ -641,3 +641,43 @@ async fn a_failing_source_reads_unavailable_and_the_cycle_still_decides() {
     assert_eq!(r.outcome, Outcome::EntryProposed);
     assert!(r.flagged_news.is_empty());
 }
+
+/// The exchange's clock decides when a candle closes; this machine's may run a little behind it.
+#[tokio::test]
+async fn a_machine_clock_behind_the_close_still_records_the_cycle() {
+    let mut rig = rig();
+    happy(&rig);
+    let close_time = T0 + TimeDuration::hours(1);
+    rig.clock
+        .set_wall(close_time - TimeDuration::milliseconds(300));
+    let handled = rig.runner.handle_async(ready_close(1)).await.unwrap();
+    assert!(matches!(
+        handled,
+        Handled::Recorded {
+            outcome: Outcome::EntryProposed,
+            ..
+        }
+    ));
+    assert!(!rig.runner.is_halted());
+    let r = &rig.records()[0];
+    assert_eq!(r.candle_close_time, close_time);
+    assert_eq!(r.cycle_time, close_time, "never before the close");
+    assert!(r.written_at >= r.cycle_time && !r.written_late);
+}
+
+#[tokio::test]
+async fn a_machine_clock_behind_the_close_still_records_an_overlapped_close() {
+    let mut rig = rig();
+    let close_time = T0 + TimeDuration::hours(1);
+    rig.clock
+        .set_wall(close_time - TimeDuration::milliseconds(300));
+    let handled = rig.runner.handle_overlapped(ready_close(1)).unwrap();
+    assert!(matches!(
+        handled,
+        Handled::Recorded {
+            outcome: Outcome::Skipped,
+            ..
+        }
+    ));
+    assert_eq!(rig.records()[0].cycle_time, close_time);
+}
