@@ -698,6 +698,10 @@ async fn the_instructions_name_every_figure_of_the_evidence_index() {
     assert!(keys.iter().any(|key| *key == "1h.rsi_14"), "{keys:?}");
     let strategist = actrader::agents::instructions(AgentRole::Strategist);
     let market = actrader::agents::instructions(AgentRole::MarketAnalyst);
+    // The spread's unit is not visible in its value.
+    for text in [strategist, market] {
+        assert!(text.contains("`book.spread` is relative"), "{text}");
+    }
     for key in keys {
         let rule = match key.split('.').collect::<Vec<_>>()[..] {
             ["candles", _, "close"] => "candles.<interval>.close",

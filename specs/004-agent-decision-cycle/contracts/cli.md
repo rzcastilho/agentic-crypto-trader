@@ -96,7 +96,7 @@ Reason:     risk manager approved
 Duration:   41.2 s of 75 s deadline   Invocations: 4 of 6   AI cost: 0.0731 (or unknown)
 
 Market
-  Best bid / ask:  100.10 / 100.12   Spread: 0.02   24h volume: 12,345.6
+  Best bid / ask:  100.10 / 100.12   Spread: 0.00019978   24h volume: 12345.6
   Indicators:      rsi_14 61.2  ema_20 99.80  …
   Truncation:      none
 
