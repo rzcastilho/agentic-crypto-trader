@@ -65,8 +65,10 @@ static COMPILED: LazyLock<Vec<Compiled>> = LazyLock::new(|| {
         .collect()
 });
 
-static HIGH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)delist|suspend").expect("severity pattern is valid"));
+static HIGH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)delist|suspend|\bremoval of\b.*\btrading pairs?\b")
+        .expect("severity pattern is valid")
+});
 static LOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)maintenance|will list|new listing|\blisting\b")
         .expect("severity pattern is valid")
@@ -106,14 +108,97 @@ fn names(text: &str, symbol: &str) -> bool {
     })
 }
 
-/// The announcement concerns the base or the quote asset: a whole-word, case-insensitive match
-/// in its asset tags, headline or excerpt.
-pub fn is_relevant(news: &RawNews, base: &str, quote: &str) -> bool {
-    [base, quote].iter().any(|symbol| {
-        news.assets.iter().any(|a| a.eq_ignore_ascii_case(symbol))
-            || names(&news.headline, symbol)
-            || names(&news.excerpt, symbol)
+/// Quote assets a ticker may be joined to, besides the pair's own.
+const JOINED_QUOTES: &[&str] = &["USDT", "USDC", "FDUSD"];
+/// Contract multipliers a ticker may be prefixed with (`1000FLOKI`, `1MBABYDOGE`).
+const MULTIPLIERS: &[&str] = &["1000000", "100000", "10000", "1000", "1M"];
+
+/// `text` has a contract or pair ticker of `base` written as one upper-case word: `FLOKIUSDT`,
+/// `1000FLOKI`, `1000FLOKIUSDT`. A word that merely contains the symbol (`WBTC`) is not one.
+fn names_joined(text: &str, base: &str, quote: &str) -> bool {
+    let base = base.to_uppercase();
+    let quote = quote.to_uppercase();
+    if base.is_empty() {
+        return false;
+    }
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            let bare = MULTIPLIERS
+                .iter()
+                .find_map(|m| word.strip_prefix(m))
+                .unwrap_or(word);
+            [word, bare].iter().any(|w| {
+                w.strip_prefix(base.as_str()).is_some_and(|rest| {
+                    rest.is_empty() || rest == quote || JOINED_QUOTES.contains(&rest)
+                })
+            })
+        })
+}
+
+/// What can happen to the quote asset itself that matters to every pair priced in it.
+static QUOTE_EVENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)delist|suspen|\bremoval\b|\bcease|\bdiscontinu|\bhalt|\bmaintenance\b|\bcontract swap\b|\bdepeg",
+    )
+    .expect("quote event pattern is valid")
+});
+
+/// `text` is about `quote` itself: it reports an event and names the asset other than as an
+/// amount (`20,000 USDT`), one side of a pair (`MINA/USDT`) or a margin type (`USDT-Margined`).
+fn is_about_quote(text: &str, quote: &str) -> bool {
+    if quote.is_empty() || !QUOTE_EVENT.is_match(text) {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let quote = quote.to_lowercase();
+    lower.match_indices(&quote).any(|(start, found)| {
+        let before = &lower[..start];
+        let after = &lower[start + found.len()..];
+        let inside_a_word =
+            before.ends_with(char::is_alphanumeric) || after.starts_with(char::is_alphanumeric);
+        let pair = before.ends_with('/') || after.starts_with('/');
+        let margin = after.starts_with("-margined") || after.starts_with("-m ");
+        let amount = before
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit() || c == '$'));
+        !(inside_a_word || pair || margin || amount)
     })
+}
+
+/// A notice that trading pairs or contracts are being removed, whose headline does not say which.
+static UNNAMED_REMOVAL: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"(?i)\bremoval of (?:(?:spot|cross|isolated|margin|token|and|&)\s+)*trading pairs?(?:\s+and collateral)?\s*(?:$|[-–—]\s*\d|and updates on\b)",
+        r"(?i)\bdelist(?:ing)?\s+(?:usd\S*\s+)?multiple\s+(?:(?:usd\S*|coin-m|and|&)\s+)*perpetual contracts?\s*(?:$|\()",
+    ])
+    .expect("removal patterns are valid")
+});
+
+/// How an announcement concerns the pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relevance {
+    /// It names the base asset, or reports an event of the quote asset itself.
+    Named,
+    /// It removes trading pairs without saying which in the headline, so this one may be among
+    /// them.
+    Unnamed,
+}
+
+/// How `news` concerns the pair `base`/`quote`, or `None` when it does not.
+pub fn relevance(news: &RawNews, base: &str, quote: &str) -> Option<Relevance> {
+    let texts = [news.headline.as_str(), news.excerpt.as_str()];
+    let named = news.assets.iter().any(|a| a.eq_ignore_ascii_case(base))
+        || texts
+            .iter()
+            .any(|t| names(t, base) || names_joined(t, base, quote) || is_about_quote(t, quote));
+    if named {
+        Some(Relevance::Named)
+    } else if UNNAMED_REMOVAL.is_match(&news.headline) {
+        Some(Relevance::Unnamed)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

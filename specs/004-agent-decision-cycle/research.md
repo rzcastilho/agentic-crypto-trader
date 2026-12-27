@@ -187,8 +187,10 @@ Phase 0 output. Every unknown from the plan's Technical Context is resolved here
   `NoNews` (state `unavailable`) and a scripted fake. Any error → snapshot
   `news: {status: "unavailable", reason}`; never blocks the cycle (NFR-4.5). The CMS endpoint
   carries headlines and release dates but no body; the excerpt is the headline/title text
-  (≤ 1,000 chars). Relevance: base or quote symbol as whole word, case-insensitive, in
-  headline/excerpt or tags. Severity: regex on headline (`delist|suspend` → high;
+  (≤ 1,000 chars). Relevance (revised 2026-12-27 after a survey of real headlines, most of whose
+  removal notices name no pair): base symbol as whole word or joined ticker in headline/excerpt
+  or tags; an event of the quote asset itself; or a removal of unnamed trading pairs, kept with
+  a `note`. Severity: regex on headline (`delist|suspend|removal of … trading pairs` → high;
   `maintenance|will list|new listing` → low; else none). Trust `exchange-official`. All items
   `untrusted: true`. The adapter lives in `news/binance.rs` — announcements are an INT-3
   news source, not market data, so they do not go through `ExchangeAdapter` (Constitution IV:

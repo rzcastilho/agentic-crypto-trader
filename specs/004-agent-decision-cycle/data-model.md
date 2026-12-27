@@ -88,8 +88,9 @@ No field holds a mode, account identifier, credential, or exchange balance (FR-0
 | `published_at`, `received_at` | time | within last 24 h |
 | `headline` | string | |
 | `excerpt` | string | ≤ 1,000 chars |
-| `assets` | `[string]` | ⊇ base or quote (relevance rule) |
+| `assets` | `[string]` | tickers the source tagged; need not include the pair's (relevance rule, FR-011) |
 | `severity` | `Severity` | system-assessed (B11) |
+| `note` | string or `null` | set by the system when the headline removes trading pairs without naming them |
 | `trust` | `TrustLevel` | fixed |
 | `untrusted` | bool | always `true` |
 | `instruction_flag` | bool | B12 pattern hit |
