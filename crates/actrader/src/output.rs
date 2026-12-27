@@ -1280,15 +1280,29 @@ pub fn record_show_text(
     out.push('\n');
 
     let snap = &record.snapshot;
+    // The market snapshot keeps the candle's volume; only the agents' snapshot has the 24h one.
+    let volume = record
+        .agent_snapshot
+        .as_ref()
+        .and_then(|s| s.get("volume_24h"))
+        .and_then(|v| v.as_str())
+        .map_or_else(
+            || {
+                format!(
+                    "Candle volume: {}",
+                    snap.recent_volume.as_deref().unwrap_or("none")
+                )
+            },
+            |v| format!("24h volume: {v}"),
+        );
     line(&mut out, "Market".to_owned());
     line(
         &mut out,
         format!(
-            "  Best bid / ask:  {} / {}   Spread: {}   24h volume: {}",
+            "  Best bid / ask:  {} / {}   Spread: {}   {volume}",
             snap.best_bid.as_deref().unwrap_or("none"),
             snap.best_ask.as_deref().unwrap_or("none"),
             snap.spread.as_deref().unwrap_or("none"),
-            snap.recent_volume.as_deref().unwrap_or("none"),
         ),
     );
     let indicators: Vec<String> = snap

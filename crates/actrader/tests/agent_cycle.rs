@@ -681,3 +681,38 @@ async fn a_machine_clock_behind_the_close_still_records_an_overlapped_close() {
     ));
     assert_eq!(rig.records()[0].cycle_time, close_time);
 }
+
+/// Agents never see the evidence index, so their instructions must give the name of every figure
+/// in it; a made-up name is reported as a discrepancy even when the figure is right.
+#[tokio::test]
+async fn the_instructions_name_every_figure_of_the_evidence_index() {
+    let mut rig = rig();
+    happy(&rig);
+    rig.close(1).await;
+    let snapshot = rig.records()[0].agent_snapshot.clone().unwrap();
+    let keys: Vec<&String> = snapshot["evidence_keys"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert!(keys.iter().any(|key| *key == "1h.rsi_14"), "{keys:?}");
+    let strategist = actrader::agents::instructions(AgentRole::Strategist);
+    let market = actrader::agents::instructions(AgentRole::MarketAnalyst);
+    // The spread's unit is not visible in its value.
+    for text in [strategist, market] {
+        assert!(text.contains("`book.spread` is relative"), "{text}");
+    }
+    for key in keys {
+        let rule = match key.split('.').collect::<Vec<_>>()[..] {
+            ["candles", _, "close"] => "candles.<interval>.close",
+            [interval, _] if interval.parse::<Interval>().is_ok() => "<interval>.<indicator>",
+            _ => key,
+        };
+        let rule = format!("`{rule}`");
+        assert!(strategist.contains(&rule), "strategist: {rule}");
+        // Account figures are the Strategist's to weigh, not the analyst's.
+        if key.contains('.') || key == "volume_24h" {
+            assert!(market.contains(&rule), "market analyst: {rule}");
+        }
+    }
+}

@@ -52,7 +52,7 @@ pub fn decision(ids: &dyn IdGenerator, instance_id: InstanceId, index: u64) -> D
             best_bid: Some("100.89".into()),
             best_ask: Some("100.91".into()),
             spread: Some("0.02".into()),
-            recent_volume: None,
+            recent_volume: Some("12.5".into()),
             freshness: Freshness {
                 stale: false,
                 reasons: vec![],
@@ -256,6 +256,7 @@ pub fn decision_v2(
         agent_snapshot: ran.then(|| {
             serde_json::json!({
                 "pair": "BTC/USDT",
+                "volume_24h": "300.5",
                 "rules": {"min_order_size": "0.0001"},
                 "news": {"status": "empty", "items": []},
                 "truncation": (kind == V2Kind::Truncated).then(|| serde_json::json!({

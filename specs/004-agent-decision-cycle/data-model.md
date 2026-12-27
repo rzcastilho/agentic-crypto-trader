@@ -66,7 +66,7 @@ Stored once per v2 record (alongside 003's `snapshot`). Bounds per FR-010.
 | `interval` | string | Instance interval |
 | `candles` | `{<interval>: [Candle]}` | ≤ 100 closed candles per series; Instance interval + `next_longer()` (none for `1d`) |
 | `indicators` | `{name: {latest, last_20: [string]}}` | values `"unavailable"` allowed |
-| `book` | `{best_bid, best_ask, spread}` | strings |
+| `book` | `{best_bid, best_ask, spread}` | strings; `spread` is `(ask − bid) / mid`, and the instructions say so |
 | `volume_24h` | string | |
 | `position` | `"none"` | always in this feature |
 | `capital` | string | Instance allocation (> 0 or cycle gated) |

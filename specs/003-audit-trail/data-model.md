@@ -60,7 +60,7 @@ trail; `cycle_time ≥ candle_close_time`.
 | `pair` | canonical pair (`BTC/USDT`) |
 | `series[]` | `{interval, latest_closed: {open_time, close_time, open, high, low, close, volume}, range: {first_open, last_open, count}}` per required series |
 | `indicators` | map name → decimal string or `"unavailable"` |
-| `best_bid`, `best_ask`, `spread`, `recent_volume` | decimal string or `null` |
+| `best_bid`, `best_ask`, `spread`, `recent_volume` | decimal string or `null`; `recent_volume` is the current candle's volume, not the 24h one |
 | `freshness` | `{stale: bool, reasons: [string], bid_ask_age_ms: u64 \| null}` |
 | `warm_up` | `{complete: bool, remaining: {interval: count}}` |
 | `trading_rules` | `{tick_size, step_size, min_qty, min_notional, …}` decimal strings |

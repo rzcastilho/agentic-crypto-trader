@@ -136,6 +136,20 @@ fn a_gated_record_shows_no_agents_and_its_reason() {
 }
 
 #[test]
+fn the_volume_shown_is_named_for_the_period_it_covers() {
+    // Agents ran: their snapshot has the 24h volume.
+    let (home, id, _) = prepared(0, &[V2Kind::Declined]);
+    let text = out(&show(&home, &[&id]));
+    assert!(text.contains("   24h volume: 300.5\n"), "{text}");
+    assert!(!text.contains("12.5\n"), "{text}");
+    // No agents: only the candle's volume was recorded.
+    let (home, id, _) = prepared(0, &[V2Kind::GatedNoAction]);
+    let text = out(&show(&home, &[&id]));
+    assert!(text.contains("   Candle volume: 12.5\n"), "{text}");
+    assert!(!text.contains("24h volume"), "{text}");
+}
+
+#[test]
 fn exit_codes_follow_the_contract() {
     // 1: a Running Instance has no decision record yet (and reading it needs no writer lock).
     let home = Home::new();
