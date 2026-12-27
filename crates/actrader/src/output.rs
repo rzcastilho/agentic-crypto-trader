@@ -1359,10 +1359,14 @@ pub fn record_show_text(
             ""
         };
         let text = |key: &str| item.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        let note = item
+            .get("note")
+            .and_then(|v| v.as_str())
+            .map_or_else(String::new, |n| format!("  ({n})"));
         line(
             &mut out,
             format!(
-                "  {flagged}{}  \"{}\"  severity {}",
+                "  {flagged}{}  \"{}\"  severity {}{note}",
                 text("published_at"),
                 text("headline"),
                 text("severity")

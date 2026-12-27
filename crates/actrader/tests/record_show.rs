@@ -198,6 +198,16 @@ fn prepared_v1_instance_still_works_with_the_older_helper() {
 }
 
 #[test]
+fn the_note_on_an_announcement_is_shown_after_its_severity() {
+    let (home, id, _) = prepared(0, &[V2Kind::Truncated]);
+    let text = out(&show(&home, &[&id]));
+    assert!(
+        text.contains("severity high  (affected pairs not listed in headline)\n"),
+        "{text}"
+    );
+}
+
+#[test]
 fn proposals_verdicts_disagreement_and_pending_policy_are_shown() {
     let (home, id, _) = prepared(0, &[V2Kind::Reduced]);
     let output = show(&home, &[&id]);

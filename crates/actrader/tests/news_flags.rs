@@ -110,7 +110,7 @@ fn unrelated_assets_are_excluded_and_matching_is_whole_word_and_case_insensitive
         raw("Binance Will Delist XYZ on 2026-12-30", 5),
         raw("Wrapped WBTC gets a new bridge", 5),
         raw("Notice on btc network upgrade", 5),
-        raw("Update on Deposit Fees for usdt", 5),
+        raw("Binance Will Suspend usdt Withdrawals", 5),
         raw("Something about BTCUP leveraged tokens", 5),
         RawNews {
             assets: vec!["btc".into()],
@@ -124,8 +124,117 @@ fn unrelated_assets_are_excluded_and_matching_is_whole_word_and_case_insensitive
         .collect();
     assert_eq!(headlines.len(), 3, "{headlines:?}");
     assert!(headlines.contains(&"Notice on btc network upgrade"));
-    assert!(headlines.contains(&"Update on Deposit Fees for usdt"));
+    assert!(headlines.contains(&"Binance Will Suspend usdt Withdrawals"));
     assert!(headlines.contains(&"Quarterly burn report"));
+}
+
+/// The items kept for FLOKI/USDT from one real or realistic headline.
+fn floki(headline: &str) -> Vec<Value> {
+    // As the Binance source tags them: every ticker of the headline.
+    let assets = headline
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() > 1 && w.bytes().all(|b| b.is_ascii_uppercase()))
+        .map(str::to_owned)
+        .collect();
+    let news = RawNews {
+        assets,
+        ..raw(headline, 5)
+    };
+    news_inputs(Ok(vec![news]), "FLOKI", "USDT", NOW).1
+}
+
+#[test]
+fn a_removal_that_does_not_say_which_pairs_is_kept_with_a_note() {
+    for headline in [
+        "Notice of Removal of Spot Trading Pairs - 2026-12-18",
+        "Notice of Removal of Spot Trading Pair - 2026-12-18",
+        "Updated Notice of Removal of Spot Trading Pairs - 2026-12-18 & 2026-12-19",
+        "Notice of Removal of Trading Pairs - 2026-12-18",
+        "Notice of Removal of Trading Pairs and Updates on Tick Size for Spot Trading Pair - 2026-12-18",
+        "Notice of Removal of Cross Margin & Isolated Margin Trading Pairs - 2026-12-18",
+        "Notice of Removal of Margin Trading Pairs and Collateral - 2026-12-18",
+        "Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts",
+        "Binance Futures Will Delist USDⓈ-M Multiple Perpetual Contracts (2026-12-18)",
+        "Binance Futures Will Delist Multiple USDⓈ-M and COIN-M Perpetual Contracts (2026-12-18)",
+    ] {
+        let items = floki(headline);
+        assert_eq!(items.len(), 1, "{headline}");
+        assert_eq!(items[0]["note"], snapshot::UNNAMED_NOTE, "{headline}");
+        assert_eq!(items[0]["severity"], "high", "{headline}");
+    }
+}
+
+#[test]
+fn a_removal_that_names_other_assets_only_is_excluded() {
+    for headline in [
+        "Notice of Removal of Spot Trading Pair (BTC/RON) - 2026-12-18",
+        "Notice of Removal of SOLBUSD Margin Trading Pair - 2026-12-18",
+        "Binance Futures Will Delist USDⓈ-M AERGOUSDT Perpetual Contract (2026-07-24)",
+        "Binance Futures Will Delist Multiple TradFi Perpetual Contracts (2026-12-18)",
+        "Binance Futures Will Launch Multiple TradFi USDⓈ-Margined Perpetual Contracts (2026-12-17)",
+        "Binance Earn: Notice on Removal of Dual Investment Token Pairs - 2026-12-18",
+    ] {
+        assert!(floki(headline).is_empty(), "{headline}");
+    }
+}
+
+#[test]
+fn joined_tickers_of_the_base_are_relevant() {
+    for headline in [
+        "Binance Futures Will Delist USDⓈ-M 1000FLOKIUSDT Perpetual Contract (2026-12-18)",
+        "Updates on the Contract Size of FLOKIUSDT",
+        "Notice of Removal of Spot Trading Pair (FLOKI/USDT) - 2026-12-18",
+    ] {
+        let items = floki(headline);
+        assert_eq!(items.len(), 1, "{headline}");
+        assert_eq!(items[0]["note"], Value::Null, "{headline}");
+    }
+}
+
+#[test]
+fn a_joined_ticker_is_the_base_with_a_known_multiplier_or_quote_and_nothing_else() {
+    let relevant = |text: &str, base: &str, quote: &str| {
+        flags::relevance(&raw(text, 5), base, quote) == Some(flags::Relevance::Named)
+    };
+    for text in [
+        "FLOKIUSDT",
+        "1000FLOKI",
+        "1000FLOKIUSDC Perpetual",
+        "1MFLOKI",
+    ] {
+        assert!(relevant(text, "FLOKI", "USDT"), "{text}");
+    }
+    assert!(relevant("ETHBTC", "ETH", "BTC"));
+    for text in [
+        "BABYFLOKIUSDT",
+        "FLOKICEO",
+        "flokiusdt",
+        "USDT",
+        "2000FLOKI",
+    ] {
+        assert!(!relevant(text, "FLOKI", "USDT"), "{text}");
+    }
+    assert!(!relevant("WBTC", "BTC", "USDT"));
+    assert!(!relevant("USDT", "", "USDT"));
+}
+
+#[test]
+fn the_quote_asset_counts_only_when_the_announcement_is_about_it() {
+    for headline in [
+        "Binance Will Suspend USDT Withdrawals on the Tron Network",
+        "Binance Will Support the USDT Contract Swap on Optimism Network - 2026-09-17",
+    ] {
+        assert_eq!(floki(headline).len(), 1, "{headline}");
+    }
+    for headline in [
+        "Binance Lifestyle Christmas & New Year Campaign: Collect Gift Boxes and Share 20,000 USDT Worth of Rewards!",
+        "USDT-to-USDC 1:1 (up to 15bps) Conversion, with 4% APR Locked Earn Rewards",
+        "Binance Futures to Suspend Trading on USDT-Margined MINA Perpetual Contract",
+        "Binance Will Close UAH Deposits and Withdrawals via Fiat Trade UAH and Delist USDT/UAH Spot Trading Pair",
+        "Binance Will Delist MINA/USDT and Refund 100 USDT",
+    ] {
+        assert!(floki(headline).is_empty(), "{headline}");
+    }
 }
 
 #[test]

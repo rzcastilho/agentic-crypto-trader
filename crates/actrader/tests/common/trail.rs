@@ -258,7 +258,16 @@ pub fn decision_v2(
                 "pair": "BTC/USDT",
                 "volume_24h": "300.5",
                 "rules": {"min_order_size": "0.0001"},
-                "news": {"status": "empty", "items": []},
+                "news": if kind == V2Kind::Truncated {
+                    serde_json::json!({"status": "available", "items": [{
+                        "published_at": "2026-12-20T12:00:00Z",
+                        "headline": "Notice of Removal of Spot Trading Pairs - 2026-12-22",
+                        "severity": "high",
+                        "note": "affected pairs not listed in headline"
+                    }]})
+                } else {
+                    serde_json::json!({"status": "empty", "items": []})
+                },
                 "truncation": (kind == V2Kind::Truncated).then(|| serde_json::json!({
                     "candles_dropped": {"1h": 30, "4h": 10},
                     "news_dropped": 3

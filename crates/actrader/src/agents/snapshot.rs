@@ -16,7 +16,8 @@ use crate::audit::record::NoActionReason;
 use crate::clock::format_rfc3339;
 use crate::execution::position::PositionSnapshot;
 use crate::market::driver::CandleClose;
-use crate::news::{NewsError, RawNews, flags};
+use crate::news::flags::{self, Relevance};
+use crate::news::{NewsError, RawNews};
 
 /// Most announcements shown.
 pub const MAX_NEWS_ITEMS: usize = 20;
@@ -24,6 +25,9 @@ pub const MAX_NEWS_ITEMS: usize = 20;
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024;
 /// Hours of news looked back over.
 pub const NEWS_WINDOW_HOURS: u32 = 24;
+/// The system's note on a removal notice whose headline does not say which pairs it removes.
+pub const UNNAMED_NOTE: &str =
+    "affected pairs not listed in headline; this pair may or may not be among them";
 /// Longest excerpt or headline shown.
 pub const MAX_NEWS_TEXT_CHARS: usize = 1_000;
 const UNAVAILABLE: &str = "unavailable";
@@ -50,8 +54,8 @@ pub struct AgentSnapshot {
 
 /// What the news source's answer becomes in the snapshot (data-model.md DM-4).
 ///
-/// An error is `unavailable` and never blocks the cycle. Otherwise only announcements that name
-/// the base or the quote asset and were published in the last [`NEWS_WINDOW_HOURS`] (and not in
+/// An error is `unavailable` and never blocks the cycle. Otherwise only announcements that concern
+/// the pair ([`flags::relevance`]) and were published in the last [`NEWS_WINDOW_HOURS`] (and not in
 /// the future) are kept, oldest first, newest [`MAX_NEWS_ITEMS`] only. Every item is marked
 /// untrusted and carries its system-assessed severity and instruction flag; the source's own
 /// say-so about importance is never used.
@@ -65,17 +69,17 @@ pub fn news_inputs(
         return (NewsStatus::Unavailable, Vec::new());
     };
     let since = now - time::Duration::hours(i64::from(NEWS_WINDOW_HOURS));
-    let mut relevant: Vec<&RawNews> = raw
+    let mut relevant: Vec<(&RawNews, Relevance)> = raw
         .iter()
         .filter(|n| n.published_at >= since && n.published_at <= now)
-        .filter(|n| flags::is_relevant(n, base, quote))
+        .filter_map(|n| flags::relevance(n, base, quote).map(|r| (n, r)))
         .collect();
-    relevant.sort_by_key(|n| n.published_at);
+    relevant.sort_by_key(|(n, _)| n.published_at);
     let skip = relevant.len().saturating_sub(MAX_NEWS_ITEMS);
     let items: Vec<Value> = relevant
         .into_iter()
         .skip(skip)
-        .map(|n| news_item(n, now))
+        .map(|(n, relevance)| news_item(n, relevance, now))
         .collect();
     if items.is_empty() {
         (NewsStatus::Empty, items)
@@ -84,7 +88,7 @@ pub fn news_inputs(
     }
 }
 
-fn news_item(news: &RawNews, now: OffsetDateTime) -> Value {
+fn news_item(news: &RawNews, relevance: Relevance, now: OffsetDateTime) -> Value {
     let matches = flags::injection_matches(&format!("{}\n{}", news.headline, news.excerpt));
     let text = |s: &str| s.chars().take(MAX_NEWS_TEXT_CHARS).collect::<String>();
     json!({
@@ -95,6 +99,7 @@ fn news_item(news: &RawNews, now: OffsetDateTime) -> Value {
         "excerpt": text(&news.excerpt),
         "assets": news.assets,
         "severity": flags::severity(&news.headline),
+        "note": (relevance == Relevance::Unnamed).then_some(UNNAMED_NOTE),
         "trust": TrustLevel::ExchangeOfficial,
         "untrusted": true,
         "instruction_flag": !matches.is_empty(),
