@@ -136,6 +136,13 @@ impl PolicyEvaluation {
 /// every failing rule is listed. The verdict is approved if and only if every result passes.
 /// Equal inputs give byte-identical output.
 pub fn evaluate(input: &EvaluationInput) -> PolicyEvaluation {
+    evaluate_indexed(input, 0)
+}
+
+/// [`evaluate`] with an explicit evaluation index: the evaluation id is `<cycle_id>:<index>`. The
+/// first pass of a cycle is index 0; a re-check on approval takes the next free index of the
+/// request's own cycle (feature 009, research R3). The phase is the one in `input`.
+pub fn evaluate_indexed(input: &EvaluationInput, index: u32) -> PolicyEvaluation {
     let class = input.action.class();
     let input = &with_exit_quantity(input);
     let applicable: &[RuleId] = match class {
@@ -147,7 +154,7 @@ pub fn evaluate(input: &EvaluationInput) -> PolicyEvaluation {
         .filter_map(|rule| rules::check(*rule, input))
         .collect();
     PolicyEvaluation {
-        evaluation_id: format!("{}:0", input.cycle_id),
+        evaluation_id: format!("{}:{index}", input.cycle_id),
         cycle_id: input.cycle_id,
         phase: input.phase,
         action: input.action.clone(),

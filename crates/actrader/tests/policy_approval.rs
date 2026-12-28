@@ -13,8 +13,8 @@ use actrader::clock::ManualClock;
 use actrader::ids::IdGenerator;
 use actrader::ids::SequenceIdGenerator;
 use actrader::policy::approval::{AppendReceipt, Approval, NotBound, action_digest};
-use actrader::policy::input::{ActionType, OrderMethod};
-use actrader::policy::{PolicyEvaluation, evaluate};
+use actrader::policy::input::{ActionType, OrderMethod, Phase};
+use actrader::policy::{PolicyEvaluation, evaluate, evaluate_indexed};
 use common::policy::{PolicyInput, T0, dec};
 use common::trail::{V2Kind, decision_v2};
 use uuid::Uuid;
@@ -133,4 +133,56 @@ fn an_approval_needs_a_record_that_was_durably_appended() {
     // The append fails: there is no receipt, so no approval can be built.
     let failed = append(&record, true);
     assert!(failed.is_err(), "the failing sink refuses the write");
+}
+
+// Feature 009 (research R2, R3): the approval of a re-check says so.
+
+#[test]
+fn the_approval_copies_the_phase_of_its_evaluation() {
+    let first = evaluate(&PolicyInput::new().build());
+    assert_eq!(first.phase, Phase::Initial);
+    let approval = Approval::issue(&first, &receipt()).expect("approved");
+    assert_eq!(approval.phase(), Phase::Initial);
+    assert_eq!(approval.evaluation_id(), format!("{}:0", first.cycle_id));
+
+    let mut input = PolicyInput::new().build();
+    input.phase = Phase::ReCheckOnApproval;
+    let re_check = evaluate_indexed(&input, 1);
+    assert_eq!(re_check.phase, Phase::ReCheckOnApproval);
+    assert_eq!(re_check.evaluation_id, format!("{}:1", input.cycle_id));
+    let approval = Approval::issue(&re_check, &receipt()).expect("approved");
+    assert_eq!(approval.phase(), Phase::ReCheckOnApproval);
+    assert_eq!(approval.evaluation_id(), format!("{}:1", input.cycle_id));
+    // Same action, same cycle: the digest binds either; the phase is what tells them apart.
+    assert_eq!(approval.action_digest(), first.action_digest);
+}
+
+#[test]
+fn the_re_check_phase_serialises_as_re_check_on_approval() {
+    assert_eq!(
+        serde_json::to_string(&Phase::ReCheckOnApproval).unwrap(),
+        "\"re_check_on_approval\""
+    );
+    assert_eq!(
+        serde_json::to_string(&Phase::Initial).unwrap(),
+        "\"initial\""
+    );
+    assert_eq!(
+        serde_json::from_str::<Phase>("\"re_check_on_approval\"").unwrap(),
+        Phase::ReCheckOnApproval
+    );
+    let mut input = PolicyInput::new().build();
+    input.phase = Phase::ReCheckOnApproval;
+    let value = serde_json::to_value(evaluate_indexed(&input, 1)).unwrap();
+    assert_eq!(value["phase"], "re_check_on_approval");
+}
+
+#[test]
+fn evaluation_ids_follow_the_index_and_the_default_is_zero() {
+    let input = PolicyInput::new().build();
+    assert_eq!(evaluate(&input), evaluate_indexed(&input, 0));
+    assert_eq!(
+        evaluate_indexed(&input, 3).evaluation_id,
+        format!("{}:3", input.cycle_id)
+    );
 }

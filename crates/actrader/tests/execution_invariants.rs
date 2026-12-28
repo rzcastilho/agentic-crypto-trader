@@ -6,15 +6,26 @@
 //! equals the position's; `cash_free` never below zero; no entry fill above its bound; and the
 //! fills against one candle never exceed 10 % of its volume. Partial-exit operations join the
 //! sequence with the exit story (T057).
+mod common;
+
+use actrader::approval::request::RequestId;
 use actrader::domain::interval::Interval;
 use actrader::exchange::types::{Candle, FeeSchedule, FeeSource, TradingRules};
+use actrader::execution::RecordRef;
+use actrader::execution::executor::{EntryOrigin, ExecutableAction, RefuseReason};
 use actrader::execution::fill_model::{Observation, evaluate_resting, volume_cursor};
 use actrader::execution::order::NewOrder;
+use actrader::execution::task::ExecutionReport;
 use actrader::execution::{
     ClientOrderId, CycleKey, FaultPlan, Fill, FillDraft, FillTrigger, Liquidity, Order, OrderKind,
     OrderPurpose, OrderStatus, Origin, PaperAccount, PaperVenue, Position, RuleViolation, Side,
 };
+use actrader::ids::SequenceIdGenerator;
+use actrader::market::MarketTick;
 use actrader::policy::input::OrderMethod;
+use actrader::policy::input::Phase;
+use common::execution::{ExecRig, approved_with, book};
+use common::policy::PolicyInput;
 use proptest::prelude::*;
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
@@ -350,4 +361,141 @@ proptest! {
             world.check();
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature 009 (research R2): a gated entry is placed only with the approval of its re-check.
+// ---------------------------------------------------------------------------------------------
+
+fn request_id() -> RequestId {
+    RequestId::generate(&SequenceIdGenerator::new())
+}
+
+/// The default entry (quantity `quantity`) with the approval of an evaluation of `phase` and
+/// index `index` in its own cycle, for an entry that came from `origin`.
+fn gated_entry(
+    quantity: &str,
+    phase: Phase,
+    index: u32,
+    approved_quantity: &str,
+    origin: EntryOrigin,
+) -> ExecutableAction {
+    let (evaluation, approval) = approved_with(
+        &PolicyInput::new().quantity(approved_quantity),
+        |evaluation| {
+            evaluation.phase = phase;
+            evaluation.evaluation_id = format!("{}:{index}", evaluation.cycle_id);
+        },
+    );
+    let cycle_id = evaluation.cycle_id;
+    let mut action = evaluation.action;
+    action.quantity = Some(quantity.parse().unwrap());
+    ExecutableAction::Approved {
+        origin,
+        action,
+        approval,
+        cycle_id,
+        record_ref: RecordRef {
+            cycle_id,
+            record_seq: 3,
+        },
+        time_exit_candles: Some(12),
+        approving_close: common::policy::T0,
+    }
+}
+
+async fn placed_or_refused(action: ExecutableAction) -> (ExecutionReport, bool) {
+    let rig = ExecRig::start();
+    rig.feed([MarketTick::Book(book("100.1", "100.2", common::policy::T0))])
+        .await;
+    let report = rig.handle.execute(action).await;
+    let any_order = rig
+        .execution_entries()
+        .iter()
+        .any(|e| e["event"] == "order_request");
+    rig.finish().await;
+    (report, any_order)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_executor_refuses_the_first_pass_approval_of_a_gated_entry() {
+    let origin = EntryOrigin::ApprovalRequest(request_id());
+    let (report, any_order) =
+        placed_or_refused(gated_entry("4.173", Phase::Initial, 0, "4.173", origin)).await;
+    assert_eq!(report, ExecutionReport::Refused(RefuseReason::NotBound));
+    assert!(!any_order, "no order without the re-check approval");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_re_check_approval_that_still_names_the_first_pass_evaluation_is_refused() {
+    let origin = EntryOrigin::ApprovalRequest(request_id());
+    // Right phase, but evaluation `<cycle>:0` is the first pass.
+    let (report, any_order) = placed_or_refused(gated_entry(
+        "4.173",
+        Phase::ReCheckOnApproval,
+        0,
+        "4.173",
+        origin,
+    ))
+    .await;
+    assert_eq!(report, ExecutionReport::Refused(RefuseReason::NotBound));
+    assert!(!any_order);
+    // Right evaluation index, but the first-pass phase.
+    let (report, any_order) =
+        placed_or_refused(gated_entry("4.173", Phase::Initial, 1, "4.173", origin)).await;
+    assert_eq!(report, ExecutionReport::Refused(RefuseReason::NotBound));
+    assert!(!any_order);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_re_check_approval_of_the_same_action_and_quantity_places_the_entry() {
+    let origin = EntryOrigin::ApprovalRequest(request_id());
+    let (report, any_order) = placed_or_refused(gated_entry(
+        "4.173",
+        Phase::ReCheckOnApproval,
+        1,
+        "4.173",
+        origin,
+    ))
+    .await;
+    assert!(
+        matches!(report, ExecutionReport::EntryPlaced { .. }),
+        "{report:?}"
+    );
+    assert!(any_order);
+
+    // A reduced quantity has its own digest: the approval of a re-check at 2 does not place 4.173.
+    let (report, any_order) = placed_or_refused(gated_entry(
+        "4.173",
+        Phase::ReCheckOnApproval,
+        1,
+        "2",
+        origin,
+    ))
+    .await;
+    assert_eq!(report, ExecutionReport::Refused(RefuseReason::NotBound));
+    assert!(!any_order);
+    let (report, _) =
+        placed_or_refused(gated_entry("2", Phase::ReCheckOnApproval, 1, "2", origin)).await;
+    assert!(
+        matches!(report, ExecutionReport::EntryPlaced { .. }),
+        "{report:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_entry_still_takes_its_first_pass_approval() {
+    let (report, any_order) = placed_or_refused(gated_entry(
+        "4.173",
+        Phase::Initial,
+        0,
+        "4.173",
+        EntryOrigin::Automatic,
+    ))
+    .await;
+    assert!(
+        matches!(report, ExecutionReport::EntryPlaced { .. }),
+        "{report:?}"
+    );
+    assert!(any_order);
 }

@@ -4,11 +4,11 @@
 mod common;
 
 use actrader::policy::input::{
-    ActionClass, ActionType, EvaluationInput, HealthInputs, OrderMethod, ProposalFigures,
+    ActionClass, ActionType, EvaluationInput, HealthInputs, OrderMethod, Phase, ProposalFigures,
 };
 use actrader::policy::risk_state::{Halt, HaltRule, OpenPosition, ResumeCondition};
 use actrader::policy::rules::{RuleId, check, entry_rules, reducing_rules};
-use actrader::policy::{ResultKind, RuleResult};
+use actrader::policy::{ResultKind, RuleResult, Verdict, evaluate_indexed};
 use common::policy::{PolicyInput, T0, dec};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -555,5 +555,69 @@ fn every_rule_has_a_pass_a_fail_and_a_missing_data_case() {
                 );
             }
         }
+    }
+}
+
+/// Feature 009 (Constitution III): a parked entry is judged again when the Operator approves it,
+/// by the same rules in the same order. Every rule's pass and fail case gives the same result in
+/// the `re_check_on_approval` phase as in the first pass.
+#[test]
+fn every_rule_gives_the_same_pass_and_fail_in_the_re_check_phase() {
+    let table = case_table();
+    let all: Vec<RuleId> = entry_rules()
+        .iter()
+        .chain(reducing_rules())
+        .copied()
+        .collect();
+    for rule in all {
+        let case = &table[&rule];
+        let id = rule.as_str();
+        for (name, change, expected) in [
+            ("pass", case.pass, ResultKind::Pass),
+            ("fail", case.fail, ResultKind::Fail),
+        ] {
+            let mut initial = base_for(rule);
+            change(&mut initial);
+            let mut again = initial.clone();
+            again.phase = Phase::ReCheckOnApproval;
+            let first = check(rule, &initial).expect("every rule has a check");
+            let second = check(rule, &again).expect("every rule has a check");
+            assert_eq!(second.result, expected, "{id} {name} case on re-check");
+            assert_eq!(second, first, "{id} {name} case: the phase changes nothing");
+        }
+    }
+}
+
+/// The re-check evaluation carries its phase and index, and is rejected by exactly the rule the
+/// Operator's wait made fail: price beyond tolerance, a stale book, a halt, an entry limit.
+#[test]
+fn a_re_check_evaluation_is_rejected_by_the_rule_that_no_longer_holds() {
+    let table = case_table();
+    let cases = [
+        RuleId::PriceMove,
+        RuleId::DataFresh,
+        RuleId::NoActiveHalt,
+        RuleId::OnePosition,
+        RuleId::EntriesPerDay,
+        RuleId::Spread,
+    ];
+    for rule in cases {
+        let mut input = base_for(rule);
+        input.phase = Phase::ReCheckOnApproval;
+        let passing = evaluate_indexed(&input, 1);
+        assert_eq!(passing.phase, Phase::ReCheckOnApproval);
+        assert_eq!(passing.evaluation_id, format!("{}:1", input.cycle_id));
+        assert_eq!(passing.verdict, Verdict::Approved, "{rule:?}: {passing:?}");
+
+        (table[&rule].fail)(&mut input);
+        let failing = evaluate_indexed(&input, 1);
+        assert_eq!(failing.verdict, Verdict::Rejected, "{rule:?}");
+        let failed: Vec<&str> = failing
+            .results
+            .iter()
+            .filter(|r| r.result == ResultKind::Fail)
+            .map(|r| r.rule.as_str())
+            .collect();
+        assert!(failed.contains(&rule.as_str()), "{rule:?}: {failed:?}");
     }
 }

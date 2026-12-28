@@ -16,9 +16,10 @@ use super::order::{
     FillDraft, FillTrigger, Liquidity, NewOrder, Order, OrderKind, OrderPurpose, Origin,
 };
 use super::position::{Position, PositionSnapshot, RecordRef};
+use crate::approval::request::RequestId;
 use crate::exchange::types::TradingRules;
 use crate::policy::approval::{Approval, action_digest};
-use crate::policy::input::{Action, ActionType, OrderMethod};
+use crate::policy::input::{Action, ActionType, OrderMethod, Phase};
 
 /// Why the system itself acts without an agent (data-model.md §5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +32,17 @@ pub enum SystemRuleKind {
     ConformAfterRuleChange,
 }
 
+/// Where an approved entry came from (feature 009, research R2). An entry that waited for the
+/// Operator is bound to its request; the Executor then accepts only the re-check approval of the
+/// request's cycle, never the first-pass one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryOrigin {
+    /// Placed as soon as the Policy Engine passed it.
+    Automatic,
+    /// Placed after the Operator approved this Approval Request.
+    ApprovalRequest(RequestId),
+}
+
 /// What the Executor accepts (data-model.md §5): an action bound to its Policy pass, or a rule of
 /// the system acting on a position derived from one.
 // Short-lived and passed boxed through the task's channel; boxing the fields would only add noise.
@@ -40,6 +52,7 @@ pub enum ExecutableAction {
     Approved {
         action: Action,
         approval: Approval,
+        origin: EntryOrigin,
         cycle_id: Uuid,
         record_ref: RecordRef,
         time_exit_candles: Option<u32>,
@@ -191,19 +204,29 @@ pub fn decide(action: &ExecutableAction, ctx: &ExecContext) -> Result<Vec<Effect
         ExecutableAction::Approved {
             action,
             approval,
+            origin,
             cycle_id,
             record_ref,
             time_exit_candles,
             approving_close,
-        } => decide_approved(
-            action,
-            approval,
-            *cycle_id,
-            record_ref,
-            *time_exit_candles,
-            *approving_close,
-            ctx,
-        ),
+        } => {
+            // An entry that waited for the Operator needs the approval its re-check issued:
+            // phase `re_check_on_approval`, evaluation `<cycle>:<n>` with n >= 1. The first-pass
+            // approval of the same cycle and action never places it (research R2).
+            if matches!(origin, EntryOrigin::ApprovalRequest(_)) && !is_re_check_approval(approval)
+            {
+                return Err(Rejection::Refused(RefuseReason::NotBound));
+            }
+            decide_approved(
+                action,
+                approval,
+                *cycle_id,
+                record_ref,
+                *time_exit_candles,
+                *approving_close,
+                ctx,
+            )
+        }
         ExecutableAction::SystemRule {
             rule:
                 SystemRuleKind::PlaceProtection
@@ -223,6 +246,12 @@ pub fn decide(action: &ExecutableAction, ctx: &ExecContext) -> Result<Vec<Effect
         } => market_sale(ctx, OrderPurpose::Exit, "time_exit")
             .map(|(order, fill)| vec![Effect::TimeExit { order, fill }]),
     }
+}
+
+/// Whether `approval` was issued for a re-check evaluation, not for the first pass.
+fn is_re_check_approval(approval: &Approval) -> bool {
+    approval.phase() == Phase::ReCheckOnApproval
+        && approval.evaluation_id() != format!("{}:0", approval.cycle_id())
 }
 
 fn decide_approved(
@@ -647,6 +676,7 @@ mod tests {
 
     fn approved(action: Action, cycle: Uuid) -> ExecutableAction {
         ExecutableAction::Approved {
+            origin: EntryOrigin::Automatic,
             approval: approval_for(&action, cycle),
             action,
             cycle_id: cycle,
@@ -803,6 +833,7 @@ mod tests {
         };
         // The approval of a different action.
         let other = ExecutableAction::Approved {
+            origin: EntryOrigin::Automatic,
             action: entry(OrderMethod::Limit, "2"),
             approval: approval.clone(),
             cycle_id: cycle,
@@ -816,6 +847,7 @@ mod tests {
         );
         // The same action in a later cycle.
         let later = ExecutableAction::Approved {
+            origin: EntryOrigin::Automatic,
             action: entry(OrderMethod::Limit, "1"),
             approval,
             cycle_id: Uuid::from_u128(2),
@@ -1249,6 +1281,7 @@ mod tests {
             unreachable!()
         };
         let other = ExecutableAction::Approved {
+            origin: EntryOrigin::Automatic,
             approval: approval_for(&action, Uuid::from_u128(99)),
             action,
             cycle_id: Uuid::from_u128(2),

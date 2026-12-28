@@ -99,6 +99,26 @@ pub const TERMS: &[(&str, &str)] = &[
         "approval_expiry",
         "How long an approved entry stays valid before it is dropped because the market has moved on.",
     ),
+    (
+        "autonomy_threshold",
+        "The largest order value the Instance may place without asking you. A larger entry waits for your approval; raising the threshold asks you to confirm.",
+    ),
+    (
+        "order_value",
+        "What an entry would cost before fees: its quantity times its reference price, in the quote currency.",
+    ),
+    (
+        "approval_request",
+        "An entry that passed the Policy Engine but is above your autonomy threshold, so it waits for you. Nothing is placed until you approve it.",
+    ),
+    (
+        "reduced_quantity",
+        "Approving a smaller quantity than proposed. Only the quantity changes; the price, stop, and target stay as proposed.",
+    ),
+    (
+        "expired",
+        "A request nobody decided in time. It ends at the next candle close or after 30 minutes, whichever comes first, and nothing is placed.",
+    ),
 ];
 
 /// The help text of `term`, if it has one.
@@ -151,6 +171,20 @@ mod tests {
                 "{term}: {} sentences",
                 sentences(text)
             );
+        }
+    }
+
+    #[test]
+    fn the_approval_terms_have_a_short_entry() {
+        for term in [
+            "autonomy_threshold",
+            "order_value",
+            "approval_request",
+            "reduced_quantity",
+            "expired",
+        ] {
+            let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
+            assert!((1..=2).contains(&sentences(text)), "{term}");
         }
     }
 

@@ -2,6 +2,7 @@
 //! verification, operational log and raw market-data store.
 
 pub mod ai_availability_file;
+pub mod approval_entry;
 pub mod checkpoint;
 pub mod cycle;
 pub mod envelope;
@@ -25,7 +26,7 @@ pub mod warnings;
 
 /// Newest version of the stored record format; new decisions are written with it into the
 /// envelope (`Envelope.v`). Version 1 entries stay readable and verifiable.
-pub const RECORD_FORMAT_VERSION: u32 = 5;
+pub const RECORD_FORMAT_VERSION: u32 = 6;
 
 /// The first record format (feature 003): decision records without agents.
 pub const RECORD_FORMAT_V1: u32 = 1;

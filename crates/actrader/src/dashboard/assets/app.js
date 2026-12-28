@@ -1,4 +1,5 @@
-// actrader dashboard script (read-only, GET only).
+// actrader dashboard script. Reads over GET and the event stream; its one write is the approval
+// button, a guarded POST with the page's session token.
 // Patches the server-rendered Instance view from the /events stream. Every write goes through
 // textContent, setAttribute or createElementNS; nothing here builds markup from text.
 (function () {
@@ -37,6 +38,11 @@
   function setField(name, value) {
     var nodes = document.querySelectorAll('[data-field="' + name + '"]');
     for (var i = 0; i < nodes.length; i++) { nodes[i].textContent = value === null || value === undefined ? '' : String(value); }
+  }
+
+  function fieldText(name) {
+    var node = document.querySelector('[data-field="' + name + '"]');
+    return node ? node.textContent : '';
   }
 
   // A record link is only ever built from an id that looks like one.
@@ -395,12 +401,15 @@
     applyChart(state);
     applyRisk(state);
     applyFirstCycle(state);
+    applyApproval(state);
+    applyThreshold(state);
   }
 
   // The banner says since when the shown state is stale; the figures say they are the last known
   // (CSS reads `data-last-known`); buttons and marker selection are off; links stay.
   function setDisconnected(disconnected, text) {
     var banner = document.getElementById('disconnected');
+    window.setTimeout(lockThreshold, 0);
     if (banner) {
       banner.hidden = !disconnected;
       if (disconnected) {
@@ -457,6 +466,238 @@
     }
   }
 
+  // The Approval Request waiting for the Operator (feature 009). Values go in through textContent;
+  // the countdown follows the Instance's clock, not the browser's.
+  var APPROVAL_FIELDS = [
+    ['approval-pair', 'pair'], ['approval-side', 'side'], ['approval-quantity', 'quantity'],
+    ['approval-order-value', 'order_value'], ['approval-reference-price', 'reference_price'],
+    ['approval-entry-bound', 'entry_bound'], ['approval-stop', 'stop'],
+    ['approval-max-loss', 'max_loss_quote'], ['approval-max-loss-pct', 'max_loss_pct_capital'],
+    ['approval-rationale', 'rationale_short'], ['approval-tolerance', 'tolerance_pct']
+  ];
+  var approvalOffset = 0;
+
+  // The requests that are no longer waiting, with what happened and what the system did.
+  function applyApprovalHistory(state) {
+    var list = document.getElementById('approval-history');
+    if (!list || !state.approval_history) { return; }
+    while (list.firstChild) { list.removeChild(list.firstChild); }
+    if (!state.approval_history.length) {
+      var none = document.createElement('li'); none.textContent = 'No request has been made.'; list.appendChild(none);
+    }
+    state.approval_history.forEach(function (row) {
+      var item = document.createElement('li');
+      item.setAttribute('data-request', row.request_id);
+      item.setAttribute('data-status', row.status);
+      item.textContent = (row.at || '') + ': ' + row.detail + (row.note ? ' \u2014 note: ' + row.note : '');
+      list.appendChild(item);
+    });
+  }
+
+  function applyApproval(state) {
+    applyApprovalHistory(state);
+    var section = document.getElementById('approval');
+    if (!section) { return; }
+    var a = state.approval;
+    if (!a) { section.hidden = true; section.removeAttribute('data-request'); return; }
+    section.hidden = false;
+    section.setAttribute('data-request', a.request_id);
+    section.setAttribute('data-expires-at', a.expires_at);
+    var now = Date.parse(state.instance_now);
+    if (!isNaN(now)) { approvalOffset = now - Date.now(); }
+    APPROVAL_FIELDS.forEach(function (pair) { setField(pair[0], a[pair[1]]); });
+    setField('approval-target', a.target || 'none');
+    setField('approval-time-exit', a.time_exit ? a.time_exit + ' candles' : 'none');
+    setField('approval-reward-to-risk', a.reward_to_risk || 'none');
+    setField('approval-current-price', a.current_price || 'unknown');
+    setField('approval-distance', a.distance_pct || 'unknown');
+    setField('approval-concerns', a.concerns.length ? a.concerns.join('; ') : 'none');
+    var base = String(a.pair).split('/')[0];
+    var label = 'Approve: buy up to ' + a.quantity + ' ' + base + ' at no more than ' + a.entry_bound;
+    setField('approval-base', String(a.pair).split('/')[0]);
+    var labelNode = document.getElementById('approval-label');
+    if (labelNode) { labelNode.textContent = label; }
+    var button = document.getElementById('approve');
+    if (button) { button.textContent = label; }
+    var record = document.getElementById('approval-record');
+    if (record && /^\/records\/[0-9a-f-]{36}$/.test(a.decision_record)) {
+      record.setAttribute('href', a.decision_record);
+    }
+    applyApprovalControls(a);
+    tickApproval();
+  }
+
+  function tickApproval() {
+    var section = document.getElementById('approval');
+    if (!section || section.hidden) { return; }
+    var expires = Date.parse(section.getAttribute('data-expires-at'));
+    if (isNaN(expires)) { return; }
+    var left = expires - (Date.now() + approvalOffset);
+    setField('approval-expires', left > 0 ? 'in ' + formatLeft(left) : 'expired');
+    if (left <= 0) {
+      // Past its expiry nothing can be approved or rejected: no control stays usable.
+      ['approve', 'approve-reduced', 'reject'].forEach(function (id) {
+        var b = document.getElementById(id);
+        if (b) { b.disabled = true; }
+      });
+    }
+  }
+
+  function stepOf(quantity) {
+    var parts = String(quantity).split('.');
+    return parts.length > 1 && parts[1].length ? '0.' + new Array(parts[1].length).join('0') + '1' : '1';
+  }
+
+  function applyApprovalControls(a) {
+    var reduced = document.getElementById('approval-reduced');
+    if (!reduced) { return; }
+    reduced.setAttribute('max', a.quantity);
+    reduced.setAttribute('step', stepOf(a.quantity));
+    reducedLabel();
+  }
+
+  function reducedLabel() {
+    var section = document.getElementById('approval');
+    var reduced = document.getElementById('approval-reduced');
+    var button = document.getElementById('approve-reduced');
+    if (!section || !reduced || !button) { return; }
+    var value = reduced.value.trim();
+    var base = String(fieldText('approval-pair')).split('/')[0];
+    var bound = fieldText('approval-entry-bound');
+    button.disabled = value === '';
+    button.textContent = value === '' ? 'Approve a smaller quantity' :
+      'Approve: buy up to ' + value + ' ' + base + (bound ? ' at no more than ' + bound : '');
+  }
+
+  function decide(route, payload) {
+    var section = document.getElementById('approval');
+    var meta = document.querySelector('meta[name="actrader-session"]');
+    var result = document.getElementById('approval-result');
+    if (!section || !meta || !section.getAttribute('data-request')) { return; }
+    var buttons = ['approve', 'approve-reduced', 'reject'].map(function (id) { return document.getElementById(id); });
+    buttons.forEach(function (b) { if (b) { b.disabled = true; } });
+    function reenable() { buttons.forEach(function (b) { if (b) { b.disabled = false; } }); reducedLabel(); }
+    fetch('/api/approval/' + encodeURIComponent(section.getAttribute('data-request')) + '/' + route, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Actrader-Session': meta.getAttribute('content') },
+      body: JSON.stringify(payload)
+    }).then(function (response) {
+      return response.json().then(function (body) { return { ok: response.ok, body: body }; });
+    }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (!outcome.ok && b.error === 'already_resolved') {
+        // Another action got there first: show its outcome and take the controls away (FR-023).
+        ['approve', 'approve-reduced', 'reject', 'approval-reduced', 'approval-note'].forEach(function (id) {
+          var control = document.getElementById(id);
+          if (control) { control.disabled = true; control.hidden = true; }
+        });
+      } else if (!outcome.ok) { reenable(); }
+      if (result) {
+        if (!outcome.ok) {
+          var allowed = b.allowed ? ' Allowed: ' + b.allowed.min + ' up to (not including) ' + b.allowed.max_exclusive +
+            ' in steps of ' + b.allowed.increment + '.' : '';
+          result.textContent = (b.what || 'The request was not carried out.') + allowed + ' ' + (b.did || '') + ' ' + (b.next || '');
+        } else if (b.status === 'approved') {
+          result.textContent = 'Approved; the entry was handed to the Executor.';
+        } else if (b.status === 'approved_reduced') {
+          result.textContent = 'Approved at ' + b.approved_quantity + '; the entry was handed to the Executor.';
+        } else if (b.status === 'rejected') {
+          result.textContent = 'Rejected; nothing was placed.';
+        } else {
+          result.textContent = 'Cancelled, nothing placed: the re-check failed (' + (b.failed_rules || []).map(function (f) {
+            return f.rule + ' measured ' + f.measured + ', limit ' + f.limit + ': ' + f.explanation;
+          }).join('; ') + '). ' + (b.next || '');
+        }
+      }
+    }).catch(function () {
+      if (result) { result.textContent = 'The request could not be sent. Nothing was changed.'; }
+      reenable();
+    });
+  }
+
+  function approve() { decide('approve', {}); }
+
+  function approveReduced() {
+    var reduced = document.getElementById('approval-reduced');
+    if (reduced && reduced.value.trim() !== '') { decide('approve', { quantity: reduced.value.trim() }); }
+  }
+
+  function reject() {
+    var note = document.getElementById('approval-note');
+    var text = note ? note.value.trim() : '';
+    decide('reject', text === '' ? {} : { note: text });
+  }
+
+  // The threshold control (feature 009). The confirmation text comes from the server and goes in
+  // through textContent; Dismiss sends nothing.
+  var thresholdEnabled = true;
+  var pendingRaise = null;
+
+  function thresholdShown(t) { return t.value === 'unlimited' ? t.value : t.value + ' ' + t.quote; }
+
+  function lockThreshold() {
+    var locked = !thresholdEnabled || document.getElementById('disconnected') &&
+      !document.getElementById('disconnected').hidden;
+    ['threshold-input', 'threshold-save'].forEach(function (id) {
+      var node = document.getElementById(id);
+      if (node) { node.disabled = !!locked; }
+    });
+  }
+
+  function applyThreshold(state) {
+    var t = state.threshold;
+    if (!t) { return; }
+    setField('threshold-value', thresholdShown(t));
+    setField('threshold-source', t.changed_at ? t.source + ', ' + t.changed_at : t.source);
+    setField('threshold-disabled', t.disabled_reason || '');
+    thresholdEnabled = !!t.enabled;
+    lockThreshold();
+    var list = document.getElementById('threshold-history');
+    if (!list) { return; }
+    while (list.firstChild) { list.removeChild(list.firstChild); }
+    if (!t.history.length) {
+      var none = document.createElement('li'); none.textContent = 'No change yet.'; list.appendChild(none);
+    }
+    t.history.forEach(function (c) {
+      var item = document.createElement('li');
+      item.textContent = c.at + ': ' + c.previous + ' \u2192 ' + c.new + ' (session ' + c.session + ')';
+      list.appendChild(item);
+    });
+  }
+
+  function postThreshold(value, token) {
+    var meta = document.querySelector('meta[name="actrader-session"]');
+    var result = document.getElementById('threshold-result');
+    if (!meta) { return; }
+    var payload = { value: value };
+    if (token) { payload.confirm_token = token; }
+    fetch('/api/threshold', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Actrader-Session': meta.getAttribute('content') },
+      body: JSON.stringify(payload)
+    }).then(function (response) {
+      return response.json().then(function (body) { return { status: response.status, body: body }; });
+    }).then(function (outcome) {
+      var b = outcome.body || {};
+      var dialog = document.getElementById('threshold-confirm');
+      if (outcome.status === 409 && b.error === 'confirmation_required') {
+        pendingRaise = { value: value, token: b.confirm_token };
+        document.getElementById('threshold-confirm-text').textContent = b.text;
+        dialog.hidden = false;
+        return;
+      }
+      if (dialog) { dialog.hidden = true; }
+      pendingRaise = null;
+      if (result) {
+        result.textContent = outcome.status === 200
+          ? (b.applied ? 'Threshold is now ' + b.threshold + '.' : 'The threshold already was ' + b.threshold + '.')
+          : (b.what || 'The change was not made.') + ' ' + (b.did || '') + ' ' + (b.next || '');
+      }
+    }).catch(function () {
+      if (result) { result.textContent = 'The change could not be sent. Nothing was changed.'; }
+    });
+  }
+
   function seen() {
     lastMessage = Date.now();
     lastMessageAt = new Date().toISOString().slice(11, 19) + ' UTC';
@@ -500,5 +741,34 @@
   anchorServerClock();
   tickCountdown();
   window.setInterval(tickCountdown, 1000);
+  window.setInterval(tickApproval, 1000);
+  var approveButton = document.getElementById('approve');
+  if (approveButton) { approveButton.addEventListener('click', approve); }
+  var reducedInput = document.getElementById('approval-reduced');
+  if (reducedInput) { reducedInput.addEventListener('input', reducedLabel); }
+  var reducedButton = document.getElementById('approve-reduced');
+  if (reducedButton) { reducedButton.addEventListener('click', approveReduced); }
+  var rejectButton = document.getElementById('reject');
+  if (rejectButton) { rejectButton.addEventListener('click', reject); }
+  var thresholdForm = document.getElementById('threshold-form');
+  if (thresholdForm) {
+    var submitThreshold = function () {
+      var input = document.getElementById('threshold-input');
+      if (input && !input.disabled && input.value.trim() !== '') { postThreshold(input.value.trim(), null); }
+    };
+    document.getElementById('threshold-save').addEventListener('click', submitThreshold);
+    document.getElementById('threshold-input').addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') { event.preventDefault(); submitThreshold(); }
+    });
+    document.getElementById('threshold-confirm-yes').addEventListener('click', function () {
+      if (pendingRaise) { postThreshold(pendingRaise.value, pendingRaise.token); }
+    });
+    document.getElementById('threshold-confirm-no').addEventListener('click', function () {
+      pendingRaise = null;
+      document.getElementById('threshold-confirm').hidden = true;
+      var result = document.getElementById('threshold-result');
+      if (result) { result.textContent = 'Nothing was changed.'; }
+    });
+  }
   connect();
 })();

@@ -10,8 +10,10 @@ use time::{OffsetDateTime, UtcOffset};
 use rust_decimal::Decimal;
 
 use super::RECORD_FORMAT_V1;
+pub use super::approval_entry::*;
 pub use super::execution_entry::*;
 use crate::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
+use crate::approval::request::RequestId;
 use crate::gateway::usage::{ModelUsage, UsageOutcome};
 use crate::ids::InstanceId;
 use crate::policy::PolicyEvaluation;
@@ -376,6 +378,10 @@ pub enum NoActionReason {
     EntryNotPermittedInEventCycle,
     /// The Instance is Halted with a position, so the cycle may only manage it (FR-026).
     EntryNotPermittedWhileHalted,
+    /// Another Approval Request is already pending, so this entry is discarded (FR-010).
+    ApprovalRequestPending,
+    /// The Approval Request could not be recorded, so nothing was parked or placed (FR-024).
+    ApprovalRequestNotRecorded,
 }
 
 impl NoActionReason {
@@ -384,6 +390,8 @@ impl NoActionReason {
         match self {
             Self::EntryNotPermittedInEventCycle => Some("entries_not_permitted_in_event_cycle"),
             Self::EntryNotPermittedWhileHalted => Some("entries_not_permitted_while_halted"),
+            Self::ApprovalRequestPending => Some("approval_request_pending"),
+            Self::ApprovalRequestNotRecorded => Some("approval_request_not_recorded"),
             _ => None,
         }
     }
@@ -405,7 +413,16 @@ pub enum LegacyReason {
     NoAgentsInThisVersion,
 }
 
-/// A reason from any of the closed sets; the three sets share no value, so the text alone says
+/// The reason of an `entry_proposed` outcome that did not go straight to the Executor (record
+/// format 6, feature 009). The outcome stays `entry_proposed`; the request is named by the
+/// record's `approval_request_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalReason {
+    AwaitingApproval,
+}
+
+/// A reason from any of the closed sets; the sets share no value, so the text alone says
 /// which one it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -414,6 +431,7 @@ pub enum Reason {
     Abandoned(AbandonReason),
     Skipped(SkipReason),
     Legacy(LegacyReason),
+    Approval(ApprovalReason),
 }
 
 /// `outcome_reason`: the closed reason plus free `detail` (e.g. which agent failed and why).
@@ -814,6 +832,10 @@ impl DecisionRecordV3 {
 pub const RECORD_FORMAT_V4: u32 = 4;
 /// Format 4 plus the provider name in every usage entry (feature 008). Same in-memory type.
 pub const RECORD_FORMAT_V5: u32 = 5;
+/// Format 5 plus the approval gate (feature 009): outcome reason `awaiting_approval` with
+/// `approval_request_id`, and the discard reasons `approval_request_pending` and
+/// `approval_request_not_recorded`. Same in-memory type.
+pub const RECORD_FORMAT_V6: u32 = 6;
 
 /// Which outcomes a cycle may produce (`DecisionRecordV4.allowed_outcomes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -833,14 +855,20 @@ pub enum OriginalDecision {
 }
 
 /// Discard reasons written in a Decision Record, before policy evaluation.
-pub const PRE_POLICY_DISCARD_REASONS: [&str; 6] = [
+pub const PRE_POLICY_DISCARD_REASONS: [&str; 8] = [
     "exceeds_held",
     "stop_not_tighter",
     "no_position",
     "position_exists",
     "entries_not_permitted_in_event_cycle",
     "entries_not_permitted_while_halted",
+    "approval_request_pending",
+    "approval_request_not_recorded",
 ];
+
+/// The discard reasons that exist only from record format 6.
+pub const FORMAT_6_DISCARD_REASONS: [&str; 2] =
+    ["approval_request_pending", "approval_request_not_recorded"];
 
 /// Discard reasons written in an `execution/action_discarded` entry, at execution.
 pub const EXECUTION_DISCARD_REASONS: [&str; 2] = ["insufficient_cash", "nonconforming"];
@@ -868,7 +896,12 @@ pub struct DecisionRecordV4 {
     pub event_reference_bid: Option<Decimal>,
     pub allowed_outcomes: AllowedOutcomes,
     pub discard: Option<Discard>,
+    /// The Approval Request this entry waits on (format 6, outcome reason `awaiting_approval`).
+    pub approval_request_id: Option<RequestId>,
 }
+
+/// Stored only when present, so a format 4 or 5 body is byte-for-byte what it was.
+const APPROVAL_REQUEST_ID_FIELD: &str = "approval_request_id";
 
 const V4_FIELDS: [&str; 3] = ["event_reference_bid", "allowed_outcomes", "discard"];
 
@@ -881,23 +914,36 @@ impl DecisionRecordV4 {
             event_reference_bid: None,
             allowed_outcomes: AllowedOutcomes::All,
             discard: None,
+            approval_request_id: None,
         }
     }
 
-    /// A record about to be written: format 5.
+    /// A record about to be written: format 6.
     pub fn new(
         mut base: DecisionRecordV3,
         event_reference_bid: Option<Decimal>,
         allowed_outcomes: AllowedOutcomes,
         discard: Option<Discard>,
     ) -> Self {
-        base.base.versions.record_format = RECORD_FORMAT_V5;
+        base.base.versions.record_format = RECORD_FORMAT_V6;
         Self {
             base,
             event_reference_bid,
             allowed_outcomes,
             discard,
+            approval_request_id: None,
         }
+    }
+
+    /// This record's entry waits on `request`: outcome reason `awaiting_approval` (format 6).
+    #[must_use]
+    pub fn awaiting_approval(mut self, request: RequestId) -> Self {
+        self.base.base.outcome_reason = Some(OutcomeReason {
+            reason: Reason::Approval(ApprovalReason::AwaitingApproval),
+            detail: "the entry waits for the Operator's decision".to_owned(),
+        });
+        self.approval_request_id = Some(request);
+        self
     }
 
     /// A scheduled cycle's record: every outcome allowed, nothing discarded.
@@ -909,10 +955,14 @@ impl DecisionRecordV4 {
     pub fn validate(&self) -> Result<(), RecordError> {
         if !matches!(
             self.base.base.versions.record_format,
-            RECORD_FORMAT_V4 | RECORD_FORMAT_V5
+            RECORD_FORMAT_V4 | RECORD_FORMAT_V5 | RECORD_FORMAT_V6
         ) {
-            return Err(RecordError::new("versions.record_format", "must be 4 or 5"));
+            return Err(RecordError::new(
+                "versions.record_format",
+                "must be 4, 5 or 6",
+            ));
         }
+        self.validate_approval()?;
         self.base.base.validate()?;
         self.base.validate_policy_fields()?;
         if self.event_reference_bid.is_some() && self.base.base.trigger != Trigger::Event {
@@ -934,6 +984,30 @@ impl DecisionRecordV4 {
                     "must be a reason decided before policy evaluation",
                 ));
             }
+            if self.base.base.versions.record_format < RECORD_FORMAT_V6
+                && FORMAT_6_DISCARD_REASONS.contains(&discard.reason.as_str())
+            {
+                return Err(RecordError::new(
+                    "discard.reason",
+                    "is written only in a format 6 or later record",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `approval_request_id` is present exactly when the outcome reason is `awaiting_approval`,
+    /// which exists from format 6 only.
+    fn validate_approval(&self) -> Result<(), RecordError> {
+        let awaiting = matches!(
+            self.base.base.outcome_reason.as_ref().map(|r| r.reason),
+            Some(Reason::Approval(ApprovalReason::AwaitingApproval))
+        );
+        if awaiting != self.approval_request_id.is_some() {
+            return Err(RecordError::new(
+                APPROVAL_REQUEST_ID_FIELD,
+                "is present exactly when the outcome reason is awaiting_approval",
+            ));
         }
         Ok(())
     }
@@ -957,6 +1031,12 @@ impl DecisionRecordV4 {
             "discard".into(),
             serde_json::to_value(&self.discard).map_err(fail)?,
         );
+        if let Some(request) = self.approval_request_id {
+            object.insert(
+                APPROVAL_REQUEST_ID_FIELD.into(),
+                Value::String(request.to_string()),
+            );
+        }
         Ok(Value::Object(object))
     }
 
@@ -974,6 +1054,10 @@ impl DecisionRecordV4 {
         let Value::Object(mut object) = serde_json::from_str::<Value>(text).map_err(fail)? else {
             return Err(RecordError::new("record", "is not an object"));
         };
+        let approval_request_id = object
+            .remove(APPROVAL_REQUEST_ID_FIELD)
+            .map(|v| serde_json::from_value::<RequestId>(v).map_err(fail))
+            .transpose()?;
         let mut take = |name: &'static str| {
             object
                 .remove(name)
@@ -991,6 +1075,7 @@ impl DecisionRecordV4 {
             event_reference_bid,
             allowed_outcomes,
             discard,
+            approval_request_id,
         };
         record.validate()?;
         Ok(record)
@@ -1100,11 +1185,15 @@ impl DecisionRecordV2 {
         }
         if !matches!(
             self.versions.record_format,
-            RECORD_FORMAT_V2 | RECORD_FORMAT_V3 | RECORD_FORMAT_V4 | RECORD_FORMAT_V5
+            RECORD_FORMAT_V2
+                | RECORD_FORMAT_V3
+                | RECORD_FORMAT_V4
+                | RECORD_FORMAT_V5
+                | RECORD_FORMAT_V6
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 2, 3, 4 or 5",
+                "must be 2, 3, 4, 5 or 6",
             ));
         }
         self.validate_providers()?;
@@ -1169,6 +1258,9 @@ impl DecisionRecordV2 {
         let reason = self.outcome_reason.as_ref().map(|r| r.reason);
         let fits = match (self.outcome, reason) {
             (Outcome::EntryProposed | Outcome::PositionAction, None) => true,
+            (Outcome::EntryProposed, Some(Reason::Approval(_))) => {
+                self.versions.record_format >= RECORD_FORMAT_V6
+            }
             (Outcome::NoAction, Some(Reason::NoAction(_))) => true,
             (Outcome::Abandoned, Some(Reason::Abandoned(_))) => true,
             (Outcome::Skipped, Some(Reason::Skipped(why))) => Some(why) == self.skip_reason,

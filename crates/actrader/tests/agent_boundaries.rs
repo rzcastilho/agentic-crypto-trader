@@ -166,3 +166,33 @@ fn only_the_adapter_and_the_start_wiring_name_the_claude_code_provider() {
         );
     }
 }
+
+// ---- 009: the Operator decides, no model does ----------------------------------------------
+
+#[test]
+fn the_approval_module_imports_nothing_from_the_gateway_the_agents_or_a_provider() {
+    let mut files = Vec::new();
+    rust_files(&crate_src().join("approval"), &mut files);
+    assert!(files.len() >= 7, "scanned {files:?}");
+    let forbidden = [
+        "gateway",
+        "crate::agents",
+        "agents::",
+        "ModelProvider",
+        "AnthropicProvider",
+        "ClaudeCodeProvider",
+        "ProviderRequest",
+        "AiCredential",
+        "reqwest",
+    ];
+    for file in files {
+        let text = code(&file);
+        for word in forbidden {
+            assert!(
+                !text.contains(word),
+                "{} must not mention `{word}`",
+                file.display()
+            );
+        }
+    }
+}

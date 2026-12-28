@@ -434,6 +434,7 @@ impl TradedSession {
 pub fn entry_action() -> actrader::execution::executor::ExecutableAction {
     let (action, approval, cycle_id) = approved_entry();
     actrader::execution::executor::ExecutableAction::Approved {
+        origin: actrader::execution::executor::EntryOrigin::Automatic,
         action,
         approval,
         cycle_id,

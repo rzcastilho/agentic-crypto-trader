@@ -19,9 +19,9 @@ use super::RECORD_FORMAT_V1;
 use super::checkpoint::Checkpoint;
 use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
 use super::record::{
-    Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
-    EXECUTION_ENVELOPE_VERSION, ExecutionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3, RecordError,
-    RiskEventEntry,
+    APPROVAL_ENVELOPE_VERSION, ApprovalEntry, Correction, DecisionRecord, DecisionRecordV2,
+    DecisionRecordV3, DecisionRecordV4, EXECUTION_ENVELOPE_VERSION, ExecutionEntry,
+    RECORD_FORMAT_V2, RECORD_FORMAT_V3, RECORD_FORMAT_V6, RecordError, RiskEventEntry,
 };
 use super::verify::record_id_at;
 use crate::clock::Clock;
@@ -425,6 +425,35 @@ impl TrailWriter {
         Ok((appended, receipt))
     }
 
+    /// Append one Decision Record of format 6 (feature 009): format 5 plus the approval fields.
+    /// A record built as an older format is refused. The receipt comes back only once the entry is
+    /// durable and the checkpoint is replaced; a parked entry exists only with it (FR-024).
+    pub fn append_decision_v6(
+        &mut self,
+        record: &DecisionRecordV4,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        if record.base.base.versions.record_format != RECORD_FORMAT_V6 {
+            return Err(TrailError::Rejected(RecordError {
+                field: "versions.record_format",
+                message: "must be 6".into(),
+            }));
+        }
+        self.append_decision_v4(record)
+    }
+
+    /// Append one `approval` entry (`v = 1`). Durable (and checkpointed) on return; the receipt is
+    /// the proof that the event is recorded, and nothing it describes happens without it
+    /// (FR-018, FR-024). On error nothing more is accepted.
+    pub fn append_approval(
+        &mut self,
+        entry: &ApprovalEntry,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        let appended = self.append_entry(APPROVAL_ENVELOPE_VERSION, EntryKind::Approval, json)?;
+        let receipt = AppendReceipt::from_append(appended.seq);
+        Ok((appended, receipt))
+    }
+
     /// Append one `execution` entry (`v = 1`). Durable (and checkpointed) on return; on error
     /// nothing more is accepted, so the caller does not act on what it failed to record.
     pub fn append_execution(&mut self, entry: &ExecutionEntry) -> Result<Appended, TrailError> {
@@ -632,7 +661,10 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         EntryKind::Decision => serde_json::from_str::<DecisionRecord>(envelope.entry_bytes())
             .ok()
             .map(|r| r.candle_close_time),
-        EntryKind::Correction | EntryKind::RiskEvent | EntryKind::Execution => None,
+        EntryKind::Correction
+        | EntryKind::RiskEvent
+        | EntryKind::Execution
+        | EntryKind::Approval => None,
     };
     Ok(ChainHead {
         count: envelope.seq,

@@ -8,8 +8,13 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::approval_view::{
+    HistoryRow, RequestView, ThresholdView, history, request_view, threshold_view,
+};
 use super::chart::{ChartModel, LineIn, LineKind, MarkerIn, MarkerKind};
 use super::risk_panel::{self, RiskPanelEntry};
+use crate::approval::fold::ApprovalFold;
+use crate::approval::threshold::ThresholdState;
 use crate::audit::ai_availability_file::{Reported, UNKNOWN_DETAIL};
 use crate::audit::execution_entry::{ExecOrigin, ExitType, OrderSide, PositionStatus};
 use crate::audit::records::RecordIndex;
@@ -340,6 +345,43 @@ pub struct InstanceViewState {
     pub trades: TradesPage,
     pub chart: ChartModel,
     pub final_state: Option<FinalState>,
+    /// The Instance's own clock, for the countdown of a request (feature 009).
+    pub instance_now: String,
+    /// The request waiting for the Operator, if any.
+    pub approval: Option<RequestView>,
+    /// The requests that are no longer waiting, newest first.
+    pub approval_history: Vec<HistoryRow>,
+    /// The autonomy threshold in force and whether its control may be used.
+    pub threshold: ThresholdView,
+}
+
+/// Whether the Instance's process is still running, halted or not: a request nobody decided
+/// before it ended is "ended without a decision" (FR-022).
+fn instance_alive(state: InstanceState) -> bool {
+    matches!(state, InstanceState::Running | InstanceState::Halted)
+}
+
+/// The threshold control's value and whether it may be used: not once the Instance has stopped,
+/// and not before the trading rules say how many decimals a value may have (US2.8).
+fn threshold(inputs: &Inputs<'_>) -> ThresholdView {
+    let state = inputs.approval.map_or_else(
+        || ThresholdState::new(inputs.record.mode),
+        |fold| fold.threshold.clone(),
+    );
+    let decimals = inputs
+        .market
+        .map(|view| view.rules.price_increment.normalize().scale());
+    let reason = if inputs.mode_label == "final" || inputs.record.state != InstanceState::Running {
+        Some("The Instance is not running, so the threshold cannot be changed.".to_owned())
+    } else if decimals.is_none() {
+        Some(
+            "The pair's trading rules are not loaded yet, so the allowed decimal places are unknown."
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    threshold_view(&state, inputs.record.pair.quote(), decimals, reason)
 }
 
 /// Everything [`build`] reads.
@@ -363,6 +405,8 @@ pub struct Inputs<'a> {
     pub limit_of: &'a dyn Fn(LimitKey) -> Decimal,
     /// The latest audit-trail verification result (research D13).
     pub integrity: Integrity,
+    /// What the `approval` entries of the trail say; `None` when they were not read.
+    pub approval: Option<&'a ApprovalFold>,
 }
 
 fn exit_rule(exit: ExitType) -> &'static str {
@@ -706,6 +750,19 @@ pub fn build(inputs: &Inputs<'_>, previous: Option<&InstanceViewState>) -> Insta
         }),
         trades: trades_page(inputs.trades, inputs.trades_page, inputs.index),
         chart: inputs.chart.clone(),
+        instance_now: format_rfc3339(inputs.now),
+        // A request of an Instance that is no longer running waits for no one: it moves to the
+        // history as "ended without a decision" and the panel offers no control (FR-022).
+        approval: inputs
+            .approval
+            .filter(|_| instance_alive(inputs.record.state))
+            .and_then(ApprovalFold::pending)
+            .map(|outcome| request_view(outcome, inputs.market)),
+        approval_history: inputs
+            .approval
+            .map(|fold| history(fold, instance_alive(inputs.record.state)))
+            .unwrap_or_default(),
+        threshold: threshold(inputs),
     };
     state.version = match previous {
         None => 1,
@@ -718,6 +775,8 @@ pub fn build(inputs: &Inputs<'_>, previous: Option<&InstanceViewState>) -> Insta
             {
                 old.server_now.clone_from(&new.server_now);
             }
+            // Likewise the Instance's clock.
+            same.instance_now.clone_from(&state.instance_now);
             if same == state {
                 prev.version
             } else {
@@ -832,6 +891,7 @@ mod tests {
             mode_label: "live",
             now: NOW,
             integrity: Integrity::ok(),
+            approval: None,
         }
     }
 

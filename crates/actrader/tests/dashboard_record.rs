@@ -329,3 +329,56 @@ async fn each_agent_shows_its_usage_and_provider_escaped() {
     );
     assert!(!page.body.contains("<b>x</b>"));
 }
+
+// ---- feature 009: the Approval section of a Decision Record ---------------------------------
+
+mod approval_section {
+    use super::*;
+    use actrader::approval::threshold::AutonomyThreshold;
+    use common::gated::run_parked;
+
+    /// A dashboard over the trail a real parked-and-approved cycle wrote.
+    async fn serving(run: &common::gated::ParkedRun) -> LiveDashboard {
+        let fixture = Fixture::new().with_trail(&[V2Kind::Declined]);
+        std::fs::copy(&run.trail, fixture.records_dir().join("trail.jsonl")).expect("copy trail");
+        std::fs::copy(
+            &run.checkpoint,
+            fixture.records_dir().join("checkpoint.json"),
+        )
+        .expect("copy checkpoint");
+        started(fixture, Some("100.15")).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_approval_section_sits_after_the_rules_and_before_the_orders() {
+        let run = run_parked(Some(AutonomyThreshold::Limit("50".parse().unwrap())), true);
+        let d = serving(&run).await;
+        let page = aget(d.addr, &format!("/records/{}", run.record_id)).await;
+        assert_eq!(page.status, 200, "{}", page.body);
+        let body = &page.body;
+        let policy = position_of(body, "<section id=\"policy\"");
+        let approval = position_of(body, "<section id=\"approval-request\"");
+        let orders = position_of(body, "<section id=\"orders-fills\"");
+        assert!(
+            policy < approval && approval < orders,
+            "{policy} {approval} {orders}"
+        );
+        assert!(body.contains(&run.request_id.clone().unwrap()));
+        assert!(
+            body.contains("data-field=\"approval-status\">approved<"),
+            "{body}"
+        );
+        assert!(body.contains(&format!("Re-check {}:1", run.record_id)));
+        assert!(body.contains("passed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_that_made_no_request_has_no_approval_section() {
+        let run = run_parked(None, false);
+        assert!(run.request_id.is_none());
+        let d = serving(&run).await;
+        let page = aget(d.addr, &format!("/records/{}", run.record_id)).await;
+        assert_eq!(page.status, 200);
+        assert!(!page.body.contains("id=\"approval-request\""));
+    }
+}

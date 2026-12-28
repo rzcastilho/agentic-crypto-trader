@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::input::Action;
+use super::input::{Action, Phase};
 use super::{PolicyEvaluation, Verdict};
 
 /// First line of the canonical action form. Changing the form needs a new prefix version.
@@ -71,6 +71,7 @@ pub struct Approval {
     cycle_id: Uuid,
     action_digest: String,
     evaluation_id: String,
+    phase: Phase,
 }
 
 impl Approval {
@@ -81,6 +82,7 @@ impl Approval {
             cycle_id: eval.cycle_id,
             action_digest: eval.action_digest.clone(),
             evaluation_id: eval.evaluation_id.clone(),
+            phase: eval.phase,
         })
     }
 
@@ -91,6 +93,7 @@ impl Approval {
             cycle_id,
             action_digest: action_digest(action),
             evaluation_id: format!("{cycle_id}:0"),
+            phase: Phase::Initial,
         }
     }
 
@@ -100,6 +103,11 @@ impl Approval {
 
     pub fn evaluation_id(&self) -> &str {
         &self.evaluation_id
+    }
+
+    /// The phase of the evaluation this approval was issued for.
+    pub fn phase(&self) -> Phase {
+        self.phase
     }
 
     pub fn action_digest(&self) -> &str {

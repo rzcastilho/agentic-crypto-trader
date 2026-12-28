@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod approval;
 pub mod audit;
 pub mod cli;
 pub mod clock;

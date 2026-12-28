@@ -12,6 +12,9 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::approval::desk::{ApprovalDesk, DeskConfig, DeskHandle};
+use crate::approval::recheck::LiveRecheck;
+use crate::approval::threshold::RandomTokenSource;
 use crate::audit;
 use crate::audit::cycle::{AuditHead, CycleRunner, CycleTask, EventStart, SharedAudit};
 use crate::audit::oplog::Oplog;
@@ -140,6 +143,23 @@ async fn drain(mut server: JoinHandle<std::io::Result<()>>) {
     }
 }
 
+/// The desk's task. Dropping it ends the task, so an Instance that is dropped without a stop
+/// does not keep the trail locked through the desk.
+struct DeskTask(JoinHandle<()>);
+
+impl DeskTask {
+    async fn finish(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for DeskTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A Running Instance: owns the record, the lock, and the serving task.
 pub struct Started {
     owned: Arc<OwnedInstance>,
@@ -151,6 +171,9 @@ pub struct Started {
     cycle: Option<CycleTask>,
     /// Owns the paper account and the position; sits between the market and the cycle runner.
     execution: Option<(ExecutionHandle, JoinHandle<()>)>,
+    /// The approval desk: holds the pending Approval Request and the autonomy threshold, and takes
+    /// the Operator's commands. Ended on stop, which releases the trail it shares.
+    desk: Option<(DeskHandle, DeskTask)>,
     /// What the dashboard says about the trail.
     audit: SharedAudit,
     /// Compacts old bid/ask observations at start and every 24 hours; aborted on stop.
@@ -170,6 +193,11 @@ impl Started {
 
     pub fn snapshot(&self) -> Record {
         self.owned.snapshot()
+    }
+
+    /// The handle on this Instance's approval desk.
+    pub fn desk(&self) -> Option<&DeskHandle> {
+        self.desk.as_ref().map(|(handle, _)| handle)
     }
 
     /// The Instance's record store directory (shown in the startup summary).
@@ -250,6 +278,11 @@ impl Started {
             InstanceState::Stopping,
             cause.stopping_reason(),
         )?;
+        // A request nobody decided is cancelled before the Stopped record, so the trail says why
+        // nothing was placed (FR-022).
+        if let Some((desk, _)) = &self.desk {
+            let _ = desk.cancel_for_stop().await;
+        }
         // A position stays open as recorded, with its stop and target; it is no longer watched.
         if let Some((execution, _)) = &self.execution {
             execution.stop_monitoring().await;
@@ -262,6 +295,10 @@ impl Started {
         }
         if let Some(cycle) = self.cycle {
             cycle.finish().await;
+        }
+        // The desk shares the trail writer with the cycle runner: end it before the trail is released.
+        if let Some((_, task)) = self.desk {
+            task.finish().await;
         }
         // After the cycle, so that what its last request learnt is written.
         if let Some((end, task)) = self.availability {
@@ -522,6 +559,9 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
     // and the execution task tell it after the fact (feature 007, D7).
     let activity = ActivityLog::new();
     let activity_sink = activity.sink(Arc::clone(&deps.clock));
+    // The dashboard holds the desk's handle from the start; the desk itself needs the trail the
+    // cycle runner owns, so it starts below and takes what was queued meanwhile.
+    let (desk_handle, desk_inbox) = DeskHandle::channel();
     match serve(
         &owned,
         listener,
@@ -531,6 +571,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
         deps.paths.records_dir(&owned.snapshot().id),
         Arc::clone(&deps.clock),
         activity,
+        desk_handle.clone(),
     ) {
         Ok((shutdown, server)) => {
             let mut driver_config = DriverConfig::new(
@@ -540,6 +581,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 deps.paths.market_file(&owned.snapshot().id),
             );
             driver_config.load_timeout = deps.market_load_timeout;
+            let recheck = LiveRecheck::new().with_market(Arc::clone(&sink));
             driver_config.sink = Some(sink);
             driver_config.dispatch = Some(oplog.dispatch());
             // Closes and ticks go to the execution task, which forwards closes to the cycle runner.
@@ -657,7 +699,22 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             );
             // Approved entries go from the cycle runner to the Executor (feature 006, US1).
             let runner = runner.with_execution(execution.0.clone());
+            let recheck = recheck.with_executor_risk(Arc::clone(execution.0.risk()));
+            let runner = runner.with_approval_desk(desk_handle.clone(), recheck.clone());
             let execution = Some(execution);
+            let desk_task = ApprovalDesk::spawn(
+                desk_inbox,
+                DeskConfig {
+                    instance_id: owned.snapshot().id,
+                    mode: config.mode.value,
+                    clock: Arc::clone(&deps.clock),
+                    ids: Arc::clone(&deps.ids),
+                    tokens: Arc::new(RandomTokenSource),
+                    trail: runner.shared_trail(),
+                    recheck: Some(Arc::new(recheck)),
+                    execution: execution.as_ref().map(|(handle, _)| handle.clone()),
+                },
+            );
             let cycle = Some(CycleTask::spawn_with_events(
                 runner,
                 closed,
@@ -665,6 +722,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 move |error| halt(&halting, &halting_log, error),
             ));
             let retention = spawn_retention(market_dir, interval, Arc::clone(&deps.clock), &oplog);
+            let desk = Some((desk_handle, DeskTask(desk_task)));
             Ok(Started {
                 owned,
                 address,
@@ -673,6 +731,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 market,
                 cycle,
                 execution,
+                desk,
                 audit: audit_head,
                 retention,
                 availability,
@@ -813,14 +872,22 @@ fn serve(
     records_dir: std::path::PathBuf,
     clock: Arc<dyn Clock>,
     activity: ActivityLog,
+    desk: DeskHandle,
 ) -> Result<Serving, String> {
     if let Some(cause) = fault {
         return Err(cause.to_owned());
     }
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-    let (source, _refresher) =
-        dashboard::source::live(owned.shared(), market, audit, records_dir, clock, activity);
+    let (source, _refresher) = dashboard::source::live_with_desk(
+        owned.shared(),
+        market,
+        audit,
+        records_dir,
+        clock,
+        activity,
+        Some(desk),
+    );
     let guard = Guard::new(port, SessionSecret::generate(&OsSecretSource));
     let app = dashboard::router(source, guard);
     let (tx, rx) = oneshot::channel::<()>();

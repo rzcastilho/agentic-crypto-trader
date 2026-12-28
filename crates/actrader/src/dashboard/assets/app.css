@@ -92,3 +92,14 @@ html[data-last-known] #instance-header [data-field="state"]::after,
 html[data-last-known] [data-field="simulated"]::after { content: ""; }
 html[data-last-known] .marker { pointer-events: none; }
 button:disabled, button[disabled] { opacity: .5; cursor: not-allowed; text-decoration: line-through; }
+
+/* An Approval Request waits for the Operator: a sentence first, a border second. */
+#approval { border-left: .4rem solid var(--bad); }
+#approval[hidden] { display: none; }
+#threshold { border-left: .4rem solid var(--focus); }
+#threshold[hidden], #threshold-confirm[hidden] { display: none; }
+#threshold-confirm { border: 2px solid var(--bad); padding: .5rem 1rem; margin: .5rem 0; }
+#threshold input:disabled, #threshold button:disabled { opacity: .6; cursor: not-allowed; }
+#threshold button:focus, #threshold input:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+#approval button { font-size: 1rem; padding: .5rem 1rem; }
+#approval button:focus { outline: 2px solid var(--focus); outline-offset: 2px; }

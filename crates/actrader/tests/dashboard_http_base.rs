@@ -60,6 +60,7 @@ async fn serve() -> SocketAddr {
         )),
         activity: actrader::dashboard::activity::ActivityLog::new(),
         state: tokio::sync::watch::channel(None).1,
+        desk: None,
     };
     let guard = Guard::new(addr.port(), SessionSecret::generate(&FixedSecret));
     let app = router(source, guard);
