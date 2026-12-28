@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
+use time::OffsetDateTime;
 
 use crate::clock::format_rfc3339;
 use crate::exchange::types::Candle;
@@ -26,6 +27,8 @@ pub struct AgentSeries {
     pub indicators: Map<String, Value>,
     /// Close price of the newest closed candle.
     pub last_close: Option<String>,
+    /// When the newest closed candle closed.
+    pub last_close_time: Option<OffsetDateTime>,
 }
 
 fn indicator_pairs(set: &IndicatorSet) -> [(&'static str, IndicatorValue); 14] {
@@ -89,6 +92,7 @@ impl AgentSeries {
             candles: owned[shown..].iter().map(candle_json).collect(),
             indicators,
             last_close: owned.last().map(|c| c.close.to_string()),
+            last_close_time: owned.last().map(|c| c.close_time),
         }
     }
 }

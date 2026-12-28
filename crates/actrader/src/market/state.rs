@@ -2,7 +2,7 @@
 //! come out. It performs no I/O and reads no clock. It folds in history, rules, and live data
 //! (user stories 2 and 3), reconnection and staleness (4), and the clock check (5).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use rust_decimal::Decimal;
@@ -91,8 +91,12 @@ pub enum Action {
     /// A call said the pair is not trading: ask whether it is (FR-022).
     RecheckPairStatus,
     /// A candle of the Instance's own interval closed and was appended for the first time; the
-    /// audit cycle runs once for it (003 research A8). Replays and other intervals never emit it.
+    /// execution task is told at once. Replays and other intervals never emit it.
     CandleClosed { close_time: OffsetDateTime },
+    /// The audit cycle for the candle that closed at `close_time` may start, once per
+    /// [`Action::CandleClosed`] (003 research A8). It comes with the close, except when the longer
+    /// interval's candle has not arrived yet: then it waits for that one, up to [`CYCLE_HOLD`].
+    StartCycle { close_time: OffsetDateTime },
 }
 
 /// How the data reaches the state (data-model.md `FeedState`).
@@ -112,6 +116,23 @@ struct BackfillJob {
     failures: u32,
     in_flight: bool,
     retry_at: Option<Duration>,
+}
+
+/// The longer interval's candle closes at the same moment as some of the Instance's own, but the
+/// exchange sends it separately. A cycle waits for it until this long after the close, which
+/// leaves room before the close counts as learned late (10 s, 003 FR-004).
+pub const CYCLE_HOLD: Duration = Duration::from_secs(8);
+
+/// A longer candle still missing this long after a cycle began waiting is asked for, and again
+/// each time this much more has passed.
+pub const LONGER_CANDLE_FETCH_AFTER: Duration = Duration::from_secs(2);
+
+/// A close whose cycle has not started. Both times are on the monotonic clock.
+#[derive(Debug, Clone, Copy)]
+struct HeldCycle {
+    close_time: OffsetDateTime,
+    give_up_at: Duration,
+    fetch_at: Duration,
 }
 
 /// With no bid/ask update this long on a live feed, the state asks for it once (FR-019).
@@ -139,6 +160,8 @@ pub struct MarketState {
     /// deadlines are judged against it so a wall-clock step cannot move them.
     exchange_anchor: Option<(OffsetDateTime, Duration)>,
     backfills: BTreeMap<Interval, BackfillJob>,
+    /// Closes whose cycle has yet to start, oldest first.
+    held: VecDeque<HeldCycle>,
     pair_trading: bool,
     last_pair_recheck: Option<Duration>,
     clock: ClockCheck,
@@ -217,6 +240,7 @@ impl MarketState {
             last_probe: None,
             exchange_anchor: None,
             backfills: BTreeMap::new(),
+            held: VecDeque::new(),
             pair_trading: true,
             last_pair_recheck: None,
             clock: ClockCheck::default(),
@@ -272,8 +296,50 @@ impl MarketState {
     /// Fold one input in and say what the driver must do about it.
     pub fn apply(&mut self, input: MarketInput, now: Now) -> Vec<Action> {
         let mut actions = self.fold(input, now);
+        self.start_cycles(now, &mut actions);
         self.plan_backfills(now, &mut actions);
         actions
+    }
+
+    /// Start the cycle of each close in `actions` and of each one held from before, oldest first,
+    /// except the newest while the longer interval's candle it needs is still on its way.
+    fn start_cycles(&mut self, now: Now, actions: &mut Vec<Action>) {
+        for action in actions.iter() {
+            if let Action::CandleClosed { close_time } = action {
+                let age = Duration::try_from(now.wall - *close_time).unwrap_or_default();
+                self.held.push_back(HeldCycle {
+                    close_time: *close_time,
+                    give_up_at: now.mono + CYCLE_HOLD.saturating_sub(age),
+                    fetch_at: now.mono + LONGER_CANDLE_FETCH_AFTER,
+                });
+            }
+        }
+        while let Some(cycle) = self.held.front().copied() {
+            let missing = self.missing_longer(cycle.close_time);
+            if let (Some((longer, from)), 1, true) =
+                (missing, self.held.len(), now.mono < cycle.give_up_at)
+            {
+                if now.mono >= cycle.fetch_at {
+                    if let Some(held) = self.held.front_mut() {
+                        held.fetch_at = now.mono + LONGER_CANDLE_FETCH_AFTER;
+                    }
+                    self.begin_backfill(longer, from, now, actions);
+                }
+                return;
+            }
+            self.held.pop_front();
+            actions.push(Action::StartCycle {
+                close_time: cycle.close_time,
+            });
+        }
+    }
+
+    /// The longer series when it lacks a candle that had closed by `close_time`, and the open time
+    /// to ask for it from. A series with no candle at all is warm-up's business, not a late one.
+    fn missing_longer(&self, close_time: OffsetDateTime) -> Option<(Interval, OffsetDateTime)> {
+        let longer = self.interval.next_longer()?;
+        let last = self.series.get(&longer)?.last_closed()?;
+        (last.close_time < longer.last_close_by(close_time)).then_some((longer, last.open_time))
     }
 
     fn fold(&mut self, input: MarketInput, now: Now) -> Vec<Action> {
@@ -1101,7 +1167,11 @@ mod tests {
         );
         assert_eq!(
             first,
-            vec![Action::Persist, Action::CandleClosed { close_time }]
+            vec![
+                Action::Persist,
+                Action::CandleClosed { close_time },
+                Action::StartCycle { close_time }
+            ]
         );
         assert_eq!(s.series(Interval::H1).unwrap().closed_count(), 61);
         assert_ne!(s.indicators(Interval::H1).copied().unwrap(), before);
@@ -1513,7 +1583,11 @@ mod tests {
         let first = live_candle(&mut s, &clock, next.clone());
         assert_eq!(
             first,
-            vec![Action::Persist, Action::CandleClosed { close_time }]
+            vec![
+                Action::Persist,
+                Action::CandleClosed { close_time },
+                Action::StartCycle { close_time }
+            ]
         );
         // The same close replayed, or the same candle seen again by a poll, changes nothing.
         assert!(closes(&live_candle(&mut s, &clock, next)).is_empty());
@@ -1533,5 +1607,137 @@ mod tests {
         );
         let older = live_candle(&mut s, &clock, candle(Interval::H1, 3, true));
         assert!(closes(&older).is_empty());
+    }
+
+    fn starts(actions: &[Action]) -> Vec<OffsetDateTime> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::StartCycle { close_time } => Some(*close_time),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fetches(actions: &[Action]) -> usize {
+        actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    Action::Backfill {
+                        interval: Interval::H4,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// The candle of `interval` that closes at `close_time`.
+    fn closing_at(interval: Interval, close_time: OffsetDateTime) -> Candle {
+        let mut candle = candle(interval, 0, true);
+        candle.open_time = close_time - TimeDuration::seconds(interval.duration().as_secs() as i64);
+        candle.close_time = close_time;
+        candle
+    }
+
+    /// A 1h state holding every candle before the ones that close at [`T0`], where a 1h and a 4h
+    /// candle close together; the clock reads one second after that.
+    fn before_a_shared_close() -> (MarketState, ManualClock) {
+        let (mut s, clock) = state(Interval::H1);
+        for interval in [Interval::H1, Interval::H4] {
+            let span = TimeDuration::seconds(interval.duration().as_secs() as i64);
+            let past = (1..=10)
+                .rev()
+                .map(|n| closing_at(interval, T0 - span * n))
+                .collect();
+            load(&mut s, &clock, interval, past);
+        }
+        clock.set_wall(T0 + TimeDuration::seconds(1));
+        (s, clock)
+    }
+
+    #[test]
+    fn a_cycle_waits_for_the_longer_candle_that_closes_with_its_own() {
+        let (mut s, clock) = before_a_shared_close();
+        let own = live_candle(&mut s, &clock, closing_at(Interval::H1, T0));
+        assert_eq!(closes(&own), [T0], "the close itself is told at once");
+        assert!(starts(&own).is_empty());
+        let longer = live_candle(&mut s, &clock, closing_at(Interval::H4, T0));
+        assert_eq!(starts(&longer), [T0]);
+        clock.advance(CYCLE_HOLD);
+        let later = s.apply(MarketInput::Tick, now(&clock));
+        assert!(starts(&later).is_empty(), "once");
+    }
+
+    #[test]
+    fn a_longer_candle_that_comes_first_leaves_nothing_to_wait_for() {
+        let (mut s, clock) = before_a_shared_close();
+        let longer = live_candle(&mut s, &clock, closing_at(Interval::H4, T0));
+        assert!(starts(&longer).is_empty());
+        let own = live_candle(&mut s, &clock, closing_at(Interval::H1, T0));
+        assert_eq!(starts(&own), [T0]);
+    }
+
+    #[test]
+    fn a_close_the_longer_interval_does_not_share_starts_its_cycle_at_once() {
+        let (mut s, clock) = before_a_shared_close();
+        live_candle(&mut s, &clock, closing_at(Interval::H4, T0));
+        live_candle(&mut s, &clock, closing_at(Interval::H1, T0));
+        let next = T0 + TimeDuration::hours(1);
+        clock.set_wall(next);
+        let own = live_candle(&mut s, &clock, closing_at(Interval::H1, next));
+        assert_eq!(starts(&own), [next]);
+    }
+
+    #[test]
+    fn a_longer_candle_that_does_not_arrive_is_fetched_and_starts_the_cycle() {
+        let (mut s, clock) = before_a_shared_close();
+        live_candle(&mut s, &clock, closing_at(Interval::H1, T0));
+        assert_eq!(fetches(&s.apply(MarketInput::Tick, now(&clock))), 0);
+        clock.advance(LONGER_CANDLE_FETCH_AFTER);
+        let asked = s.apply(MarketInput::Tick, now(&clock));
+        let from = T0 - TimeDuration::hours(8);
+        assert!(asked.contains(&Action::Backfill {
+            interval: Interval::H4,
+            from
+        }));
+        assert!(starts(&asked).is_empty());
+        let answered = s.apply(
+            MarketInput::Backfill {
+                interval: Interval::H4,
+                from,
+                result: Ok(CandlePage {
+                    candles: vec![closing_at(Interval::H4, T0)],
+                    exchange_now: clock.now(),
+                }),
+            },
+            now(&clock),
+        );
+        assert_eq!(starts(&answered), [T0]);
+    }
+
+    #[test]
+    fn a_longer_candle_that_never_comes_ends_the_wait_before_the_close_counts_as_late() {
+        let (mut s, clock) = before_a_shared_close();
+        live_candle(&mut s, &clock, closing_at(Interval::H1, T0));
+        // One second had passed when the close was learned.
+        clock.advance(CYCLE_HOLD - Duration::from_millis(1_001));
+        assert!(starts(&s.apply(MarketInput::Tick, now(&clock))).is_empty());
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(starts(&s.apply(MarketInput::Tick, now(&clock))), [T0]);
+        assert!(clock.now() - T0 <= CYCLE_HOLD);
+    }
+
+    #[test]
+    fn a_newer_close_starts_the_held_cycle_first() {
+        let (mut s, clock) = before_a_shared_close();
+        live_candle(&mut s, &clock, closing_at(Interval::H1, T0));
+        let next = T0 + TimeDuration::hours(1);
+        let actions = live_candle(&mut s, &clock, closing_at(Interval::H1, next));
+        assert_eq!(starts(&actions), [T0]);
+        let longer = live_candle(&mut s, &clock, closing_at(Interval::H4, T0));
+        assert_eq!(starts(&longer), [next]);
     }
 }

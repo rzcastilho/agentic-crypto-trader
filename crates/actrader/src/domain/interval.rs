@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::error::ValueError;
 
@@ -51,6 +52,14 @@ impl Interval {
             Self::H4 => Some(Self::D1),
             Self::D1 => None,
         }
+    }
+
+    /// The latest moment at or before `at` when a candle of this interval closes. Candles are
+    /// aligned to the Unix epoch in UTC.
+    pub fn last_close_by(self, at: OffsetDateTime) -> OffsetDateTime {
+        let span = i128::try_from(self.duration().as_nanos()).unwrap_or(1);
+        let into = at.unix_timestamp_nanos().rem_euclid(span);
+        at - time::Duration::nanoseconds(i64::try_from(into).unwrap_or(0))
     }
 
     pub fn duration(self) -> Duration {
@@ -177,5 +186,19 @@ mod tests {
             Interval::H4
         );
         assert!(serde_json::from_str::<Interval>("\"4H\"").is_err());
+    }
+
+    #[test]
+    fn the_last_close_is_the_boundary_at_or_before_a_moment() {
+        use time::macros::datetime;
+        let at = datetime!(2026-12-28 00:00:00 UTC);
+        assert_eq!(Interval::H4.last_close_by(at), at);
+        assert_eq!(Interval::D1.last_close_by(at), at);
+        let later = datetime!(2026-12-28 03:59:59.999 UTC);
+        assert_eq!(Interval::H4.last_close_by(later), at);
+        assert_eq!(
+            Interval::M15.last_close_by(later),
+            datetime!(2026-12-28 03:45:00 UTC)
+        );
     }
 }

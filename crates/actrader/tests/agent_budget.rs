@@ -209,10 +209,16 @@ fn verdict(kind: &str) -> Value {
            "invalidation":"a gap","reasoning":"risk reasoning"})
 }
 
-/// A close on `interval` (only its deadline differs from `ready_close`).
+/// A close on `interval` (only its deadline differs from `ready_close`). The candles are filed under
+/// `interval` too: left under 1h they would be a 30m Instance's longer series, and an old one.
 fn ready_close_on(hours: i64, interval: Interval) -> CandleClose {
     let mut close = ready_close(hours);
     close.view.interval = interval;
+    close.candles = close
+        .candles
+        .into_values()
+        .map(|series| (interval, series))
+        .collect();
     close
 }
 
