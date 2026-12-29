@@ -119,6 +119,38 @@ pub const TERMS: &[(&str, &str)] = &[
         "expired",
         "A request nobody decided in time. It ends at the next candle close or after 30 minutes, whichever comes first, and nothing is placed.",
     ),
+    (
+        "kill-switch",
+        "A control that stops all trading on this Instance at once. Pending entries are cancelled and no new cycle runs; you choose whether an open position is kept or sold.",
+    ),
+    (
+        "killed",
+        "The Instance is stopped by you and stays quiet: nothing is entered and no cycle runs until you resume it. A kept position still has its stop and target.",
+    ),
+    (
+        "keep-positions",
+        "Kill the Instance but leave an open position as it is, with its stop and target at full size. You decide later what to do with it.",
+    ),
+    (
+        "flatten",
+        "Sell the whole open position at the market price now. It ends when the sale is confirmed; until then the position is not yet sold.",
+    ),
+    (
+        "dust",
+        "A small amount left over that is below the exchange's minimum order size, so it cannot be sold. It is reported and left alone.",
+    ),
+    (
+        "peak",
+        "The highest value the Instance has reached so far. A drawdown is measured from it, so resuming after a drawdown halt asks whether to reset it.",
+    ),
+    (
+        "resume-condition",
+        "What has to happen before a halted or killed Instance may trade again, such as the daily reset or your explicit resume.",
+    ),
+    (
+        "operator-initiated",
+        "Marks a record that came from your own control on the position or a cycle, not from the agents' decision. Kill switch marks a kill.",
+    ),
 ];
 
 /// The help text of `term`, if it has one.
@@ -185,6 +217,29 @@ mod tests {
         ] {
             let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
             assert!((1..=2).contains(&sentences(text)), "{term}");
+        }
+    }
+
+    #[test]
+    fn the_operator_control_terms_have_a_short_entry() {
+        // "drawdown" predates feature 010; the rest are its new terms.
+        for term in [
+            "kill-switch",
+            "killed",
+            "keep-positions",
+            "flatten",
+            "dust",
+            "peak",
+            "drawdown",
+            "resume-condition",
+            "operator-initiated",
+        ] {
+            let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
+            assert!(
+                (1..=2).contains(&sentences(text)),
+                "{term}: {} sentences",
+                sentences(text)
+            );
         }
     }
 

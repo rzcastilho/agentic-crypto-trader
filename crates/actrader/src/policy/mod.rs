@@ -175,8 +175,10 @@ pub const REDUCING_NOTE: &str = "entry-only conditions do not apply";
 /// one, so the evaluation records it and the action digest covers it. Any other input is unchanged.
 fn with_exit_quantity(input: &EvaluationInput) -> EvaluationInput {
     let mut input = input.clone();
-    if input.action.action_type == input::ActionType::FullExit
-        && input.action.quantity.is_none()
+    if matches!(
+        input.action.action_type,
+        input::ActionType::FullExit | input::ActionType::ManualClose | input::ActionType::KillSell
+    ) && input.action.quantity.is_none()
         && let Some(position) = &input.risk.position
     {
         input.action.quantity = Some(position.quantity);

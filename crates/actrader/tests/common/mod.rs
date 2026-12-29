@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 pub mod approval;
+pub mod control;
 pub mod dashboard;
 pub mod execution;
 pub mod fake_announcements;

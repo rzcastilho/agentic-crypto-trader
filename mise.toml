@@ -56,7 +56,7 @@ description = "Regenerate the indicator oracle fixtures (ignored generator test)
 run = "cargo test -p actrader --test indicator_oracle --locked -- --ignored generate_fixtures"
 
 [tasks.fixtures-audit]
-description = "Write the committed audit-trail fixtures, v1→v2 through v6 (ignored generators; each refuses to overwrite)"
+description = "Write the committed audit-trail fixtures, v1→v2 through v7 (ignored generators; each refuses to overwrite)"
 run = "cargo test -p actrader --test audit_fixture --locked -- --ignored generate_fixtures_v1_v2"
 
 [tasks.check]

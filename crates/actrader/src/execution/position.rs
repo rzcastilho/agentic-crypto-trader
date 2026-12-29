@@ -221,6 +221,9 @@ pub struct PositionSnapshot {
     pub position: Option<PositionView>,
     /// An entry order is resting.
     pub pending_entry: bool,
+    /// The resting entry orders, by order id (feature 010: a cancel names one).
+    #[serde(default)]
+    pub entry_orders: Vec<uuid::Uuid>,
     #[serde(with = "decimal")]
     pub cash_free: Decimal,
 }

@@ -39,7 +39,7 @@ use crate::audit::execution_entry::{
     AccountOpened, ActionDiscarded, ActionRefused, DecisionOrigin, ExecOrigin, ExecutionEntry,
     ExecutionEvent, FillEvent, FillRecord, MonitoringStopped, OrderOperation, OrderRecord,
     OrderRequest, OrderUpdate, PositionChangeWhy, PositionChanged, PositionClosed, PositionOpened,
-    PositionRecord, ProtectionCorrected,
+    PositionRecord, ProtectionCorrected, ProtectionRestored,
 };
 use crate::audit::paper_account_file::{self, PaperAccountFile, TRAIL_UNWRITABLE_UNPROTECTED};
 use crate::audit::risk_state_file;
@@ -51,6 +51,7 @@ use crate::exchange::types::{Candle, TradingRules};
 use crate::ids::{IdGenerator, InstanceId};
 use crate::market::MarketTick;
 use crate::market::driver::CandleClose;
+use crate::policy::input::Phase;
 use crate::policy::risk_state::{InstanceRiskState, OpenPosition};
 
 /// How often the task checks its own state without a market event (FR-018).
@@ -107,6 +108,10 @@ pub enum ExecutionReport {
     ExitFilled { client_id: String, closed: bool },
     /// The venue rejected the exit; the rejection is recorded and the position is as it was.
     ExitRejected(String),
+    /// Every resting entry order was cancelled (feature 010); a filled part stays held.
+    EntryCancelled { client_ids: Vec<String> },
+    /// The stop and target are back in force for the quantity still held (feature 010).
+    ProtectionRestored,
     /// A record could not be written or the rules are unknown; the Instance is halting or waiting.
     Failed(String),
 }
@@ -117,6 +122,11 @@ enum Command {
     CycleEnded(Decimal),
     Snapshot(oneshot::Sender<PositionSnapshot>),
     StopMonitoring(oneshot::Sender<()>),
+    /// The Operator killed (`true`) or resumed (`false`) the Instance: while killed, no entry is
+    /// placed (feature 010, research R1).
+    SetKilled(bool, oneshot::Sender<()>),
+    /// Append one flatten entry (`flatten_attempt`, `residual`) for the desk; `true` when written.
+    RecordFlatten(Box<ExecutionEvent>, oneshot::Sender<bool>),
 }
 
 /// The cycle runner's and the instance loop's way in.
@@ -161,12 +171,40 @@ impl ExecutionHandle {
         let flat = || PositionSnapshot {
             position: None,
             pending_entry: false,
+            entry_orders: Vec::new(),
             cash_free: Decimal::ZERO,
         };
         if self.commands.send(Command::Snapshot(reply)).is_err() {
             return flat();
         }
         answer.await.unwrap_or_else(|_| flat())
+    }
+
+    /// Kill (`true`) or resume (`false`): while killed the Executor refuses every entry with
+    /// [`RefuseReason::Killed`] before any order request is built. Returns once applied.
+    pub async fn set_killed(&self, killed: bool) {
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::SetKilled(killed, reply))
+            .is_ok()
+        {
+            let _ = answer.await;
+        }
+    }
+
+    /// Record a `flatten_attempt` or `residual` entry of the kill in force (feature 010). `false`
+    /// when the entry could not be written or the task has stopped.
+    pub async fn record_flatten(&self, event: ExecutionEvent) -> bool {
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::RecordFlatten(Box::new(event), reply))
+            .is_err()
+        {
+            return false;
+        }
+        answer.await.unwrap_or(false)
     }
 
     /// `actrader stop`: monitoring ends; a position stays with its stop and target (spec
@@ -358,6 +396,13 @@ pub struct Core {
     unprotected_reason: Option<String>,
     trail_seq: u64,
     halted: bool,
+    /// The Operator killed the Instance: entries are refused (feature 010).
+    killed: bool,
+    /// Operator and kill sales issued so far: each gets its own client order id.
+    control_sequence: u32,
+    /// Evaluations of the Operator or kill phases whose approval was used: one approval covers
+    /// one order command (research R3).
+    used_control_approvals: BTreeSet<String>,
     /// The pair stopped trading while a position was open; the Instance is halted for it.
     suspended: bool,
     /// `account_opened` is on the trail. It is written before the first execution entry, not at
@@ -413,6 +458,9 @@ impl Core {
             unprotected_reason: None,
             trail_seq: 0,
             halted: false,
+            killed: false,
+            control_sequence: 0,
+            used_control_approvals: BTreeSet::new(),
             suspended: false,
             account_recorded: false,
             activity: None,
@@ -608,6 +656,14 @@ impl Core {
                 self.stop_monitoring();
                 let _ = reply.send(());
             }
+            Command::SetKilled(killed, reply) => {
+                self.killed = killed;
+                let _ = reply.send(());
+            }
+            Command::RecordFlatten(event, reply) => {
+                let written = self.append(*event, None, None, None, 0).is_ok();
+                let _ = reply.send(written);
+            }
         }
     }
 
@@ -654,6 +710,7 @@ impl Core {
             costs,
             now: self.clock.now(),
             position: position.as_ref(),
+            halted: self.loss_halt_active(),
         };
         let effects = match observation {
             Observation::Closed { candle } => {
@@ -672,7 +729,11 @@ impl Core {
                     self.venue.set_last_seen_volume(&client_id, Some(cursor));
                 }
                 MonitorEffect::CloseEntryWindow { client_id } => {
-                    self.close_entry_window(&client_id);
+                    self.close_entry_window(&client_id, "entry window closed");
+                }
+                MonitorEffect::CancelEntryForHalt { client_id } => {
+                    tracing::warn!(%client_id, "a loss halt is in force; cancelling the entry remainder");
+                    self.close_entry_window(&client_id, "loss halt");
                 }
                 MonitorEffect::CorrectProtection { found } => {
                     self.replace_protection(Some(found));
@@ -784,6 +845,7 @@ impl Core {
                 costs,
                 now: self.clock.now(),
                 position: position.as_ref(),
+                halted: self.loss_halt_active(),
             };
             let effects = on_supervise(&mut self.monitor, &self.venue, position.as_ref(), &context);
             for effect in effects {
@@ -831,6 +893,12 @@ impl Core {
         PositionSnapshot {
             position,
             pending_entry: self.venue.open_orders().any(|o| o.side == Side::Buy),
+            entry_orders: self
+                .venue
+                .open_orders()
+                .filter(|o| o.purpose == OrderPurpose::Entry)
+                .map(|o| o.order_id)
+                .collect(),
             cash_free: self.account.cash_free,
         }
     }
@@ -1298,6 +1366,12 @@ impl Core {
         }
     }
 
+    /// A policy halt (daily loss or drawdown) is in force; the audit-path halt is not one, since
+    /// it cannot record what it would do (feature 010, FR-020).
+    fn loss_halt_active(&self) -> bool {
+        self.risk.lock().is_ok_and(|risk| risk.is_halted())
+    }
+
     fn halts_active(&self) -> bool {
         self.halted || self.risk.lock().is_ok_and(|risk| risk.is_halted())
     }
@@ -1320,6 +1394,8 @@ impl Core {
             interval: self.interval,
             now: self.clock.now(),
             ids: self.fresh_ids(),
+            killed: self.killed,
+            sequence: self.control_sequence,
         };
         decide(action, &context)
     }
@@ -1340,6 +1416,15 @@ impl Core {
         if self.rules.is_none() {
             return ExecutionReport::Failed("the trading rules are not known".to_owned());
         }
+        // An Operator or kill approval covers one order command: a second use is not bound.
+        let control_evaluation = Self::control_evaluation(&action);
+        if let Some(evaluation) = &control_evaluation
+            && self.used_control_approvals.contains(evaluation)
+        {
+            let rejection = Rejection::Refused(RefuseReason::NotBound);
+            self.record_rejection(&action, &rejection);
+            return ExecutionReport::Refused(RefuseReason::NotBound);
+        }
         let mut outcome = self.decide_now(&action);
         if matches!(
             outcome,
@@ -1352,7 +1437,13 @@ impl Core {
             outcome = self.decide_now(&action);
         }
         match outcome {
-            Ok(effects) => self.apply_effects(effects),
+            Ok(effects) => {
+                if let Some(evaluation) = control_evaluation {
+                    self.used_control_approvals.insert(evaluation);
+                    self.control_sequence += 1;
+                }
+                self.apply_effects(effects)
+            }
             Err(Rejection::Unsupported) => {
                 tracing::debug!(?action, "no execution rule for this action yet");
                 ExecutionReport::Unsupported
@@ -1378,6 +1469,15 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// The evaluation id of an approved action of the Operator or kill-switch phases.
+    fn control_evaluation(action: &ExecutableAction) -> Option<String> {
+        let ExecutableAction::Approved { approval, .. } = action else {
+            return None;
+        };
+        matches!(approval.phase(), Phase::OperatorAction | Phase::KillSwitch)
+            .then(|| approval.evaluation_id().to_owned())
     }
 
     /// Appends the `action_refused` or `action_discarded` entry of an action that changed nothing.
@@ -1450,7 +1550,25 @@ impl Core {
                     order,
                     fill,
                     decision_ref,
+                }
+                | Effect::ManualExit {
+                    order,
+                    fill,
+                    decision_ref,
+                }
+                | Effect::KillSell {
+                    order,
+                    fill,
+                    decision_ref,
                 } => report = self.agent_exit(*order, &fill, decision_ref),
+                Effect::CancelEntryRemainder { decision_ref } => {
+                    report = self.cancel_entries(decision_ref);
+                }
+                Effect::ReplaceProtection {
+                    stop_price,
+                    target_price,
+                    decision_ref,
+                } => report = self.restore_protection(stop_price, target_price, decision_ref),
                 Effect::PlaceProtection { .. }
                 | Effect::ForcedExit { .. }
                 | Effect::TimeExit { .. } => {
@@ -1459,6 +1577,61 @@ impl Core {
             }
         }
         report
+    }
+
+    /// Cancels every resting entry order. A part that already filled stays held, with the stop and
+    /// target sized to it (feature 010, FR-024).
+    fn cancel_entries(&mut self, decision_ref: RecordRef) -> ExecutionReport {
+        let entries: Vec<ClientOrderId> = self
+            .venue
+            .open_orders()
+            .filter(|order| order.purpose == OrderPurpose::Entry)
+            .map(|order| order.client_id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for client_id in entries {
+            match self.cancel_order(&client_id, "entry cancelled", false) {
+                Ok(_) => cancelled.push(client_id.to_string()),
+                Err(error) => return ExecutionReport::Failed(format!("{error:?}")),
+            }
+        }
+        if let Some(position) = self.position.as_mut() {
+            position.add_decision_ref(decision_ref);
+        }
+        self.write_sidecar();
+        ExecutionReport::EntryCancelled {
+            client_ids: cancelled,
+        }
+    }
+
+    /// Puts the stop and target back in force at the prices they had, for what is still held.
+    fn restore_protection(
+        &mut self,
+        stop_price: Decimal,
+        target_price: Option<Decimal>,
+        decision_ref: RecordRef,
+    ) -> ExecutionReport {
+        let Some(position) = self.position.as_mut().filter(|p| p.is_open()) else {
+            return ExecutionReport::Failed("no open position".to_owned());
+        };
+        position.stop_price = stop_price;
+        position.target_price = target_price;
+        position.add_decision_ref(decision_ref);
+        self.replace_protection(None);
+        if let Some(position) = self.position.clone().filter(Position::is_open)
+            && let Some(stop_order) = position.stop_order_id
+        {
+            let restored = ExecutionEvent::ProtectionRestored(ProtectionRestored {
+                stop_order,
+                target_order: position.target_order_id,
+                quantity: position.quantity,
+            });
+            if self.append(restored, None, None, None, 0).is_err() {
+                return ExecutionReport::Failed("protection_restored not recorded".to_owned());
+            }
+        }
+        self.write_sidecar();
+        ExecutionReport::ProtectionRestored
     }
 
     /// An approved tighter stop: the position records it, then the resting stop and target are
@@ -1565,6 +1738,8 @@ impl Core {
             interval: self.interval,
             now: self.clock.now(),
             ids: self.fresh_ids(),
+            killed: self.killed,
+            sequence: self.control_sequence,
         };
         decide(&rule, &context)
     }
@@ -1718,8 +1893,9 @@ impl Core {
     }
 
     /// The entry window ended: fills in the closing candle are already applied, so what is left of
-    /// the order is cancelled and its cash released; the position keeps what filled (FR-015).
-    fn close_entry_window(&mut self, client_id: &ClientOrderId) {
+    /// the order is cancelled and its cash released; the position keeps what filled (FR-015). A
+    /// loss halt ends it the same way, with `reason` saying so (feature 010, FR-020).
+    fn close_entry_window(&mut self, client_id: &ClientOrderId, reason: &str) {
         let Some(order) = self.venue.lookup(client_id).cloned() else {
             return;
         };
@@ -1727,10 +1903,7 @@ impl Core {
             self.plans.remove(client_id);
             return;
         }
-        if self
-            .cancel_order(client_id, "entry window closed", false)
-            .is_err()
-        {
+        if self.cancel_order(client_id, reason, false).is_err() {
             return;
         }
         let plan = self.plans.remove(client_id);

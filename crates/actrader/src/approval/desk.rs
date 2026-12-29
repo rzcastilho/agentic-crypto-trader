@@ -95,6 +95,9 @@ pub enum DeskCommand {
     CancelForHalt { reply: Reply },
     /// The Instance is stopping: cancel the pending request before the Stopped record (FR-022).
     CancelForStop { reply: Reply },
+    /// The Operator killed the Instance: cancel the pending request and park nothing more until
+    /// it is resumed (feature 010, FR-004).
+    CancelForKill { reply: Reply },
     /// The Operator approved, approved a reduced quantity, or rejected (FR-014 to FR-018).
     Decide {
         request_id: RequestId,
@@ -187,6 +190,9 @@ pub enum DeskError {
     /// The record store refused the append, so nothing was done (FR-024).
     #[error("the record could not be written; nothing was done")]
     NotRecorded,
+    /// The Instance is killed: nothing is parked or approved until the Operator resumes it.
+    #[error("the Instance is killed; no Approval Request is taken")]
+    Killed,
     /// No request with that id is waiting.
     #[error("no such Approval Request is waiting")]
     UnknownRequest,
@@ -296,6 +302,12 @@ impl DeskHandle {
         self.ask(|reply| DeskCommand::CancelForHalt { reply }).await
     }
 
+    /// A kill: the pending request is cancelled with reason `kill_switch`, and a request parked
+    /// afterwards is refused with [`DeskError::Killed`].
+    pub async fn cancel_for_kill(&self) -> Result<DeskReply, DeskError> {
+        self.ask(|reply| DeskCommand::CancelForKill { reply }).await
+    }
+
     pub async fn cancel_for_stop(&self) -> Result<DeskReply, DeskError> {
         self.ask(|reply| DeskCommand::CancelForStop { reply }).await
     }
@@ -380,6 +392,8 @@ pub struct ApprovalDesk {
     /// How each request the Operator acted on was resolved, so a second action on it is refused
     /// with that outcome (FR-023). One entry per request of this run; requests are few.
     resolved: HashMap<RequestId, Resolution>,
+    /// The Operator killed the Instance: no request is parked (feature 010).
+    killed: bool,
     ticks: u64,
 }
 
@@ -405,6 +419,7 @@ impl ApprovalDesk {
             held: None,
             expired: None,
             resolved: HashMap::new(),
+            killed: false,
             ticks: 0,
         };
         tokio::spawn(desk.run(inbox.rx))
@@ -452,6 +467,10 @@ impl ApprovalDesk {
             DeskCommand::CancelForHalt { reply } => (reply, self.cancel(StatusReason::Halt)),
             DeskCommand::CancelForStop { reply } => {
                 (reply, self.cancel(StatusReason::InstanceStopped))
+            }
+            DeskCommand::CancelForKill { reply } => {
+                self.killed = true;
+                (reply, self.cancel(StatusReason::KillSwitch))
             }
             DeskCommand::Decide {
                 request_id,
@@ -608,6 +627,9 @@ impl ApprovalDesk {
     /// Hold an entry for the Operator: freeze the request, append `created`, and only then let it
     /// exist. If the append fails nothing is held and the cycle records why (FR-007, FR-024).
     fn park(&mut self, input: ParkInput) -> Result<DeskReply, DeskError> {
+        if self.killed {
+            return Err(DeskError::Killed);
+        }
         if self.pending.is_some() {
             return Err(DeskError::AlreadyPending);
         }
@@ -1209,6 +1231,7 @@ mod tests {
             held: None,
             expired: None,
             resolved: HashMap::new(),
+            killed: false,
             ticks: 0,
         };
         let expires_at = desk.pending.as_ref().unwrap().expires_at;
@@ -1249,6 +1272,7 @@ mod tests {
             held: None,
             expired: None,
             resolved: HashMap::new(),
+            killed: false,
             ticks: 0,
         };
         rig.clock.advance(Duration::from_secs(16 * 60));

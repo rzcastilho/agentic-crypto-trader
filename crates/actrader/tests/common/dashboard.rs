@@ -340,6 +340,7 @@ fn state_variant(state: &str) -> &'static str {
         "starting" => "Starting",
         "running" => "Running",
         "halted" => "Halted",
+        "killed" => "Killed",
         "stopping" => "Stopping",
         "stopped" => "Stopped",
         "failed" => "Failed",

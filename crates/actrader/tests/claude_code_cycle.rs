@@ -216,12 +216,12 @@ impl Rig {
     fn record(&self) -> DecisionRecordV2 {
         let lines: Vec<String> = read_lines(&self.trail)
             .into_iter()
-            .filter(|l| Envelope::parse(l).unwrap().v == 6 && l.contains("\"outcome\""))
+            .filter(|l| Envelope::parse(l).unwrap().v == 7 && l.contains("\"outcome\""))
             .collect();
         assert_eq!(lines.len(), 1, "exactly one outcome per close");
         let envelope = Envelope::parse(&lines[0]).unwrap();
         assert!(envelope.hash_matches());
-        assert_eq!(envelope.v, 6);
+        assert_eq!(envelope.v, 7);
         decode_decision_v4(&envelope).unwrap().base.base
     }
 

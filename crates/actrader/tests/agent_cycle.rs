@@ -166,7 +166,7 @@ impl Rig {
             .map(|line| {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
-                assert_eq!(envelope.v, 6);
+                assert_eq!(envelope.v, 7);
                 decode_decision(&envelope).unwrap()
             })
             .collect()
@@ -715,4 +715,43 @@ async fn the_instructions_name_every_figure_of_the_evidence_index() {
             assert!(market.contains(&rule), "market analyst: {rule}");
         }
     }
+}
+
+#[tokio::test]
+async fn an_operator_requested_cycle_runs_the_same_team_and_is_recorded_as_requested() {
+    use actrader::audit::record::Trigger;
+    let mut rig = rig();
+    happy(&rig);
+    rig.close(1).await;
+    rig.clock
+        .set_wall(T0 + TimeDuration::hours(1) + TimeDuration::seconds(30));
+    happy(&rig);
+
+    let handled = rig.runner.handle_requested_async().await.unwrap();
+
+    assert!(matches!(handled, Handled::Recorded { .. }), "{handled:?}");
+    let records = rig.records();
+    assert_eq!(
+        records.len(),
+        2,
+        "one record for the close, one for the request"
+    );
+    let requested = &records[1];
+    assert_eq!(requested.trigger, Trigger::Requested);
+    assert_eq!(records[0].trigger, Trigger::Scheduled);
+    assert!(requested.agents_ran, "the same agent team ran");
+    assert_eq!(requested.invocations, 4);
+    assert_eq!(requested.config, records[0].config, "same configuration");
+    assert_eq!(requested.limits, records[0].limits, "same limits");
+    assert!(requested.cycle_time > records[0].cycle_time);
+}
+
+#[tokio::test]
+async fn a_requested_cycle_before_any_close_is_ignored() {
+    let mut rig = rig();
+
+    let handled = rig.runner.handle_requested_async().await.unwrap();
+
+    assert!(matches!(handled, Handled::Ignored), "{handled:?}");
+    assert!(rig.records().is_empty());
 }

@@ -476,6 +476,7 @@ fn a_tick_evaluation_over_the_resting_orders_takes_under_a_millisecond() {
         },
         now: T0,
         position: Some(&position),
+        halted: false,
     };
     let mut state = MonitorState::new(px("0.03"));
     let tick = Observation::Book {

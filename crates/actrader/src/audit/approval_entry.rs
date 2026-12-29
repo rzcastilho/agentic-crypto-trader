@@ -44,6 +44,8 @@ pub enum StatusReason {
     Halt,
     InstanceStopped,
     ReCheckFailed,
+    /// The kill switch cancelled the request (format 7, feature 010).
+    KillSwitch,
 }
 
 /// Where a `control_attempt` text came from.

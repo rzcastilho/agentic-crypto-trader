@@ -23,6 +23,10 @@ pub enum EntryKind {
     Execution,
     /// A threshold change or an Approval Request event (feature 009); always envelope `v = 1`.
     Approval,
+    /// An Operator control: kill, resume, manual position action (feature 010); always envelope
+    /// `v = 1`.
+    #[serde(rename = "operator_action")]
+    OperatorAction,
 }
 
 impl EntryKind {
@@ -33,6 +37,7 @@ impl EntryKind {
             Self::RiskEvent => "risk_event",
             Self::Execution => "execution",
             Self::Approval => "approval",
+            Self::OperatorAction => "operator_action",
         }
     }
 }

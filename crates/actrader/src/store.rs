@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{Clock, format_rfc3339};
 use crate::config::{Allocation, ResolvedConfig, SettingView};
+use crate::control::request::{
+    CONTROL_REQUEST_FORMAT, ControlAction, ControlRequest, Origin, PeakFlag,
+};
 use crate::dashboard::source::Liveness;
 use crate::domain::interval::Interval;
 use crate::domain::mode::{Exchange, Mode};
@@ -93,12 +96,45 @@ pub struct ResumeRequest {
     pub requested_at: String,
 }
 
+/// The `confirmation_text` of a request translated from a legacy `<id>.resume.json`.
+pub const LEGACY_RESUME_CONFIRMATION: &str = "legacy resume file (<id>.resume.json): the Operator acknowledged the halt from the command line";
+
+/// Translate a legacy resume file into the drawdown resume request the control desk handles
+/// (feature 010): origin command line, confirmed, `peak` mapped `Reset` -> `ResetPeak` and
+/// `Keep` -> `KeepPeak`, `acknowledged` carried over. `requested_at` is the file's time read as
+/// RFC 3339 (informational; the Epoch if it cannot be read). Pure: the id comes from the caller.
+pub fn legacy_resume_to_request(legacy: &ResumeRequest, request_id: uuid::Uuid) -> ControlRequest {
+    let requested_at = time::OffsetDateTime::parse(
+        &legacy.requested_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map(|t| t.to_offset(time::UtcOffset::UTC))
+    .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    ControlRequest {
+        format: CONTROL_REQUEST_FORMAT,
+        request_id,
+        origin: Origin::CommandLine,
+        requested_at,
+        action: ControlAction::ResumeDrawdown {
+            peak: match legacy.peak {
+                PeakChoice::Reset => PeakFlag::ResetPeak,
+                PeakChoice::Keep => PeakFlag::KeepPeak,
+            },
+            acknowledged: legacy.acknowledged,
+        },
+        confirmation_text: LEGACY_RESUME_CONFIRMATION.to_owned(),
+        confirmed: true,
+    }
+}
+
 /// An Instance record owned by this process: holds the exclusive lifecycle lock until dropped.
 pub struct OwnedInstance {
     shared: SharedRecord,
     record_path: PathBuf,
     stop_path: PathBuf,
     resume_path: PathBuf,
+    /// The CLI request inbox, `<id>.control/` (0700), created when the Instance is created.
+    control_dir: PathBuf,
     clock: Arc<dyn Clock>,
     /// Held for the process lifetime; the OS releases it on any exit (research R13).
     _lock: File,
@@ -168,6 +204,13 @@ impl OwnedInstance {
             started_at: now,
             stopped_at: None,
         };
+        let control_dir = match paths.ensure_control_dir(&id) {
+            Ok(dir) => dir,
+            Err(e) => {
+                let _ = std::fs::remove_file(paths.lock_file(&id));
+                return Err(storage_error("create", &paths.control_dir(&id), &e));
+            }
+        };
         let record_path = paths.record_file(&id);
         if let Err(e) = write_record(&record_path, &record) {
             let _ = std::fs::remove_file(paths.lock_file(&id));
@@ -178,6 +221,7 @@ impl OwnedInstance {
             record_path,
             stop_path: paths.stop_file(&id),
             resume_path: paths.resume_file(&id),
+            control_dir,
             clock,
             _lock: lock,
         })
@@ -250,6 +294,25 @@ impl OwnedInstance {
     /// Remove the resume request once it has been applied or refused.
     pub fn clear_resume_request(&self) {
         let _ = std::fs::remove_file(&self.resume_path);
+    }
+
+    /// The CLI request inbox of this Instance (`<id>.control/`, mode 0700).
+    pub fn control_dir(&self) -> &Path {
+        &self.control_dir
+    }
+
+    /// Take the legacy `<id>.resume.json`, if one is on file, as a drawdown resume
+    /// [`ControlRequest`] with an id from `ids` (a UUID v7), and remove the file. Like
+    /// [`Self::resume_request`], an unreadable or unacknowledged file is removed and ignored.
+    pub fn take_legacy_resume_request(&self, ids: &dyn IdGenerator) -> Option<ControlRequest> {
+        let legacy = self.resume_request()?;
+        self.clear_resume_request();
+        Some(legacy_resume_to_request(&legacy, *ids.next_id().as_uuid()))
+    }
+
+    /// The requests waiting in the CLI inbox, in name (UUID v7, so time) order.
+    pub fn pending_control_requests(&self) -> Vec<crate::control::inbox::Pending> {
+        crate::control::inbox::read_pending(&self.control_dir)
     }
 }
 

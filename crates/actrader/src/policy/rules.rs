@@ -191,8 +191,17 @@ impl RuleId {
 pub fn reducing_rules_for(action: &super::input::ActionType) -> &'static [RuleId] {
     use super::input::ActionType;
     match action {
-        ActionType::PartialExit | ActionType::FullExit => &REDUCING_RULES[..4],
-        ActionType::StopAdjust => &REDUCING_RULES[4..],
+        ActionType::PartialExit
+        | ActionType::FullExit
+        | ActionType::ManualClose
+        | ActionType::KillSell => &REDUCING_RULES[..4],
+        ActionType::StopAdjust | ActionType::TightenStop => &REDUCING_RULES[4..],
+        // Cancels and re-protection never sell more than is held; the only exchange constraint
+        // that applies is that the quantity stays within the position (RP-1.4: missing data
+        // passes).
+        ActionType::CancelEntry | ActionType::KillCancel | ActionType::RestoreProtection => {
+            &REDUCING_RULES[..1]
+        }
         ActionType::Entry | ActionType::Unknown(_) => &[],
     }
 }

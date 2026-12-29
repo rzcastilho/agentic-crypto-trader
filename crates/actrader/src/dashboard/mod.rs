@@ -31,6 +31,7 @@ use source::DashboardSource;
 pub mod activity;
 pub mod approval_view;
 pub mod chart;
+pub mod control;
 pub mod glossary;
 pub mod guard;
 pub mod html;
@@ -100,8 +101,19 @@ mod assets {
 /// Router for the dashboard. The guard runs first, the response-header layer wraps everything,
 /// so refusals and 404s carry the same headers as pages.
 pub fn router(source: DashboardSource, guard: Guard) -> Router {
+    router_with_control(source, guard, None)
+}
+
+/// [`router`] with the Operator control routes (feature 010) served by `control`; without it they
+/// answer `503`.
+pub fn router_with_control(
+    source: DashboardSource,
+    guard: Guard,
+    control: Option<control::ControlRoutes>,
+) -> Router {
     let secret = guard.secret().expose_hex();
     let app = App {
+        control,
         source,
         session_id: Arc::from(session_id(&secret)),
         session: Arc::from(secret),
@@ -114,6 +126,8 @@ pub fn router(source: DashboardSource, guard: Guard) -> Router {
         .route("/api/threshold", post(api_threshold))
         .route("/api/approval/{request_id}/approve", post(api_approve))
         .route("/api/approval/{request_id}/reject", post(api_reject))
+        .route("/api/control/{action}/preview", post(control::preview))
+        .route("/api/control/{action}", post(control::act))
         .route("/api/records/{record_id}/live", get(record_live))
         .route("/events", get(events))
         .route("/assets/{file}", get(asset))
@@ -130,6 +144,8 @@ pub fn router(source: DashboardSource, guard: Guard) -> Router {
 /// What every handler reads: where the data comes from and the session secret for the page meta.
 #[derive(Clone)]
 struct App {
+    /// The Operator control routes; `None` where no Instance runs behind the dashboard.
+    control: Option<control::ControlRoutes>,
     source: DashboardSource,
     session: Arc<str>,
     /// The opaque id of this dashboard session recorded with Operator actions: a prefix of the
@@ -569,6 +585,14 @@ fn desk_error(error: DeskError) -> Response {
             "No Approval Request with that identifier is waiting.",
             "Nothing was changed.",
             "Reload the Instance page and use the request shown there.",
+            serde_json::json!({}),
+        ),
+        DeskError::Killed => api_error(
+            StatusCode::CONFLICT,
+            "killed",
+            "The Instance is killed, so no Approval Request is taken.",
+            "Nothing was changed.",
+            "Resume the Instance to take approvals again.",
             serde_json::json!({}),
         ),
         DeskError::NotRecorded => api_error(

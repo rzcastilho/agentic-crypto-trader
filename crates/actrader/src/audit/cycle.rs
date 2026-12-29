@@ -142,7 +142,62 @@ pub trait Lifecycle: Send + Sync {
 const RUNNING: &str = "Running";
 const HALTED: &str = "Halted";
 
+/// Whether the Operator has killed the Instance, shared by the control desk (which sets it) and the
+/// cycle runner (which stops scheduling cycles and abandons the running one; feature 010).
+#[derive(Debug, Default)]
+pub struct KillSignal {
+    killed: std::sync::atomic::AtomicBool,
+    changed: tokio::sync::Notify,
+}
+
+impl KillSignal {
+    /// Killed (`true`) or resumed (`false`).
+    pub fn set(&self, killed: bool) {
+        self.killed
+            .store(killed, std::sync::atomic::Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    pub fn is_killed(&self) -> bool {
+        self.killed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Resolves when the Instance is killed (at once if it already is).
+    pub async fn killed(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if self.is_killed() {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+/// Whether a decision cycle is running, shared by the cycle runner (which sets it) and the control
+/// desk (which refuses a requested cycle while one runs; feature 010).
+#[derive(Debug, Default)]
+pub struct CycleGate {
+    running: std::sync::atomic::AtomicBool,
+}
+
+impl CycleGate {
+    fn set(&self, running: bool) {
+        self.running
+            .store(running, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub struct CycleRunner {
+    kill: Option<Arc<KillSignal>>,
+    /// Set while a cycle runs; `None` tells no one.
+    gate: Option<Arc<CycleGate>>,
+    /// The cycle now running was asked for by the Operator (`trigger = requested`).
+    requested: bool,
     instance_id: InstanceId,
     /// Shared with the execution task: both append to the one hash chain (feature 006).
     writer: Arc<Mutex<TrailWriter>>,
@@ -257,6 +312,9 @@ impl CycleRunner {
             last_close: None,
             activity: None,
             approval_desk: None,
+            kill: None,
+            gate: None,
+            requested: false,
         }
     }
 
@@ -332,6 +390,25 @@ impl CycleRunner {
     pub fn with_lifecycle(mut self, lifecycle: Arc<dyn Lifecycle>) -> Self {
         self.lifecycle = Some(lifecycle);
         self
+    }
+
+    /// Stop scheduling cycles while `kill` is set, and abandon the one that is running when it
+    /// is (feature 010).
+    #[must_use]
+    pub fn with_kill_signal(mut self, kill: Arc<KillSignal>) -> Self {
+        self.kill = Some(kill);
+        self
+    }
+
+    /// Tell `gate` while a cycle runs, so a requested cycle is refused while one does (feature 010).
+    #[must_use]
+    pub fn with_cycle_gate(mut self, gate: Arc<CycleGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    fn killed(&self) -> bool {
+        self.kill.as_ref().is_some_and(|kill| kill.is_killed())
     }
 
     /// Hand approved entries to `execution` once their Decision Record is written.
@@ -511,6 +588,10 @@ impl CycleRunner {
     pub async fn handle_async(&mut self, close: CandleClose) -> Result<Handled, TrailError> {
         let bid = close.view.book.as_ref().map(|book| book.bid);
         self.last_close = Some(close.clone());
+        if self.killed() {
+            // A killed Instance runs no cycle: not at this close, and not at the next.
+            return Ok(Handled::Ignored);
+        }
         self.tracked(bid, async |runner| runner.run_cycle(close, None).await)
             .await
     }
@@ -519,7 +600,7 @@ impl CycleRunner {
     /// limited to position actions (FR-023). Ignored before the first close, with no position, and
     /// when the Instance has stopped recording.
     pub async fn handle_event_async(&mut self, event: EventStart) -> Result<Handled, TrailError> {
-        let Some(mut close) = self.last_close.clone() else {
+        let Some(mut close) = self.last_close.clone().filter(|_| !self.killed()) else {
             self.tell_execution(|execution| execution.cycle_ended(event.bid));
             return Ok(Handled::Ignored);
         };
@@ -537,6 +618,27 @@ impl CycleRunner {
             runner.run_cycle(close, Some(event)).await
         })
         .await
+    }
+
+    /// Run the cycle the Operator asked for (feature 010): the last close's market view, the same
+    /// agents, deadline, autonomy threshold and limits as a scheduled cycle, recorded with
+    /// `trigger = requested`. Ignored before the first close and while killed. Like an event, its
+    /// record time is the moment it was asked for, kept after the previous record's.
+    pub async fn handle_requested_async(&mut self) -> Result<Handled, TrailError> {
+        let Some(mut close) = self.last_close.clone().filter(|_| !self.killed()) else {
+            return Ok(Handled::Ignored);
+        };
+        let earliest = self.last_recorded_close.map_or(self.clock.now(), |last| {
+            last + time::Duration::milliseconds(1)
+        });
+        close.close_time = self.clock.now().max(earliest);
+        let bid = close.view.book.as_ref().map(|book| book.bid);
+        self.requested = true;
+        let handled = self
+            .tracked(bid, async |runner| runner.run_cycle(close, None).await)
+            .await;
+        self.requested = false;
+        handled
     }
 
     /// Whether the Executor holds a position (or, without one, the risk state says so).
@@ -563,12 +665,18 @@ impl CycleRunner {
         bid: Option<Decimal>,
         cycle: impl AsyncFnOnce(&mut Self) -> Result<Handled, TrailError>,
     ) -> Result<Handled, TrailError> {
+        if let Some(gate) = &self.gate {
+            gate.set(true);
+        }
         if let Some(bid) = bid {
             self.tell_execution(|execution| execution.cycle_started(bid));
         }
         let handled = cycle(self).await;
         if let Some(bid) = bid {
             self.tell_execution(|execution| execution.cycle_ended(bid));
+        }
+        if let Some(gate) = &self.gate {
+            gate.set(false);
         }
         handled
     }
@@ -636,6 +744,8 @@ impl CycleRunner {
         let mut record = self.skeleton(&close, cycle_time, late, deadline);
         if event.is_some() {
             record.trigger = Trigger::Event;
+        } else if self.requested {
+            record.trigger = Trigger::Requested;
         }
         let cycle_uuid = *record.record_id.as_uuid();
         self.announce(
@@ -686,14 +796,23 @@ impl CycleRunner {
                     "stop_price": position.stop_price.to_string(),
                 });
             }
-            let result = protocol::run_bounded(
+            let recent = Value::Array(self.recent.clone());
+            let bounded = protocol::run_bounded(
                 &team.gateway,
                 self.clock.as_ref(),
                 &agent_snapshot,
                 deadline,
-                &Value::Array(self.recent.clone()),
-            )
-            .await;
+                &recent,
+            );
+            // A kill during the cycle abandons it: the request in flight is dropped (feature 010).
+            let result = match self.kill.clone() {
+                Some(kill) => tokio::select! {
+                    biased;
+                    () = kill.killed() => protocol::abandoned_by_kill(),
+                    result = bounded => result,
+                },
+                None => bounded.await,
+            };
             let (instructions, models) = protocol::versions_of(&result.ledger.reports);
             record.versions.agent_instructions = instructions;
             record.versions.models = models;
@@ -1125,7 +1244,13 @@ impl CycleRunner {
                 self.append_risk_event(&event, before, after, operator)?;
                 self.follow_halts();
             }
-            Err(ResumeError::NoDrawdownHalt) => {
+            Err(error) => {
+                let reason = match error {
+                    ResumeError::NoDrawdownHalt => "the resume was refused: no drawdown halt is active; a daily-loss halt ends at the daily reset and the audit-write halt is never cleared by resume".to_owned(),
+                    ResumeError::KeepPeakBeyondLimit { .. } => format!(
+                        "the resume was refused: {error}; reset the peak to current equity, or wait for equity to recover"
+                    ),
+                };
                 let event = RiskEvent {
                     at: now,
                     event: RiskEventKind::ResumeRefused,
@@ -1133,7 +1258,7 @@ impl CycleRunner {
                     measured: None,
                     limit: None,
                     resume: None,
-                    reason: "the resume was refused: no drawdown halt is active; a daily-loss halt ends at the daily reset and the audit-write halt is never cleared by resume".to_owned(),
+                    reason,
                 };
                 self.append_risk_event(&event, before, before, operator)?;
             }
@@ -1466,6 +1591,8 @@ fn discarded_entry(record: &DecisionRecordV2) -> Option<Discard> {
 enum Next {
     Close(Box<CandleClose>),
     Event(EventStart),
+    /// The Operator asked for a cycle (feature 010).
+    Requested,
 }
 
 /// How the cycle just recorded moves the AI failure streak (research P12): a provider failure or a
@@ -1481,7 +1608,10 @@ fn streak_effect(record: &DecisionRecordV2) -> StreakEffect {
                 AbandonReason::ProviderFailure | AbandonReason::CycleDeadlineReached,
             )),
         ) => StreakEffect::Failed,
-        (Outcome::Skipped, _) => StreakEffect::Unchanged,
+        (Outcome::Skipped, _)
+        | (Outcome::Abandoned, Some(Reason::Abandoned(AbandonReason::Kill))) => {
+            StreakEffect::Unchanged
+        }
         _ => StreakEffect::Cleared,
     }
 }
@@ -1613,6 +1743,7 @@ async fn fetch_news(
 pub struct CycleTask {
     handle: JoinHandle<CycleRunner>,
     resumes: mpsc::UnboundedSender<PeakChoice>,
+    requests: mpsc::UnboundedSender<()>,
 }
 
 impl CycleTask {
@@ -1637,6 +1768,7 @@ impl CycleTask {
         on_halt: impl FnOnce(&TrailError) + Send + 'static,
     ) -> Self {
         let (resumes, mut resume_requests) = mpsc::unbounded_channel::<PeakChoice>();
+        let (requests, mut cycle_requests) = mpsc::unbounded_channel::<()>();
         let mut on_halt = Some(on_halt);
         let dispatch = runner
             .dispatch
@@ -1659,6 +1791,7 @@ impl CycleTask {
                             }
                             continue 'closes;
                         }
+                        Some(()) = cycle_requests.recv() => Next::Requested,
                         close = closes.recv() => match close {
                             Some(close) => Next::Close(Box::new(close)),
                             None => break 'closes,
@@ -1679,6 +1812,7 @@ impl CycleTask {
                             match next {
                                 Next::Close(close) => runner.handle_async(*close).await,
                                 Next::Event(event) => runner.handle_event_async(event).await,
+                                Next::Requested => runner.handle_requested_async().await,
                             }
                         };
                         tokio::pin!(cycle);
@@ -1709,7 +1843,22 @@ impl CycleTask {
             }
             .with_subscriber(dispatch),
         );
-        Self { handle, resumes }
+        Self {
+            handle,
+            resumes,
+            requests,
+        }
+    }
+
+    /// A sender for Operator resumes, for the control desk (feature 010).
+    pub fn resume_sender(&self) -> mpsc::UnboundedSender<PeakChoice> {
+        self.resumes.clone()
+    }
+
+    /// A sender for Operator-requested cycles, for the control desk (feature 010). A request waits
+    /// its turn like a close does: it never overlaps a running cycle.
+    pub fn request_sender(&self) -> mpsc::UnboundedSender<()> {
+        self.requests.clone()
     }
 
     /// Ask the runner to apply an Operator resume at its next risk evaluation.

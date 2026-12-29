@@ -573,7 +573,7 @@ pub fn decision_v5(
     record
 }
 
-/// A format 6 record for `kind` (the current format): every usage entry names its provider.
+/// A format 6 record for `kind`: every usage entry names its provider.
 pub fn decision_v6(
     ids: &dyn IdGenerator,
     instance_id: InstanceId,
@@ -591,5 +591,18 @@ pub fn decision_v6(
         .into_iter()
         .map(|u| u.with_provider("anthropic"))
         .collect();
+    record.base.base.versions.record_format = 6;
+    record
+}
+
+/// A format 7 record for `kind` (the current format), initiated by the agents.
+pub fn decision_v7(
+    ids: &dyn IdGenerator,
+    instance_id: InstanceId,
+    index: u64,
+    kind: V2Kind,
+) -> actrader::audit::record::DecisionRecordV4 {
+    let mut record = decision_v6(ids, instance_id, index, kind);
+    record.base.base.versions.record_format = 7;
     record
 }

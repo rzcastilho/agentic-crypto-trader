@@ -17,7 +17,9 @@ use actrader::audit::verify::{FailureKind, VerifyResult, verify};
 use actrader::clock::ManualClock;
 use actrader::ids::{IdGenerator, InstanceId, SequenceIdGenerator};
 use common::approval::{all_six_events, approval_entry, cancelled_by_re_check, sample_request};
-use common::trail::{TrailBuilder, V2Kind, decision_v5, decision_v6, modify_line, read_lines};
+use common::trail::{
+    TrailBuilder, V2Kind, decision_v5, decision_v6, decision_v7, modify_line, read_lines,
+};
 use time::macros::datetime;
 
 /// Entries in the committed fixture.
@@ -78,9 +80,9 @@ fn the_fixture_is_unchanged_by_verification() {
 fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tampering() {
     let (_dir, trail, checkpoint) = copy_of_fixture();
     let id = instance_id(&trail);
-    // Entry 7 claims `v` = 7 and carries a field this program has never heard of.
+    // Entry 7 claims `v` = 8 and carries a field this program has never heard of.
     modify_line(&trail, 6, |l| {
-        l.replacen("\"v\":1", "\"v\":7", 1)
+        l.replacen("\"v\":1", "\"v\":8", 1)
             .replace("\"seq\":7,", "\"seq\":7,\"future\":true,")
     });
     let report = verify(&id, &trail, &checkpoint, None);
@@ -88,7 +90,7 @@ fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tamper
     let failure = report.failure.expect("a failure");
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
     assert_eq!(failure.position, Some(7));
-    assert_eq!(failure.format_version, Some(7));
+    assert_eq!(failure.format_version, Some(8));
     assert_eq!(report.entries_checked, 6);
 }
 
@@ -373,5 +375,244 @@ fn generate_fixtures_v1_v2_v3_v4_v5_v6() {
             detail: "discarded".to_owned(),
         });
         writer.append_decision_v6(&record).unwrap();
+    }
+}
+
+/// The format 7 fixture: the committed `trail-v1-v2-v3-v4-v5-v6` plus the entries feature 010
+/// adds: a kill and a refused close as `operator_action` entries, decisions taken by the Operator
+/// and by the kill switch, and the `residual`, `flatten_attempt` and `protection_restored`
+/// execution entries (contracts/trail-entries-v7.md).
+fn v7_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/audit/trail-v1-v2-v3-v4-v5-v6-v7")
+}
+
+/// Every older fixture, oldest first, with the directory the next one was copied from.
+fn older_fixture_dirs() -> Vec<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit");
+    [
+        "trail-v1",
+        "trail-v1-v2",
+        "trail-v1-v2-v3",
+        "trail-v1-v2-v3-v4",
+        "trail-v1-v2-v3-v4-v5",
+        "trail-v1-v2-v3-v4-v5-v6",
+    ]
+    .iter()
+    .map(|name| root.join(name))
+    .collect()
+}
+
+#[test]
+fn the_committed_v1_to_v7_trail_verifies_unchanged_and_keeps_the_older_bytes() {
+    let trail = v7_fixture_dir().join("trail.jsonl");
+    let before = std::fs::read(&trail).unwrap();
+    let report = verify(
+        &instance_id(&trail),
+        &trail,
+        &v7_fixture_dir().join("checkpoint.json"),
+        None,
+    );
+    assert_eq!(report.result, VerifyResult::Pass, "{report:#?}");
+    assert!(report.notes.is_empty(), "{report:#?}");
+    assert_eq!(report.entries_checked, read_lines(&trail).len() as u64);
+    assert_eq!(std::fs::read(&trail).unwrap(), before);
+
+    let older = read_lines(&v6_fixture_dir().join("trail.jsonl"));
+    let lines = read_lines(&trail);
+    assert!(lines.len() > older.len(), "format 7 entries were appended");
+    assert_eq!(lines[..older.len()], older[..], "older bytes are untouched");
+}
+
+#[test]
+fn every_older_fixture_still_verifies_and_is_byte_for_byte_unchanged() {
+    // The bytes the fixtures had when committed: each one is a prefix of the next.
+    let dirs = older_fixture_dirs();
+    for dir in &dirs {
+        let trail = dir.join("trail.jsonl");
+        let report = verify(
+            &instance_id(&trail),
+            &trail,
+            &dir.join("checkpoint.json"),
+            None,
+        );
+        assert_eq!(
+            report.result,
+            VerifyResult::Pass,
+            "{}: {report:#?}",
+            dir.display()
+        );
+    }
+    for pair in dirs.windows(2).skip(1) {
+        let older = read_lines(&pair[0].join("trail.jsonl"));
+        let newer = read_lines(&pair[1].join("trail.jsonl"));
+        assert_eq!(
+            newer[..older.len()],
+            older[..],
+            "{} extends {} without touching it",
+            pair[1].display(),
+            pair[0].display()
+        );
+    }
+}
+
+#[test]
+fn the_v1_to_v7_trail_holds_the_format_7_entries() {
+    let lines = read_lines(&v7_fixture_dir().join("trail.jsonl"));
+    let mut actions = Vec::new();
+    let mut initiators = Vec::new();
+    let mut events = Vec::new();
+    for line in &lines {
+        let envelope = decode_envelope(line.as_bytes()).unwrap();
+        match envelope.kind {
+            EntryKind::OperatorAction => {
+                let entry = actrader::audit::formats::decode_operator_action(&envelope).unwrap();
+                actions.push((entry.action_type, entry.outcome));
+            }
+            EntryKind::Decision if envelope.v == 7 => {
+                initiators.push(decode_decision_v4(&envelope).unwrap().initiator);
+            }
+            EntryKind::Execution => {
+                let entry =
+                    actrader::audit::record::ExecutionEntry::from_json(envelope.entry_bytes())
+                        .unwrap();
+                events.push(serde_json::to_value(&entry.event).unwrap()["event"].to_string());
+            }
+            _ => {}
+        }
+    }
+    use actrader::audit::record::Initiator;
+    use actrader::control::request::{ActionType, Outcome};
+    assert!(
+        actions.contains(&(ActionType::Kill, Outcome::Done)),
+        "{actions:?}"
+    );
+    assert!(
+        actions.contains(&(ActionType::ClosePosition, Outcome::Refused)),
+        "{actions:?}"
+    );
+    assert_eq!(initiators, [Initiator::Operator, Initiator::KillSwitch]);
+    for name in ["residual", "flatten_attempt", "protection_restored"] {
+        assert!(
+            events.iter().any(|e| e.contains(name)),
+            "{name} missing from {events:?}"
+        );
+    }
+}
+
+/// Writes the committed format 7 fixture. Refuses to overwrite.
+#[test]
+#[ignore = "writes the committed fixture"]
+fn generate_fixtures_v1_v2_v3_v4_v5_v6_v7() {
+    use actrader::audit::record::{
+        ActionValues, ExecutionEntry, ExecutionEvent, FlattenAttempt, FlattenAttemptOutcome,
+        Initiator, KillDetail, OperatorActionEntry, ProtectionRestored, Refusal, Residual,
+    };
+    use actrader::control::request::{ActionType, KillChoice, Origin, Outcome};
+    use actrader::domain::state::InstanceState;
+    use common::policy::dec;
+    use time::Duration;
+    use uuid::Uuid;
+
+    let dir = v7_fixture_dir();
+    assert!(
+        !dir.join("trail.jsonl").exists(),
+        "{} is committed and must never be rewritten",
+        dir.display()
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["trail.jsonl", "checkpoint.json"] {
+        std::fs::copy(v6_fixture_dir().join(file), dir.join(file)).unwrap();
+    }
+    let trail = dir.join("trail.jsonl");
+    let instance = instance_id(&trail);
+    let at = datetime!(2026-12-28 10:15:03 UTC);
+    let clock = Arc::new(ManualClock::new(at));
+    let mut writer = TrailWriter::open(&trail, &dir.join("checkpoint.json"), clock).unwrap();
+    // Past every id the older entries used.
+    let ids = SequenceIdGenerator::new();
+    for _ in 0..2000 {
+        ids.next_id();
+    }
+    let mut tick = 0i64;
+    let mut stamp = || {
+        tick += 1;
+        at + Duration::seconds(tick)
+    };
+    let values = |state: InstanceState, quantity: &str| ActionValues {
+        state,
+        position_qty: Some(dec(quantity)),
+        stop: Some(dec("90.00")),
+        peak: Some(dec("10000")),
+        threshold: "unlimited".to_owned(),
+    };
+
+    // The Operator's kill, keeping the position; then a close the desk refused.
+    let kill = OperatorActionEntry {
+        v: 1,
+        record_id: ids.next_id(),
+        instance_id: instance,
+        action_id: *ids.next_id().as_uuid(),
+        action_type: ActionType::Kill,
+        origin: Origin::dashboard("3f9a1c2b4d5e6f70"),
+        confirmation_text: "Cancels the pending entry order and keeps the position.".to_owned(),
+        confirmation_given: true,
+        outcome: Outcome::Done,
+        refusal: None,
+        before: values(InstanceState::Running, "0.5"),
+        after: values(InstanceState::Killed, "0.5"),
+        kill: Some(KillDetail {
+            choice: KillChoice::KeepPositions,
+        }),
+        decision_ref: None,
+        evaluation: None,
+        at: stamp(),
+    };
+    writer.append_operator_action(&kill).unwrap();
+    let mut refused = kill.clone();
+    refused.record_id = ids.next_id();
+    refused.action_id = *ids.next_id().as_uuid();
+    refused.action_type = ActionType::ClosePosition;
+    refused.origin = Origin::CommandLine;
+    refused.kill = None;
+    refused.outcome = Outcome::Refused;
+    refused.after = refused.before.clone();
+    refused.refusal = Some(Refusal {
+        rule_id: "residual_below_minimum".to_owned(),
+        measured: Some("0.0004".to_owned()),
+        limit: Some("0.001".to_owned()),
+        message: "residual below the minimum order size".to_owned(),
+    });
+    refused.at = stamp();
+    writer.append_operator_action(&refused).unwrap();
+
+    // One decision taken by the Operator, one by the kill switch.
+    for (index, initiator) in [(40, Initiator::Operator), (41, Initiator::KillSwitch)] {
+        let record = decision_v7(&ids, instance, index, V2Kind::Declined).initiated_by(initiator);
+        writer.append_decision_v6(&record).unwrap();
+    }
+
+    // The three execution entries the flatten and the loss halt add.
+    let position = Uuid::now_v7();
+    for event in [
+        ExecutionEvent::Residual(Residual {
+            quantity: dec("0.0004"),
+            min_quantity: dec("0.001"),
+            at: stamp(),
+        }),
+        ExecutionEvent::FlattenAttempt(FlattenAttempt {
+            attempt: 2,
+            outcome: FlattenAttemptOutcome::NoPrice,
+            next_at: Some(at + Duration::seconds(30)),
+        }),
+        ExecutionEvent::ProtectionRestored(ProtectionRestored {
+            stop_order: Uuid::now_v7(),
+            target_order: None,
+            quantity: dec("0.5"),
+        }),
+    ] {
+        let entry =
+            ExecutionEntry::new(ids.next_id(), instance, stamp(), event).with_position(position);
+        writer.append_execution(&entry).unwrap();
     }
 }

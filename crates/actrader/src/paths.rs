@@ -92,6 +92,20 @@ impl Paths {
         self.instances_dir().join(format!("{id}.resume.json"))
     }
 
+    /// The CLI request inbox for an Instance (feature 010): `<request_id>.json` requests and
+    /// `<request_id>.answer.json` answers, transient and not part of any record. The directory is
+    /// 0700 and its files 0600; create it with [`Paths::ensure_control_dir`].
+    pub fn control_dir(&self, id: &InstanceId) -> PathBuf {
+        self.instances_dir().join(format!("{id}.control"))
+    }
+
+    /// Create the control inbox directory (mode 0700), tightening it if it already existed.
+    pub fn ensure_control_dir(&self, id: &InstanceId) -> io::Result<PathBuf> {
+        let dir = self.control_dir(id);
+        create_private_dir_all(&dir)?;
+        Ok(dir)
+    }
+
     /// Market snapshot written by the Instance's owner process; replaced atomically, mode 0600
     /// (research M19).
     pub fn market_file(&self, id: &InstanceId) -> PathBuf {
@@ -244,6 +258,26 @@ mod tests {
             )
         );
         assert_eq!(p.checkpoint_file(&id).parent(), p.record_file(&id).parent());
+    }
+
+    #[test]
+    fn control_inbox_dir_sits_beside_the_record_and_is_owner_only() {
+        let id: InstanceId = "0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a".parse().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Paths::from_home(tmp.path());
+        let dir = p.control_dir(&id);
+        assert_eq!(
+            dir,
+            tmp.path()
+                .join("state/instances/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a.control")
+        );
+        assert_eq!(dir.parent(), p.record_file(&id).parent());
+
+        assert_eq!(p.ensure_control_dir(&id).unwrap(), dir);
+        assert_eq!(mode_of(&dir), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.ensure_control_dir(&id).unwrap();
+        assert_eq!(mode_of(&dir), 0o700);
     }
 
     #[test]

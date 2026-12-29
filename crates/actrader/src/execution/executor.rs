@@ -70,7 +70,12 @@ pub enum RefuseReason {
     NotBound,
     UnknownAction,
     Halted,
+    /// The Operator killed the Instance: no entry is placed until it is resumed (feature 010).
+    Killed,
 }
+
+/// Why an entry was refused outright; `Killed` is the kill switch's refusal (feature 010, R1).
+pub type EntryRefused = RefuseReason;
 
 impl RefuseReason {
     pub fn as_str(self) -> &'static str {
@@ -78,6 +83,7 @@ impl RefuseReason {
             Self::NotBound => "not_bound",
             Self::UnknownAction => "unknown_action",
             Self::Halted => "halted",
+            Self::Killed => "killed",
         }
     }
 }
@@ -91,6 +97,8 @@ pub enum DiscardReason {
     StopNotTighter,
     InsufficientCash,
     Nonconforming,
+    /// A cancel names an entry order, and none is resting (feature 010).
+    NoEntryOrder,
 }
 
 impl DiscardReason {
@@ -102,6 +110,7 @@ impl DiscardReason {
             Self::StopNotTighter => "stop_not_tighter",
             Self::InsufficientCash => "insufficient_cash",
             Self::Nonconforming => "nonconforming",
+            Self::NoEntryOrder => "no_entry_order",
         }
     }
 }
@@ -155,6 +164,12 @@ pub struct ExecContext<'a> {
     pub interval: Duration,
     pub now: OffsetDateTime,
     pub ids: FreshIds,
+    /// The Operator killed the Instance: an entry is refused with [`RefuseReason::Killed`]
+    /// before any order request is built (feature 010, research R1).
+    pub killed: bool,
+    /// How many Operator or kill sales the task has issued so far; each retried sale of the same
+    /// size gets its own client order id.
+    pub sequence: u32,
 }
 
 /// What the task applies: the orders to place, in this order, record-before-act each.
@@ -178,6 +193,27 @@ pub enum Effect {
     /// Replace the resting stop with one at `stop_price` for the same quantity (FR-020).
     TightenStop {
         stop_price: Decimal,
+        decision_ref: RecordRef,
+    },
+    /// The Operator closes the position (all of it, or what remains) at market (feature 010).
+    ManualExit {
+        order: Box<Order>,
+        fill: FillDraft,
+        decision_ref: RecordRef,
+    },
+    /// The kill switch sells what remains of the position at market (feature 010).
+    KillSell {
+        order: Box<Order>,
+        fill: FillDraft,
+        decision_ref: RecordRef,
+    },
+    /// Cancel every resting entry order; a filled part stays held and protected (feature 010).
+    CancelEntryRemainder { decision_ref: RecordRef },
+    /// Put the stop at `stop_price` and the target at `target_price` back in force after a
+    /// failed sale, for the quantity still held (feature 010).
+    ReplaceProtection {
+        stop_price: Decimal,
+        target_price: Option<Decimal>,
         decision_ref: RecordRef,
     },
     /// Sell what the Strategist approved, all or part of the position, at market (FR-020).
@@ -272,6 +308,10 @@ fn decide_approved(
         .map_err(|_| Rejection::Refused(RefuseReason::NotBound))?;
     if action.action_type != ActionType::Entry {
         return decide_position_action(action, approval, cycle_id, record_ref, ctx);
+    }
+    // 1b. Killed: no entry, however it was approved (feature 010, research R1).
+    if ctx.killed {
+        return Err(Rejection::Refused(RefuseReason::Killed));
     }
     // 2. Entries stop at any halt, even with an approval granted earlier in the cycle (FR-026).
     if ctx.halted {
@@ -412,7 +452,14 @@ pub fn pre_policy_discard(
                     }),
             }
         }
-        ActionType::Unknown(_) => None,
+        // Operator and kill-switch actions are decided by the control desk, never by a cycle.
+        ActionType::ManualClose
+        | ActionType::CancelEntry
+        | ActionType::TightenStop
+        | ActionType::KillCancel
+        | ActionType::KillSell
+        | ActionType::RestoreProtection
+        | ActionType::Unknown(_) => None,
     }
 }
 
@@ -426,12 +473,48 @@ fn decide_position_action(
     record_ref: &RecordRef,
     ctx: &ExecContext,
 ) -> Result<Vec<Effect>, Rejection> {
+    // Cancelling an entry needs a resting order, not a position (feature 010).
+    if matches!(
+        action.action_type,
+        ActionType::CancelEntry | ActionType::KillCancel
+    ) {
+        return if ctx.pending_entry {
+            Ok(vec![Effect::CancelEntryRemainder {
+                decision_ref: record_ref.clone(),
+            }])
+        } else {
+            Err(Rejection::discarded(DiscardReason::NoEntryOrder))
+        };
+    }
     // 5. Something to manage.
     let Some(position) = ctx.position.filter(|p| p.is_open()) else {
         return Err(Rejection::discarded(DiscardReason::NoPosition));
     };
     let rules = ctx.rules;
-    if action.action_type == ActionType::StopAdjust {
+    if action.action_type == ActionType::RestoreProtection {
+        // Re-protection is for what is still held, never more (data-model.md §10).
+        let (Some(stop_price), Some(quantity)) = (action.stop_price, action.quantity) else {
+            return Err(Rejection::discarded(DiscardReason::Nonconforming));
+        };
+        if quantity > position.quantity {
+            return Err(Rejection::Discarded {
+                reason: DiscardReason::ExceedsHeld,
+                requested: Some(quantity),
+                held: Some(position.quantity),
+            });
+        }
+        return Ok(vec![Effect::ReplaceProtection {
+            stop_price: floor_to(stop_price, rules.price_increment),
+            target_price: action
+                .target_price
+                .map(|price| floor_to(price, rules.price_increment)),
+            decision_ref: record_ref.clone(),
+        }]);
+    }
+    if matches!(
+        action.action_type,
+        ActionType::StopAdjust | ActionType::TightenStop
+    ) {
         // 7. Only tighter, and only below the bid, or the stop would fire at once (RP-3.4).
         let Some(requested) = action.stop_price else {
             return Err(Rejection::discarded(DiscardReason::Nonconforming));
@@ -448,7 +531,10 @@ fn decide_position_action(
     }
     // 6. Never more than is held and not already promised to another sell.
     let available = ctx.account.base_available().min(position.quantity);
-    let full = action.action_type == ActionType::FullExit;
+    let full = matches!(
+        action.action_type,
+        ActionType::FullExit | ActionType::ManualClose | ActionType::KillSell
+    );
     let requested = if full {
         action.quantity.unwrap_or(position.quantity)
     } else {
@@ -457,7 +543,9 @@ fn decide_position_action(
         };
         quantity
     };
-    if requested > available || (full && position.quantity > available) {
+    if requested > available
+        || (action.action_type == ActionType::FullExit && position.quantity > available)
+    {
         return Err(Rejection::Discarded {
             reason: DiscardReason::ExceedsHeld,
             requested: Some(requested),
@@ -465,8 +553,11 @@ fn decide_position_action(
         });
     }
     // 8. A partial exit conforms to the rules; a full exit sells exactly what is held.
-    let quantity = if full {
+    let quantity = if action.action_type == ActionType::FullExit {
         position.quantity
+    } else if full {
+        // An Operator or kill sale names what remains; it sells exactly that, dust included.
+        requested
     } else {
         floor_to(requested, rules.quantity_increment)
     };
@@ -487,7 +578,7 @@ fn decide_position_action(
                 CycleKey::Cycle(cycle_id),
                 &action_digest(action),
                 OrderPurpose::Exit,
-                0,
+                ctx.sequence,
             ),
             purpose: OrderPurpose::Exit,
             kind: OrderKind::Market,
@@ -509,10 +600,23 @@ fn decide_position_action(
         },
         ctx.now,
     );
-    Ok(vec![Effect::AgentExit {
-        order: Box::new(order),
-        fill,
-        decision_ref: record_ref.clone(),
+    let (order, decision_ref) = (Box::new(order), record_ref.clone());
+    Ok(vec![match action.action_type {
+        ActionType::ManualClose => Effect::ManualExit {
+            order,
+            fill,
+            decision_ref,
+        },
+        ActionType::KillSell => Effect::KillSell {
+            order,
+            fill,
+            decision_ref,
+        },
+        _ => Effect::AgentExit {
+            order,
+            fill,
+            decision_ref,
+        },
     }])
 }
 
@@ -726,6 +830,8 @@ mod tests {
                 },
                 interval: Duration::minutes(5),
                 now: T0,
+                killed: false,
+                sequence: 0,
                 ids: FreshIds {
                     order: Uuid::from_u128(10),
                     second: Uuid::from_u128(11),
@@ -1301,6 +1407,7 @@ mod tests {
         let flat = PositionSnapshot {
             position: None,
             pending_entry: false,
+            entry_orders: Vec::new(),
             cash_free: dec("1000"),
         };
         let open = PositionSnapshot {
@@ -1312,6 +1419,7 @@ mod tests {
                 unrealized: Decimal::ZERO,
             }),
             pending_entry: false,
+            entry_orders: Vec::new(),
             cash_free: dec("900"),
         };
         let action = |action_type, stop: Option<&str>, quantity: Option<&str>| Action {

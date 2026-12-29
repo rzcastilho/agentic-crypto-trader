@@ -162,7 +162,11 @@ pub fn fold_trail(path: &Path) -> io::Result<Trades> {
                 quote_asset = opened.quote_asset;
                 base_asset = opened.base_asset;
             }
-            ExecutionEvent::ProtectionCorrected(_) | ExecutionEvent::MonitoringStopped(_) => {}
+            ExecutionEvent::ProtectionCorrected(_)
+            | ExecutionEvent::MonitoringStopped(_)
+            | ExecutionEvent::Residual(_)
+            | ExecutionEvent::FlattenAttempt(_)
+            | ExecutionEvent::ProtectionRestored(_) => {}
         }
     }
     let mut folded: Vec<TradePosition> = positions

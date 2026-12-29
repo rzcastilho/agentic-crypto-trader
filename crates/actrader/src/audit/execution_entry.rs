@@ -28,7 +28,7 @@ pub const EXECUTION_ENTRY_VERSION: u32 = 1;
 pub const EXECUTION_ENVELOPE_VERSION: u32 = 1;
 
 /// Why an `action_refused` entry was written (contracts/trail-entries-v4.md).
-pub const REFUSAL_REASONS: [&str; 3] = ["not_bound", "unknown_action", "halted"];
+pub const REFUSAL_REASONS: [&str; 4] = ["not_bound", "unknown_action", "halted", "killed"];
 
 // ---------------------------------------------------------------------------------------------
 // Enumerations (data-model.md §2-§4)
@@ -429,6 +429,52 @@ pub struct MonitoringStopped {
     pub stop_price: Decimal,
 }
 
+/// `residual` (feature 010): the dust left after a flatten or a manual close, below the minimum
+/// order size. The position is the entry's `position_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Residual {
+    #[serde(with = "decimal")]
+    pub quantity: Decimal,
+    #[serde(with = "decimal")]
+    pub min_quantity: Decimal,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+/// What a flatten attempt that issued an order request came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlattenAttemptOutcome {
+    Placed,
+    NoPrice,
+    Failed,
+}
+
+/// `flatten_attempt` (feature 010): one sell attempt of a flatten or a manual close. Only attempts
+/// that issue an order request are recorded; skipped attempts go to the operational log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlattenAttempt {
+    /// 1-based attempt number.
+    pub attempt: u32,
+    pub outcome: FlattenAttemptOutcome,
+    /// When the next attempt is due, if this one did not finish the flatten.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub next_at: Option<OffsetDateTime>,
+}
+
+/// `protection_restored` (feature 010): the stop and target re-placed for the remaining quantity
+/// after a flatten attempt that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectionRestored {
+    pub stop_order: Uuid,
+    pub target_order: Option<Uuid>,
+    #[serde(with = "decimal")]
+    pub quantity: Decimal,
+}
+
 /// The `event` of an `execution` entry and its own fields. An unknown `event` does not parse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -444,6 +490,9 @@ pub enum ExecutionEvent {
     ActionRefused(ActionRefused),
     ActionDiscarded(ActionDiscarded),
     MonitoringStopped(MonitoringStopped),
+    Residual(Residual),
+    FlattenAttempt(FlattenAttempt),
+    ProtectionRestored(ProtectionRestored),
 }
 
 impl ExecutionEvent {
@@ -461,6 +510,9 @@ impl ExecutionEvent {
             Self::ActionRefused(_) => "action_refused",
             Self::ActionDiscarded(_) => "action_discarded",
             Self::MonitoringStopped(_) => "monitoring_stopped",
+            Self::Residual(_) => "residual",
+            Self::FlattenAttempt(_) => "flatten_attempt",
+            Self::ProtectionRestored(_) => "protection_restored",
         }
     }
 }
@@ -545,6 +597,7 @@ impl ExecutionEntry {
             | ExecutionEvent::PositionChanged(_)
             | ExecutionEvent::PositionClosed(_)
             | ExecutionEvent::MonitoringStopped(_)
+            | ExecutionEvent::Residual(_)
                 if self.position_id.is_none() =>
             {
                 fail("position_id", "is required for a position event")

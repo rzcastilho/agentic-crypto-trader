@@ -72,6 +72,10 @@ pub fn detail(outcome: &ApprovalOutcome, running: bool) -> String {
                  Wait for the next proposal once the halt clears."
                     .to_owned()
             }
+            Some(StatusReason::KillSwitch) => {
+                "cancelled: the Operator killed the Instance while it waited; nothing was placed."
+                    .to_owned()
+            }
             Some(StatusReason::InstanceStopped) => {
                 "cancelled: the Instance was stopped while it waited; nothing was placed."
                     .to_owned()

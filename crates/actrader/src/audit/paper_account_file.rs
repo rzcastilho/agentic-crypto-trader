@@ -201,6 +201,9 @@ impl Fold {
             }
             ExecutionEvent::MonitoringStopped(_) => self.monitored = false,
             ExecutionEvent::ProtectionCorrected(_)
+            | ExecutionEvent::Residual(_)
+            | ExecutionEvent::FlattenAttempt(_)
+            | ExecutionEvent::ProtectionRestored(_)
             | ExecutionEvent::ActionRefused(_)
             | ExecutionEvent::ActionDiscarded(_) => {}
         }
