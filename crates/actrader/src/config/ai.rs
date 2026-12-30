@@ -48,6 +48,13 @@ impl PriceKind {
     }
 }
 
+/// The configuration key of the daily spend cap (feature 012).
+pub const DAILY_CAP_KEY: &str = "ai.daily_spend_cap";
+/// The command-line option that sets the daily spend cap.
+pub const DAILY_CAP_OPTION: &str = "--ai-daily-cap";
+/// Most fractional digits a daily spend cap is written with.
+pub const DAILY_CAP_MAX_FRACTION_DIGITS: u32 = 2;
+
 /// What one layer sets of the `ai.*` keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AiLayer {
@@ -55,6 +62,9 @@ pub struct AiLayer {
     pub models: BTreeMap<ModelTier, String>,
     pub tiers: BTreeMap<AgentRole, ModelTier>,
     pub prices: BTreeMap<(ModelTier, PriceKind), Decimal>,
+    /// `ai.daily_spend_cap` / `--ai-daily-cap`: above zero, at most two fractional digits. That
+    /// it is within the allocation is checked once the allocation is resolved.
+    pub daily_spend_cap: Option<Decimal>,
 }
 
 /// The resolved `ai.*` settings, each with the source that supplied it.
@@ -65,6 +75,8 @@ pub struct AiConfig {
     pub tiers: BTreeMap<AgentRole, Sourced<ModelTier>>,
     /// `None` is "unknown": the operator gave no price.
     pub prices: BTreeMap<(ModelTier, PriceKind), Sourced<Option<Decimal>>>,
+    /// `None`: no layer gave a cap, so one is proposed from the interval (feature 012).
+    pub daily_spend_cap: Option<Sourced<Decimal>>,
 }
 
 impl Default for AiConfig {
@@ -93,6 +105,7 @@ impl Default for AiConfig {
             models,
             tiers,
             prices,
+            daily_spend_cap: None,
         }
     }
 }
@@ -114,6 +127,9 @@ impl AiConfig {
         }
         for (key, price) in &layer.prices {
             self.prices.insert(*key, stamp(Some(*price), source));
+        }
+        if let Some(cap) = layer.daily_spend_cap {
+            self.daily_spend_cap = Some(stamp(cap, source));
         }
     }
 
@@ -171,6 +187,13 @@ impl AiConfig {
                     ));
                 }
             }
+        }
+        if let Some(cap) = &self.daily_spend_cap {
+            rows.push(row(
+                DAILY_CAP_KEY.into(),
+                cap.value.normalize().to_string(),
+                &cap.source,
+            ));
         }
         rows
     }
@@ -267,6 +290,64 @@ fn price(setting: &str, value: &Value) -> Result<Decimal, ValueError> {
     Ok(parsed)
 }
 
+/// The name a cap problem is reported under: the option for the command line, the key otherwise.
+pub fn daily_cap_name(source: &Source) -> &'static str {
+    if matches!(source, Source::CommandLine) {
+        DAILY_CAP_OPTION
+    } else {
+        DAILY_CAP_KEY
+    }
+}
+
+/// The three-part refusal of a cap value, naming `setting` and the accepted form.
+pub fn daily_cap_error(setting: &str, shown: &str, why: &str) -> ValueError {
+    ValueError::new(
+        format!("{setting} \"{shown}\" is not a valid daily spend cap: {why}"),
+        format!(
+            "use a positive amount with at most {DAILY_CAP_MAX_FRACTION_DIGITS} decimal places \
+             that is not above the allocation, e.g. 3.60 (the key is {DAILY_CAP_KEY}, the option \
+             is {DAILY_CAP_OPTION})"
+        ),
+    )
+}
+
+/// The daily spend cap as written (`text`), reported under `setting`: a plain decimal above
+/// zero with at most two fractional digits. Never a float, never an exponent.
+pub fn parse_daily_cap(setting: &str, text: &str) -> Result<Decimal, ValueError> {
+    let bad = |why: &str| daily_cap_error(setting, text, why);
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (int, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if int.is_empty()
+        || !digits(int)
+        || !digits(frac)
+        || (unsigned.contains('.') && frac.is_empty())
+    {
+        return Err(bad("it is not a decimal number"));
+    }
+    if frac.len() > DAILY_CAP_MAX_FRACTION_DIGITS as usize {
+        return Err(bad("it has more than 2 decimal places"));
+    }
+    let value = Decimal::from_str_exact(text).map_err(|_| bad("it is not a decimal number"))?;
+    if value <= Decimal::ZERO {
+        return Err(bad("it is not above zero"));
+    }
+    Ok(value)
+}
+
+/// The cap from a settings file: a quoted decimal or an integer.
+fn daily_cap(value: &Value) -> Result<Decimal, ValueError> {
+    match value {
+        Value::String(s) => parse_daily_cap(DAILY_CAP_KEY, s),
+        Value::Integer(i) => parse_daily_cap(DAILY_CAP_KEY, &i.to_string()),
+        Value::Float(_) => Err(ValueError::new(
+            format!("{DAILY_CAP_KEY} is written as a TOML float"),
+            "write decimal values in quotes, e.g. \"3.60\"",
+        )),
+        _ => Err(type_error(DAILY_CAP_KEY, "a quoted decimal or an integer")),
+    }
+}
+
 /// Parse the `[ai]` table of a settings file into `layer`, each problem naming its setting.
 pub fn parse_table(
     value: &Value,
@@ -286,9 +367,12 @@ pub fn parse_table(
         ));
         return;
     };
-    let keys = ["provider", "model", "tier", "price"];
+    let keys = ["provider", "model", "tier", "price", "daily_spend_cap"];
     for (key, value) in table {
         match key.as_str() {
+            "daily_spend_cap" => collect(errors, DAILY_CAP_KEY, source, daily_cap(value), |v| {
+                layer.daily_spend_cap = Some(v);
+            }),
             "provider" => collect(errors, "ai.provider", source, provider(value), |v| {
                 layer.provider = Some(v);
             }),
@@ -440,6 +524,80 @@ mod tests {
         assert_eq!(ai.price(ModelTier::Standard, PriceKind::InputPerMtok), None);
         // 1 provider + 2 models + 4 tiers + 4 prices
         assert_eq!(ai.settings().len(), 11);
+    }
+
+    fn parse_ai(text: &str) -> (AiLayer, Vec<AppError>) {
+        let value: Value = toml::from_str::<Table>(text).unwrap().remove("ai").unwrap();
+        let mut layer = AiLayer::default();
+        let mut errors = Vec::new();
+        let source = Source::AccountConfig {
+            path: "/c/config.toml".into(),
+        };
+        parse_table(
+            &value,
+            &source,
+            Path::new("/c/config.toml"),
+            &mut layer,
+            &mut errors,
+        );
+        (layer, errors)
+    }
+
+    #[test]
+    fn the_daily_cap_text_rule() {
+        for (text, want) in [
+            ("0.01", "0.01"),
+            ("3", "3"),
+            ("3.60", "3.60"),
+            ("1000", "1000"),
+        ] {
+            let cap = parse_daily_cap(DAILY_CAP_KEY, text).unwrap();
+            assert_eq!(cap.to_string(), want);
+        }
+        for text in [
+            "0", "-1", "-0.5", "1.234", "x", "", "1e2", "+1", " 1", "1,5", ".5", "1.",
+        ] {
+            let e = parse_daily_cap(DAILY_CAP_OPTION, text).unwrap_err();
+            assert!(
+                e.problem.contains(DAILY_CAP_OPTION),
+                "{text:?}: {}",
+                e.problem
+            );
+            assert!(e.fix.contains("3.60"), "{}", e.fix);
+        }
+    }
+
+    #[test]
+    fn the_cap_key_is_read_from_the_ai_table() {
+        let (layer, errors) = parse_ai("[ai]\ndaily_spend_cap = \"2.5\"\n");
+        assert!(errors.is_empty());
+        assert_eq!(layer.daily_spend_cap, Some("2.5".parse().unwrap()));
+        let (layer, errors) = parse_ai("[ai]\ndaily_spend_cap = 4\n");
+        assert!(errors.is_empty());
+        assert_eq!(layer.daily_spend_cap, Some(Decimal::from(4)));
+        let (layer, errors) = parse_ai("[ai]\ndaily_spend_cap = 2.5\n");
+        assert_eq!(layer.daily_spend_cap, None);
+        assert!(errors[0].render().contains("TOML float"));
+    }
+
+    #[test]
+    fn the_spend_thresholds_are_unknown_keys() {
+        for key in [
+            "spend_warning_pct",
+            "spend_halt_pct",
+            "spend_warning",
+            "spend_halt",
+        ] {
+            let (layer, errors) = parse_ai(&format!("[ai]\n{key} = 3\n"));
+            assert_eq!(layer, AiLayer::default());
+            assert_eq!(errors.len(), 1);
+            let text = errors[0].render();
+            assert!(
+                text.contains(&format!("unknown setting `ai.{key}`")),
+                "{text}"
+            );
+            assert!(text.contains("daily_spend_cap"), "{text}");
+        }
     }
 
     #[test]

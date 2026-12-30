@@ -4,6 +4,7 @@
 //! runner dedups, judges lateness against the injected clock, builds the record by value, writes
 //! it through the [`TrailWriter`], and only then counts the cycle complete (FR-002, FR-008).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -40,8 +41,12 @@ use crate::agents::outputs::PositionActionInput;
 use crate::agents::protocol;
 use crate::agents::roles::NewsStatus;
 use crate::agents::roles::{AgentRole, EntryMethod, PositionActionKind};
-use crate::agents::snapshot::{self, NEWS_WINDOW_HOURS, SnapshotInputs};
+use crate::agents::snapshot::{self, AgentSnapshot, NEWS_WINDOW_HOURS, SnapshotInputs};
 use crate::agents::strategy_profiles::{StrategyChoice, StrategyProfile};
+use crate::audit::spend_entry::{
+    AiSpend, AiSpendEventEntry, AiSpendSkipEntry, CycleMode as SpendCycleMode, DroppedProposal,
+    PrecheckRecord, SpendEventKind,
+};
 use crate::clock::{Clock, format_rfc3339};
 use crate::config::ResolvedConfig;
 use crate::config::limits::{LimitKey, format_limit};
@@ -50,7 +55,7 @@ use crate::execution::RecordRef;
 use crate::execution::executor::{EntryOrigin, ExecutableAction, pre_policy_discard};
 use crate::execution::task::ExecutionHandle;
 use crate::gateway::Gateway;
-use crate::gateway::usage::ai_cost;
+use crate::gateway::usage::{PriceTable, ai_cost};
 use crate::ids::{IdGenerator, InstanceId};
 use crate::market::driver::CandleClose;
 use crate::market::health::CANDLE_GRACE;
@@ -61,10 +66,13 @@ use crate::policy::input::{
     Action, ActionType, EvaluationInput, OrderMethod, Phase, PolicyLimits, ProposalFigures,
 };
 use crate::policy::risk_state::{
-    InstanceRiskState, PeakChoice, ResumeError, RiskEvent, RiskEventKind, StreakEffect,
+    HaltRule, InstanceRiskState, PeakChoice, ResumeError, RiskEvent, RiskEventKind, StreakEffect,
 };
 use crate::policy::{PolicyEvaluation, Verdict, evaluate};
 use crate::sizing::NOT_APPLICABLE;
+use crate::spend;
+use crate::spend::ledger::{SpendEntry, SpendLedger};
+use crate::spend::precheck::{self, PreviousCycle};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
@@ -271,7 +279,41 @@ pub struct CycleRunner {
     tiers: protocol::Tiers,
     /// The profile and any style the current cycle ran under, once its agents have answered.
     cycle_choice: StrategyChoice,
+    /// Every usage entry of this Instance's trail: rebuilt at start, appended on each usage write
+    /// (feature 012).
+    ledger: SpendLedger,
+    /// The prices of the cycle now running, from the settings snapshot taken at its start.
+    prices: PriceTable,
+    /// The daily spend cap in force and where it came from; `None` until one is given or
+    /// proposed (feature 012).
+    spend_cap: Option<spend::CapInForce>,
+    /// How far the cap was enforced as of the last settings snapshot.
+    spend_enforcement: spend::Enforcement,
+    /// How the cycle now running went against the daily cap (feature 012).
+    cycle_spend_mode: SpendCycleMode,
+    /// The proposal the daily cap dropped in the cycle now running.
+    cycle_dropped: Option<DroppedProposal>,
+    /// What the pre-check remembers of the cycle before (feature 012, FR-019).
+    precheck_previous: Option<PreviousCycle>,
+    /// Reduced cycles in a row so far.
+    consecutive_reduced: u8,
+    /// The next cycle is the first after a start, a resume or a restart, so it runs in full.
+    first_after_start: bool,
+    /// What the pre-check found for the cycle now running, when it was considered.
+    cycle_precheck: Option<PrecheckRecord>,
+    /// Why the cycle now running went on from a reduced one to a full one.
+    cycle_escalation: Option<String>,
+    /// The close the cycle now running evaluates and the news it is shown, for the next pre-check.
+    cycle_seen: Option<(Decimal, BTreeSet<String>)>,
+    interval: crate::domain::interval::Interval,
 }
+
+/// What the Operator is told when a usage record cannot be written: what happened, what the
+/// system did, and what to do (feature 012, FR-028).
+pub const USAGE_UNWRITABLE_MESSAGE: &str = "The AI usage record could not be written to the audit trail. \
+No further agent will be invoked for an entry; an open position is still looked after by its stop \
+and the Position Monitor. Free disk space or fix permissions of the Instance's records folder, \
+then restart the Instance.";
 
 /// Why an event cycle starts: the move the Position Monitor saw (feature 006, FR-023).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +353,17 @@ impl CycleRunner {
             .into_iter()
             .map(|role| (role, config.ai.tier_of(role)))
             .collect();
+        let prices = PriceTable::from_ai(&config.ai);
+        let spend_enforcement = spend::enforcement(&prices, &spend::tiers_in_use(&config.ai));
+        let spend_cap = config
+            .ai
+            .daily_spend_cap
+            .as_ref()
+            .map(|cap| spend::CapInForce {
+                value: cap.value,
+                source: cap.source.label(),
+            });
+        let interval = config.interval.value;
         let (config, limits) = config_maps(config);
         let running_since = clock.now();
         let capital_known = (capital > Decimal::ZERO).then_some(capital);
@@ -322,7 +375,28 @@ impl CycleRunner {
                 }),
             None => InstanceRiskState::fresh(capital_known, running_since),
         };
+        let mut risk = risk;
+        // The 30-day warning, armed state and latched halt come from the trail alone, not from a
+        // sidecar that may be absent or stale (feature 012, FR-027).
+        let replay = spend::ThirtyDayReplay::from_trail(writer.path());
+        risk.ai_spend_warning = replay.warning;
+        risk.ai_spend_30d_armed = replay.armed;
+        risk.active_halts
+            .retain(|halt| halt.rule != HaltRule::AiSpend30Day);
+        if let Some((since, measured)) = replay.halt {
+            risk.active_halts.push(crate::policy::risk_state::Halt {
+                rule: HaltRule::AiSpend30Day,
+                measured,
+                limit: spend::HALT_PCT.to_string(),
+                since,
+                resume: crate::policy::risk_state::ResumeCondition::Operator,
+            });
+        }
         let last_recorded_close = writer.head().last_close;
+        let ledger = SpendLedger::from_trail(writer.path()).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot replay the AI spend from the trail, so today's spend is counted from zero and the daily cap may be exceeded; check that the Instance's records folder is readable, then restart the Instance");
+            SpendLedger::new()
+        });
         Self {
             instance_id,
             writer: Arc::new(Mutex::new(writer)),
@@ -347,6 +421,19 @@ impl CycleRunner {
             strategy,
             tiers,
             cycle_choice: StrategyChoice::default(),
+            ledger,
+            prices,
+            spend_cap,
+            spend_enforcement,
+            cycle_spend_mode: SpendCycleMode::Full,
+            cycle_dropped: None,
+            precheck_previous: None,
+            consecutive_reduced: 0,
+            first_after_start: true,
+            cycle_precheck: None,
+            cycle_escalation: None,
+            cycle_seen: None,
+            interval,
             risk,
             approval: None,
             execution: None,
@@ -493,16 +580,120 @@ impl CycleRunner {
         self.approval_expiry
     }
 
+    /// Settle the runner with what the start decided about spend and record the cap and prices in
+    /// force before the first cycle (feature 012, FR-025, FR-027).
+    #[must_use]
+    pub fn with_spend_start(mut self, plan: &spend::StartPlan) -> Self {
+        self.spend_cap = plan.cap.clone();
+        self.spend_enforcement = plan.enforcement.clone();
+        if self.team.is_none() {
+            // The placeholder cycles of feature 003 (tests only) write format 1 records, which may
+            // not follow a format 9 entry; with no agents there is no spend to report.
+            return self;
+        }
+        self.append_spend_event(
+            SpendEventKind::SettingsAtStart,
+            spend::settings_at_start_figures(plan),
+            "settings in force at start",
+        );
+        self
+    }
+
+    /// Append one `ai_spend_event`. A failed write is logged: the event reports a change that is
+    /// already in force, and the usage records the figures come from are written separately.
+    fn append_spend_event(&self, event: SpendEventKind, figures: Map<String, Value>, detail: &str) {
+        let entry =
+            AiSpendEventEntry::new(self.instance_id, self.clock.now(), event, figures, detail);
+        if let Err(error) = self.trail().append_ai_spend_event(&entry) {
+            tracing::warn!(%error, ?event, "cannot append the AI spend event; the spend figures are unaffected, but this event is missing from the trail: check free disk space and the records folder permissions");
+        }
+    }
+
+    /// Append the `ai_spend_skip` entry of a cycle the daily cap skipped. A failed write is
+    /// logged: the cycle's own Decision Record states the skip as well.
+    fn append_spend_skip(&self, cycle_id: uuid::Uuid) {
+        let entry = AiSpendSkipEntry::new(
+            self.instance_id,
+            self.clock.now(),
+            cycle_id.to_string(),
+            "daily AI spend cap reached",
+        );
+        if let Err(error) = self.trail().append_ai_spend_skip(&entry) {
+            tracing::warn!(%error, "cannot append the AI spend skip; the cycle was still skipped, but the skip is missing from the trail: check free disk space and the records folder permissions");
+        }
+    }
+
+    /// Take the spend settings of this cycle's snapshot: a cap the Operator set, and the
+    /// enforcement the prices now give. When prices make every tier in use priced and no cap is in
+    /// force, the proposal from the interval is put in force (data-model.md §7).
+    fn apply_spend_settings(&mut self, snapshot: &SettingsInForce) {
+        if let Some(cap) = &snapshot.daily_spend_cap {
+            self.spend_cap = Some(spend::CapInForce {
+                value: cap.value,
+                source: cap.source.label(),
+            });
+        }
+        let mut tiers: Vec<_> = self.tiers.values().copied().collect();
+        tiers.sort();
+        tiers.dedup();
+        let enforcement = spend::enforcement(&self.prices, &tiers);
+        if enforcement == self.spend_enforcement {
+            return;
+        }
+        let label = spend::enforcement_label(&self.prices, tiers.iter().copied());
+        let mut figures = Map::new();
+        figures.insert("enforcement".to_owned(), Value::from(label));
+        self.append_spend_event(
+            SpendEventKind::EnforcementChanged,
+            figures,
+            &format!("enforcement is now {label}"),
+        );
+        let full = enforcement == spend::Enforcement::Full;
+        self.spend_enforcement = enforcement;
+        if full && self.spend_cap.is_none() {
+            let samples = spend::estimate::samples_from_trail(self.trail().path());
+            let estimate = spend::estimate::estimate(
+                &self.prices,
+                &tiers,
+                self.interval,
+                self.capital,
+                &samples,
+            );
+            if let Some(estimate) = estimate {
+                self.spend_cap = Some(spend::CapInForce {
+                    value: estimate.proposal,
+                    source: spend::CAP_SOURCE_PROPOSED.to_owned(),
+                });
+                let mut figures = Map::new();
+                figures.insert("cap".to_owned(), Value::from(estimate.proposal.to_string()));
+                figures.insert(
+                    "cap_source".to_owned(),
+                    Value::from(spend::CAP_SOURCE_PROPOSED),
+                );
+                self.append_spend_event(
+                    SpendEventKind::ProposedCapInForce,
+                    figures,
+                    "daily cap proposed from the interval is now in force",
+                );
+            }
+        }
+    }
+
     fn take_settings(&mut self, snapshot: &SettingsInForce) {
         self.policy_limits = snapshot.policy_limits();
         self.approval_expiry = expiry_minutes(snapshot.limit(LimitKey::ApprovalExpiry));
         self.placement_window = window_seconds(snapshot.limit(LimitKey::PlacementWindow));
         self.strategy = snapshot.strategy.value;
+        self.prices = PriceTable::from_snapshot(snapshot);
+        if let Some(team) = &self.team {
+            team.gateway.set_prices(self.prices);
+        }
         self.tiers = snapshot
             .tiers
             .iter()
             .map(|(role, tier)| (*role, tier.value))
             .collect();
+        self.apply_spend_settings(snapshot);
         // The record's `config` map shows the fifteen settings of the page as the cycle ran them.
         for key in SettingKey::all() {
             let source = serde_json::to_value(snapshot.source(key)).unwrap_or(Value::Null);
@@ -524,6 +715,20 @@ impl CycleRunner {
 
     pub fn policy_limits(&self) -> &PolicyLimits {
         &self.policy_limits
+    }
+
+    /// Whether entry invocations are blocked because a usage record could not be written
+    /// (feature 012, FR-028).
+    pub fn entry_invocations_blocked(&self) -> bool {
+        self.ledger.entry_invocations_blocked
+    }
+
+    /// Start with entry invocations blocked, as after a usage record that could not be written.
+    /// Tests only: nothing in the CLI can reach it.
+    #[must_use]
+    pub fn with_blocked_entry_invocations(mut self) -> Self {
+        self.ledger.entry_invocations_blocked = true;
+        self
     }
 
     /// The Instance's risk state as the runner holds it.
@@ -801,27 +1006,49 @@ impl CycleRunner {
         let cycle_time = self.cycle_time(close_time);
         // Risk is assessed at every close, before the outcome is evaluated. A halted Instance
         // with no position has nothing to manage: no cycle runs and no decision is written.
+        let cap_halt_was_active = self.cap_halt_active();
         self.assess_risk(
             cycle_time,
             policy_inputs::last_close(&close, close.view.interval),
         )?;
+        self.assess_spend_cap(cycle_time, cap_halt_was_active)?;
+        let tripped = self.assess_spend_30_day(cycle_time)?;
         let halted = self.risk.is_halted();
         // A halt cancels the request that waits: nothing may be approved into a halted Instance.
-        if (halted || self.halted)
+        if (halted || self.halted || tripped)
             && let Some((desk, _)) = &self.approval_desk
         {
             let _ = desk.cancel_for_halt().await;
         }
         let position_open = self.position_open().await;
-        if halted && !position_open {
+        // The daily cap (or a usage record that could not be written) is its own reason: with a
+        // position the cycle runs the minimum set, without one it is skipped at zero cost
+        // (feature 012, FR-013, FR-028).
+        let spend_guard = self.spend_guard(self.clock.now().max(cycle_time));
+        let capped = self.team.is_some() && spend_guard.entries_refused(Decimal::ZERO);
+        let other_halted = self
+            .risk
+            .active_halts
+            .iter()
+            .any(|halt| halt.rule != HaltRule::AiSpendDailyCap);
+        let thirty_day_halted = self.thirty_day_halt_active();
+        let capped_skip = capped && !position_open && !other_halted;
+        if halted && !position_open && !capped_skip {
             return Ok(Handled::Ignored);
         }
+        self.cycle_spend_mode = SpendCycleMode::Full;
+        self.cycle_dropped = None;
+        self.cycle_precheck = None;
+        self.cycle_escalation = None;
+        self.cycle_seen = None;
         // An event cycle, and any cycle while Halted with a position, only manages the position;
         // an entry in one is discarded and recorded (FR-023, FR-026).
         let barred = if event.is_some() {
             Some(NoActionReason::EntryNotPermittedInEventCycle)
         } else if halted {
             Some(NoActionReason::EntryNotPermittedWhileHalted)
+        } else if capped {
+            Some(NoActionReason::DailySpendCapReached)
         } else {
             None
         };
@@ -862,6 +1089,18 @@ impl CycleRunner {
                 reason: Reason::Skipped(SkipReason::CandleCloseLearnedLate),
                 detail: SKIP_CANDLE_CLOSE_LEARNED_LATE.to_owned(),
             })
+        } else if capped_skip {
+            record.outcome = Outcome::Skipped;
+            record.skip_reason = Some(SkipReason::AiSpendCapSkipped);
+            self.cycle_spend_mode = SpendCycleMode::SkippedBySpendCap;
+            self.append_spend_skip(cycle_uuid);
+            Some(OutcomeReason {
+                reason: Reason::Skipped(SkipReason::AiSpendCapSkipped),
+                detail: format!(
+                    "daily AI spend cap reached: no agent was invoked and no entry can be made; entries resume at {}, or raise ai.daily_spend_cap in the settings to continue sooner",
+                    format_rfc3339(spend_guard.reset_at())
+                ),
+            })
         } else {
             self.gate(&close)
         };
@@ -870,6 +1109,7 @@ impl CycleRunner {
         } else {
             let (news_status, news_items) =
                 fetch_news(team.news.as_ref(), &close, cycle_time).await;
+            let news_keys = news_item_keys(&news_items);
             let mut agent_snapshot = snapshot::build(
                 &close,
                 &SnapshotInputs {
@@ -895,7 +1135,29 @@ impl CycleRunner {
                 });
             }
             let recent = Value::Array(self.recent.clone());
-            let bounded = protocol::run_bounded_under(
+            // The open position is looked after by the Strategist alone while the daily cap holds
+            // or the 30-day halt is in force (FR-013, FR-016).
+            let minimum_set_only = (capped || thirty_day_halted) && position_open;
+            // Only a scheduled cycle that may decide an entry is a candidate for a reduced one
+            // (FR-019); an event or requested cycle always runs in full.
+            let reduced =
+                if event.is_none() && !self.requested && barred.is_none() && !minimum_set_only {
+                    let running_normally =
+                        !halted && !tripped && !self.halted && !thirty_day_halted;
+                    self.run_precheck(
+                        &close,
+                        &agent_snapshot,
+                        news_status,
+                        &news_keys,
+                        running_normally,
+                    )
+                    .await
+                } else {
+                    false
+                };
+            self.cycle_seen = policy_inputs::last_close(&close, close.view.interval)
+                .map(|evaluated| (evaluated, news_keys));
+            let bounded = protocol::run_bounded_spend(
                 &team.gateway,
                 self.clock.as_ref(),
                 &agent_snapshot,
@@ -903,6 +1165,9 @@ impl CycleRunner {
                 &recent,
                 self.strategy,
                 &self.tiers,
+                spend_guard.clone(),
+                minimum_set_only,
+                reduced,
             );
             // A kill during the cycle abandons it: the request in flight is dropped (feature 010).
             let result = match self.kill.clone() {
@@ -933,6 +1198,16 @@ impl CycleRunner {
             record.disagreement = result.disagreement;
             record.proposals = result.proposals;
             record.position_action = result.position_action;
+            self.cycle_spend_mode = if minimum_set_only {
+                SpendCycleMode::MinimumSet
+            } else {
+                result.cycle_mode
+            };
+            self.cycle_escalation = result.ledger.escalation.clone();
+            self.cycle_dropped = result.dropped_proposal.map(|index| DroppedProposal {
+                reason: "daily AI spend cap reached".to_owned(),
+                proposal_ref: format!("proposals/{index}"),
+            });
             record.verdicts = result.verdicts;
             record.discrepancies = result.discrepancies;
             record.reports = result.ledger.reports;
@@ -976,6 +1251,14 @@ impl CycleRunner {
             .filter(|e| e.verdict == Verdict::Approved && awaiting.is_none())
             .map(|e| e.action.clone());
         let handled = self.write_v3(record, evaluation, discard, mode, started, awaiting)?;
+        // The cycle's own spend may have brought the day to the cap: pause entries now, not at
+        // the next close (feature 012, FR-011).
+        self.assess_spend_cap(self.clock.now().max(cycle_time), self.cap_halt_active())?;
+        if self.assess_spend_30_day(self.clock.now().max(cycle_time))?
+            && let Some((desk, _)) = &self.approval_desk
+        {
+            let _ = desk.cancel_for_halt().await;
+        }
         if let (Some(request_id), Handled::Recorded { appended, .. }) = (awaiting, &handled)
             && let Some((desk, _)) = &self.approval_desk
         {
@@ -1228,6 +1511,204 @@ impl CycleRunner {
         Ok(())
     }
 
+    /// The daily-cap guard at `now` over what the ledger holds (feature 012, FR-011).
+    fn spend_guard(&self, now: OffsetDateTime) -> spend::guard::SpendGuard {
+        spend::guard::SpendGuard::new(
+            self.spend_cap.as_ref(),
+            &self.spend_enforcement,
+            &self.ledger,
+            now,
+        )
+    }
+
+    /// Whether the daily-cap halt is active in the risk state the runner holds.
+    fn cap_halt_active(&self) -> bool {
+        self.risk
+            .active_halts
+            .iter()
+            .any(|halt| halt.rule == HaltRule::AiSpendDailyCap)
+    }
+
+    /// Trip the `ai-spend-daily-cap` halt when the day's known spend is at or above the cap, and
+    /// clear it when the day rolled over or the cap was raised above the spend. `was_active` is
+    /// whether the halt held before this close was assessed, so a reset the risk assessment made
+    /// itself is still reported (feature 012, FR-011, FR-018).
+    fn assess_spend_cap(
+        &mut self,
+        now: OffsetDateTime,
+        was_active: bool,
+    ) -> Result<(), TrailError> {
+        let day = self.ledger.day(now).known_sum;
+        let cap = self.spend_cap.as_ref().map(|cap| cap.value);
+        let enforced = self.spend_enforcement != spend::Enforcement::NotEnforced;
+        let events =
+            self.with_shared_risk(|risk| risk.assess_ai_spend_daily_cap(now, day, cap, enforced));
+        self.persist_risk();
+        let before = self.state_label;
+        let after = if self.risk.is_halted() || self.halted {
+            HALTED
+        } else {
+            RUNNING
+        };
+        for event in &events {
+            self.append_risk_event(event, before, after, None)?;
+        }
+        self.follow_halts();
+        let active = self.cap_halt_active();
+        let mut figures = Map::new();
+        figures.insert("day".to_owned(), Value::from(day.normalize().to_string()));
+        if let Some(cap) = cap {
+            figures.insert("cap".to_owned(), Value::from(cap.normalize().to_string()));
+        }
+        figures.insert(
+            "allocation".to_owned(),
+            Value::from(self.capital.normalize().to_string()),
+        );
+        if active && !was_active {
+            self.append_spend_event(
+                SpendEventKind::DailyCapReached,
+                figures,
+                "the daily AI spend cap is reached: entries are paused until 00:00 UTC; raise ai.daily_spend_cap in the settings to continue sooner",
+            );
+        } else if !active && was_active {
+            self.append_spend_event(
+                SpendEventKind::DailyCapReset,
+                figures,
+                "the daily AI spend cap no longer holds: entries are allowed again",
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the 30-day AI spend halt is active in the risk state the runner holds.
+    fn thirty_day_halt_active(&self) -> bool {
+        self.risk
+            .active_halts
+            .iter()
+            .any(|halt| halt.rule == HaltRule::AiSpend30Day)
+    }
+
+    /// The rolling 30-day figures of a spend event, as the ledger holds them at `now`.
+    fn thirty_day_figures(&self, now: OffsetDateTime) -> Map<String, Value> {
+        let rolling = self.ledger.rolling_30d(now).known_sum;
+        let mut figures = Map::new();
+        figures.insert(
+            "rolling_30d".to_owned(),
+            Value::from(rolling.normalize().to_string()),
+        );
+        figures.insert(
+            "pct".to_owned(),
+            Value::from(spend::percent_of(rolling, self.capital)),
+        );
+        figures.insert(
+            "allocation".to_owned(),
+            Value::from(self.capital.normalize().to_string()),
+        );
+        figures
+    }
+
+    /// Assess the rolling 30-day AI spend against the allocation: raise or clear the warning, and
+    /// trip the latched `ai-spend-30-day` halt on a strict crossing of the limit while armed.
+    /// Evaluated at every candle close and after every usage record (feature 012, FR-015,
+    /// FR-016). Returns whether the halt tripped now, so the caller cancels the Approval Request.
+    fn assess_spend_30_day(&mut self, now: OffsetDateTime) -> Result<bool, TrailError> {
+        let spend = self.ledger.rolling_30d(now).known_sum;
+        let capital = self.capital;
+        let assessment = self.with_shared_risk(|risk| {
+            risk.assess_ai_spend_30_day(now, spend, capital, SPEND_THRESHOLDS)
+        });
+        if assessment.warning.is_none() && assessment.events.is_empty() {
+            return Ok(false);
+        }
+        self.persist_risk();
+        let before = self.state_label;
+        let after = if self.risk.is_halted() || self.halted {
+            HALTED
+        } else {
+            RUNNING
+        };
+        for event in &assessment.events {
+            self.append_risk_event(event, before, after, None)?;
+        }
+        self.follow_halts();
+        let mut figures = self.thirty_day_figures(now);
+        match assessment.warning {
+            Some(true) => self.append_spend_event(
+                SpendEventKind::WarningRaised,
+                figures.clone(),
+                "AI spend of the last 30 days is above 2 % of the allocation",
+            ),
+            Some(false) => self.append_spend_event(
+                SpendEventKind::WarningCleared,
+                figures.clone(),
+                "AI spend of the last 30 days is back at or below 2 % of the allocation",
+            ),
+            None => {}
+        }
+        if assessment.tripped {
+            figures.insert(
+                "rule".to_owned(),
+                Value::from(HaltRule::AiSpend30Day.as_str()),
+            );
+            figures.insert(
+                "threshold_pct".to_owned(),
+                Value::from(spend::HALT_PCT.to_string()),
+            );
+            self.append_spend_event(
+                SpendEventKind::HaltTripped,
+                figures,
+                "AI spend of the last 30 days is above 5 % of the allocation: entries are halted; review the costs page, then resume the AI spend halt",
+            );
+        }
+        Ok(assessment.tripped)
+    }
+
+    /// Apply the Operator's acknowledged resume after the 30-day AI spend halt: the Operator
+    /// Action is already recorded; this clears only that halt, appends the risk event and the
+    /// `halt_resumed` spend event, and goes back to Running when no other halt is left.
+    pub fn resume_ai_spend(&mut self) -> Result<(), TrailError> {
+        if self.halted {
+            return Ok(());
+        }
+        self.first_after_start = true;
+        let now = self.clock.now();
+        let spend = self.ledger.rolling_30d(now).known_sum;
+        let capital = self.capital;
+        let before = self.state_label;
+        match self
+            .with_shared_risk(|risk| risk.resume_ai_spend(now, spend, capital, SPEND_THRESHOLDS))
+        {
+            Ok(event) => {
+                self.persist_risk();
+                let after = if self.risk.is_halted() {
+                    HALTED
+                } else {
+                    RUNNING
+                };
+                self.append_risk_event(&event, before, after, None)?;
+                let mut figures = self.thirty_day_figures(now);
+                figures.insert(
+                    "rule".to_owned(),
+                    Value::from(HaltRule::AiSpend30Day.as_str()),
+                );
+                figures.insert(
+                    "armed".to_owned(),
+                    Value::from(self.risk.ai_spend_30d_armed),
+                );
+                self.append_spend_event(
+                    SpendEventKind::HaltResumed,
+                    figures,
+                    "the Operator resumed after the 30-day AI spend halt",
+                );
+                self.follow_halts();
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the 30-day AI spend resume found no halt to clear; nothing was changed and no action is needed");
+            }
+        }
+        Ok(())
+    }
+
     /// Move the Instance to Halted on the first policy halt and back to Running when none is left
     /// (never while the audit trail itself is halted).
     fn follow_halts(&mut self) {
@@ -1239,14 +1720,21 @@ impl CycleRunner {
                     .risk
                     .active_halts
                     .iter()
-                    .map(|h| {
-                        format!(
+                    .map(|h| match h.rule {
+                        HaltRule::AiSpendDailyCap => format!(
+                            "{} spent {} of the daily cap {}; resumes: {}",
+                            h.rule.as_str(),
+                            h.measured,
+                            h.limit,
+                            h.resume.text()
+                        ),
+                        _ => format!(
                             "{} measured {} %, limit {} %; resumes: {}",
                             h.rule.as_str(),
                             h.measured,
                             h.limit,
                             h.resume.text()
-                        )
+                        ),
                     })
                     .collect::<Vec<_>>()
                     .join("; ");
@@ -1336,6 +1824,7 @@ impl CycleRunner {
         if self.halted {
             return Ok(());
         }
+        self.first_after_start = true;
         let now = self.clock.now();
         self.assess_risk(now, None)?;
         let before = self.state_label;
@@ -1357,6 +1846,7 @@ impl CycleRunner {
             }
             Err(error) => {
                 let reason = match error {
+                    ResumeError::NoAiSpendHalt => "the resume was refused: no 30-day AI spend halt is active, so nothing was changed and no action is needed".to_owned(),
                     ResumeError::NoDrawdownHalt => "the resume was refused: no drawdown halt is active; a daily-loss halt ends at the daily reset and the audit-write halt is never cleared by resume".to_owned(),
                     ResumeError::KeepPeakBeyondLimit { .. } => format!(
                         "the resume was refused: {error}; reset the peak to current equity, or wait for equity to recover"
@@ -1521,6 +2011,10 @@ impl CycleRunner {
             discard,
         )
         .with_strategy(self.cycle_choice);
+        if let Some(block) = self.spend_block(&stored.base.base) {
+            stored = stored.with_ai_spend(block);
+        }
+        self.remember_cycle(&stored.base.base);
         if let Some(request_id) = awaiting {
             stored = stored.awaiting_approval(request_id);
         }
@@ -1555,10 +2049,143 @@ impl CycleRunner {
                 })
             }
             Err(error) => {
+                if !stored.base.base.usage.is_empty() {
+                    self.usage_unwritable(&error);
+                }
                 self.halted = true;
                 Err(error)
             }
         }
+    }
+
+    /// A usage record could not be written: no further agent invocation may be made for an entry
+    /// (the flag outlives this cycle), and the Operator is told what happened, what the system
+    /// did, and what to do (feature 012, FR-028).
+    fn usage_unwritable(&mut self, error: &TrailError) {
+        self.ledger.entry_invocations_blocked = true;
+        let mut figures = Map::new();
+        figures.insert("error".to_owned(), Value::from(error.to_string()));
+        self.append_spend_event(
+            SpendEventKind::UsageUnwritable,
+            figures,
+            USAGE_UNWRITABLE_MESSAGE,
+        );
+        self.dispatched(|| tracing::error!("{USAGE_UNWRITABLE_MESSAGE}"));
+    }
+
+    /// Run the pre-check for the cycle now starting and keep what it found for the record;
+    /// whether the cycle may run reduced (feature 012, FR-019).
+    async fn run_precheck(
+        &mut self,
+        close: &CandleClose,
+        snapshot: &AgentSnapshot,
+        news: NewsStatus,
+        news_keys: &BTreeSet<String>,
+        running_normally: bool,
+    ) -> bool {
+        let (position_open, pending_order) = match &self.execution {
+            Some(execution) => {
+                let held = execution.snapshot().await;
+                (held.position.is_some(), held.pending_entry)
+            }
+            None => (self.risk.position.is_some(), self.risk.pending_entry),
+        };
+        let candles = close
+            .candles
+            .get(&close.view.interval)
+            .map(|series| precheck::bars(&series.candles))
+            .unwrap_or_default();
+        let result = precheck::evaluate(&precheck::Inputs {
+            bars: &candles,
+            previous: self.precheck_previous.as_ref(),
+            news,
+            news_keys,
+            position_open: position_open || snapshot.position_open(),
+            pending_order,
+            running_normally,
+            first_after_start: self.first_after_start,
+            consecutive_reduced: self.consecutive_reduced,
+        });
+        let reduces = result.reduces();
+        self.cycle_precheck = Some(result.into_record());
+        reduces
+    }
+
+    /// Keep what the next pre-check compares against: how this cycle ended, the close it
+    /// evaluated and the news it was shown (feature 012, FR-019).
+    fn remember_cycle(&mut self, record: &DecisionRecordV2) {
+        self.consecutive_reduced = if self.cycle_spend_mode == SpendCycleMode::Reduced {
+            self.consecutive_reduced.saturating_add(1)
+        } else {
+            0
+        };
+        if self.cycle_precheck.is_some() {
+            self.first_after_start = false;
+        }
+        let seen = self.cycle_seen.take();
+        self.precheck_previous =
+            seen.filter(|_| record.agents_ran)
+                .map(|(close, news)| PreviousCycle {
+                    cycle: record.record_id.as_uuid().to_string(),
+                    evaluated_close: close,
+                    quiet: record.outcome == Outcome::NoAction
+                        && matches!(
+                            self.cycle_spend_mode,
+                            SpendCycleMode::Full
+                                | SpendCycleMode::Reduced
+                                | SpendCycleMode::ReducedEscalated
+                        ),
+                    news,
+                });
+    }
+
+    /// Count the cycle's usage into the spend ledger and state the figures as the cycle ran: its
+    /// own cost, the UTC day and the rolling 30 days (feature 012, FR-001, FR-002). `None` for a
+    /// cycle in which no agent ran: it spent nothing.
+    fn spend_block(&mut self, record: &DecisionRecordV2) -> Option<AiSpend> {
+        let skipped = self.cycle_spend_mode == SpendCycleMode::SkippedBySpendCap;
+        if !record.agents_ran && !skipped {
+            return None;
+        }
+        let cycle_id = *record.record_id.as_uuid();
+        for usage in &record.usage {
+            self.ledger
+                .append(SpendEntry::from_usage(usage, cycle_id, None));
+        }
+        let now = record.written_at;
+        let cycle = self.ledger.cycle(cycle_id, now);
+        let rolling = self.ledger.rolling_30d(now);
+        let ran: Vec<AgentRole> = AgentRole::ALL
+            .into_iter()
+            .filter(|role| record.usage.iter().any(|u| u.role == *role))
+            .collect();
+        let names = |roles: &mut dyn Iterator<Item = &AgentRole>| {
+            roles.map(|r| r.as_str().to_owned()).collect::<Vec<_>>()
+        };
+        Some(AiSpend {
+            cycle_cost: cycle.known_sum.normalize().to_string(),
+            cycle_unknown: cycle.unknown,
+            invocations: u64::from(record.invocations),
+            cycle_mode: self.cycle_spend_mode,
+            day: spend::stored_figure(self.ledger.day(now)),
+            cap: self
+                .spend_cap
+                .as_ref()
+                .map(|cap| cap.value.normalize().to_string()),
+            rolling_30d: spend::stored_figure(rolling),
+            rolling_30d_pct: spend::percent_of(rolling.known_sum, self.capital),
+            enforcement: spend::enforcement_label(
+                &self.prices,
+                ran.iter()
+                    .map(|r| self.tiers.get(r).copied().unwrap_or(r.default_tier())),
+            )
+            .to_owned(),
+            precheck: self.cycle_precheck.clone(),
+            escalation_reason: self.cycle_escalation.clone(),
+            dropped_proposal: self.cycle_dropped.clone(),
+            agents_run: names(&mut ran.iter()),
+            agents_not_run: names(&mut AgentRole::ALL.iter().filter(|r| !ran.contains(r))),
+        })
     }
 
     /// Why no agent may run on this close, if so (FR-005).
@@ -1840,6 +2467,17 @@ fn announcement_control_attempts(snapshot: &serde_json::Value) -> Vec<String> {
 
 /// What the news source says, as snapshot inputs. A failure is logged without any announcement
 /// text and leaves the snapshot saying `unavailable`.
+/// One key per news item the agents are shown: when it was published and what it says.
+fn news_item_keys(items: &[Value]) -> BTreeSet<String> {
+    items
+        .iter()
+        .map(|item| {
+            let text = |name: &str| item.get(name).and_then(Value::as_str).unwrap_or_default();
+            format!("{}|{}", text("published_at"), text("headline"))
+        })
+        .collect()
+}
+
 async fn fetch_news(
     source: &dyn NewsSource,
     close: &CandleClose,
@@ -1854,10 +2492,18 @@ async fn fetch_news(
     snapshot::news_inputs(answer, pair.base(), pair.quote(), now)
 }
 
+/// The 30-day AI spend thresholds, from the one place they are defined (feature 012, FR-015).
+const SPEND_THRESHOLDS: crate::policy::risk_state::SpendThresholds =
+    crate::policy::risk_state::SpendThresholds {
+        warn_pct: spend::WARN_PCT,
+        halt_pct: spend::HALT_PCT,
+    };
+
 /// The task that feeds closes to a runner until the channel closes or the runner halts.
 pub struct CycleTask {
     handle: JoinHandle<CycleRunner>,
     resumes: mpsc::UnboundedSender<PeakChoice>,
+    spend_resumes: mpsc::UnboundedSender<()>,
     requests: mpsc::UnboundedSender<()>,
 }
 
@@ -1883,6 +2529,7 @@ impl CycleTask {
         on_halt: impl FnOnce(&TrailError) + Send + 'static,
     ) -> Self {
         let (resumes, mut resume_requests) = mpsc::unbounded_channel::<PeakChoice>();
+        let (spend_resumes, mut spend_resume_requests) = mpsc::unbounded_channel::<()>();
         let (requests, mut cycle_requests) = mpsc::unbounded_channel::<()>();
         let mut on_halt = Some(on_halt);
         let dispatch = runner
@@ -1898,6 +2545,16 @@ impl CycleTask {
                         biased;
                         Some(choice) = resume_requests.recv() => {
                             if let Err(error) = runner.resume(choice) {
+                                tracing::error!(%error, "cannot write the risk event; the cycle runner stopped");
+                                if let Some(on_halt) = on_halt.take() {
+                                    on_halt(&error);
+                                }
+                                break 'closes;
+                            }
+                            continue 'closes;
+                        }
+                        Some(()) = spend_resume_requests.recv() => {
+                            if let Err(error) = runner.resume_ai_spend() {
                                 tracing::error!(%error, "cannot write the risk event; the cycle runner stopped");
                                 if let Some(on_halt) = on_halt.take() {
                                     on_halt(&error);
@@ -1961,8 +2618,14 @@ impl CycleTask {
         Self {
             handle,
             resumes,
+            spend_resumes,
             requests,
         }
+    }
+
+    /// A sender for Operator resumes after the 30-day AI spend halt (feature 012).
+    pub fn spend_resume_sender(&self) -> mpsc::UnboundedSender<()> {
+        self.spend_resumes.clone()
     }
 
     /// A sender for Operator resumes, for the control desk (feature 010).

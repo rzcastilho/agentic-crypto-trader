@@ -28,6 +28,12 @@ fn write_account(home: &Home, text: &str) -> PathBuf {
     let dir = home.path().join("config");
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
+    // An Anthropic start needs every tier priced (012): add prices unless the test sets them.
+    let text = if text.contains("ai.price") || text.contains("claude_code") {
+        text.to_owned()
+    } else {
+        format!("{text}\n{}", common::DEFAULT_PRICES)
+    };
     fs::write(&path, text).unwrap();
     path
 }
@@ -78,8 +84,16 @@ fn built_in_defaults_are_listed_with_source_default() {
     let home = Home::new();
     let s = home.start(&["BTC/USDT", "1h"]);
     let status = status_json(&home, &s.id);
-    for key in AI_KEYS {
+    // The test home prices both tiers in the account file (an Anthropic start needs it).
+    for key in &AI_KEYS[..7] {
         assert_eq!(setting(&status, key)["source"]["kind"], "default", "{key}");
+    }
+    for key in &AI_KEYS[7..] {
+        assert_eq!(
+            setting(&status, key)["source"]["kind"],
+            "account_config",
+            "{key}"
+        );
     }
     let value = |key: &str| setting(&status, key)["value"].as_str().unwrap().to_owned();
     assert_eq!(value("ai.provider"), "anthropic");
@@ -93,7 +107,13 @@ fn built_in_defaults_are_listed_with_source_default() {
 
 #[test]
 fn absent_prices_are_unknown_not_zero() {
-    let home = Home::new();
+    // Only Claude Code starts without prices: an Anthropic start is refused (012, FR-004).
+    let fake = common::fake_claude::FakeClaude::new();
+    let home = Home::new().with_ai_key(None).with_env(
+        "ACTRADER_CLAUDE_CODE_PATH",
+        &fake.path().display().to_string(),
+    );
+    write_account(&home, "[ai]\nprovider = \"claude_code\"\n");
     let s = home.start(&["BTC/USDT", "1h"]);
     let status = status_json(&home, &s.id);
     for key in &AI_KEYS[7..] {
@@ -107,7 +127,8 @@ fn each_layer_overrides_the_previous_and_shows_its_source() {
     let account = write_account(
         &home,
         "[ai]\nprovider = \"anthropic\"\n[ai.model]\nstandard = \"account-model\"\nadvanced = \"account-advanced\"\n\
-         [ai.tier]\nstrategist = \"standard\"\n[ai.price.standard]\ninput_per_mtok = \"3\"\noutput_per_mtok = \"15.5\"\n",
+         [ai.tier]\nstrategist = \"standard\"\n[ai.price.standard]\ninput_per_mtok = \"3\"\noutput_per_mtok = \"15.5\"\n\
+         [ai.price.advanced]\ninput_per_mtok = \"5\"\noutput_per_mtok = \"25\"\n",
     );
     let profile = write_profile(
         &home,

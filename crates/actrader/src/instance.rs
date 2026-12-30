@@ -727,6 +727,8 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 Some(team) => runner.with_agents(team.clone()),
                 None => runner,
             };
+            // The cap and prices in force are recorded before the first cycle (012 FR-025).
+            let runner = runner.with_spend_start(&crate::spend::StartPlan::build(config, &[]));
             let halting = Arc::clone(&owned);
             let halting_log = oplog.clone();
             let (cycle_out, mut cycle_in) = tokio::sync::mpsc::unbounded_channel::<CycleTrigger>();
@@ -815,6 +817,8 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 base_asset: config.pair.value.base().to_owned(),
                 quote_asset: config.pair.value.quote().to_owned(),
                 resumes: std::sync::OnceLock::new(),
+                ai_spend_resumes: std::sync::OnceLock::new(),
+                trail_path: deps.paths.trail_file(&owned.snapshot().id),
                 cycle_gate,
                 cycle_requests: std::sync::OnceLock::new(),
                 profiles_dir: deps.paths.profiles_dir(),
@@ -856,6 +860,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                             fold,
                             settings: Arc::clone(&settings_in_force),
                             interval,
+                            allocation: config.allocation.value.get(),
                         },
                         control_inbox,
                     );
@@ -864,6 +869,21 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                         handle.clone(),
                         desk_handle.clone(),
                     );
+                    let view_env = Arc::clone(&control_env);
+                    live_text_routes.set_ai_spend_resume(Arc::new(move || {
+                        view_env.ai_spend_halt_facts().map(|facts| {
+                            dashboard::control::AiSpendResumeView {
+                                text: crate::control::consequence::resume_ai_spend_text(
+                                    &facts,
+                                    &view_env.quote_asset,
+                                ),
+                                rolling_30d: facts.rolling_30d,
+                                pct: facts.pct,
+                                allocation: facts.allocation,
+                                above: facts.above,
+                            }
+                        })
+                    }));
                     live_text_routes.set_live_text(Arc::new(move |action| {
                         let (env, handle, approvals) =
                             (Arc::clone(&env), handle.clone(), approvals.clone());
@@ -899,6 +919,17 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                                 ControlAction::RequestCycle => {
                                     confirm::request_cycle_text(&figures)
                                 }
+                                ControlAction::ResumeAiSpend { .. } => {
+                                    match env.ai_spend_halt_facts() {
+                                        Some(facts) => {
+                                            crate::control::consequence::resume_ai_spend_text(
+                                                &facts,
+                                                &env.quote_asset,
+                                            )
+                                        }
+                                        None => dashboard::control::describe(&action),
+                                    }
+                                }
                                 other => dashboard::control::describe(&other),
                             }
                         })
@@ -913,6 +944,9 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             ));
             if let Some(cycle) = &cycle {
                 let _ = control_env.resumes.set(cycle.resume_sender());
+                let _ = control_env
+                    .ai_spend_resumes
+                    .set(cycle.spend_resume_sender());
                 let _ = control_env.cycle_requests.set(cycle.request_sender());
             }
             let retention = spawn_retention(market_dir, interval, Arc::clone(&deps.clock), &oplog);
@@ -965,6 +999,10 @@ struct InstanceControlEnv {
     resumes: std::sync::OnceLock<
         tokio::sync::mpsc::UnboundedSender<crate::policy::risk_state::PeakChoice>,
     >,
+    /// Where a resume after the 30-day AI spend halt goes (feature 012): the cycle runner.
+    ai_spend_resumes: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// The Instance's trail, from which the 30-day AI spend is worked out (feature 012).
+    trail_path: std::path::PathBuf,
     /// Whether a decision cycle runs now (a requested cycle is refused while one does).
     cycle_gate: Arc<crate::audit::cycle::CycleGate>,
     /// Where a requested cycle goes: the cycle runner's task. Set once it exists.
@@ -1059,6 +1097,48 @@ impl InstanceControlEnv {
 }
 
 impl InstanceControlEnv {
+    /// The 30-day AI spend halt and the figures a resume is shown and recorded with, from the
+    /// trail's own ledger; `None` while no `ai-spend-30-day` halt is active.
+    fn ai_spend_halt_facts(&self) -> Option<crate::control::validate::AiSpendHaltFacts> {
+        use rust_decimal::Decimal;
+        let (active, allocation) = {
+            let risk = self.risk.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                risk.active_halts
+                    .iter()
+                    .any(|h| h.rule == crate::policy::risk_state::HaltRule::AiSpend30Day),
+                risk.capital.unwrap_or_default(),
+            )
+        };
+        if !active {
+            return None;
+        }
+        let rolling = crate::spend::ledger::SpendLedger::from_trail(&self.trail_path)
+            .map(|ledger| ledger.rolling_30d(self.clock.now()).known_sum)
+            .unwrap_or_default();
+        let pct = if allocation > Decimal::ZERO {
+            (rolling * Decimal::ONE_HUNDRED / allocation).round_dp(4)
+        } else {
+            Decimal::ZERO
+        };
+        Some(crate::control::validate::AiSpendHaltFacts {
+            rolling_30d: rolling,
+            pct,
+            allocation,
+            threshold_pct: crate::spend::HALT_PCT,
+            above: allocation > Decimal::ZERO
+                && crate::policy::risk_state::thirty_day_position(
+                    rolling,
+                    allocation,
+                    crate::policy::risk_state::SpendThresholds {
+                        warn_pct: crate::spend::WARN_PCT,
+                        halt_pct: crate::spend::HALT_PCT,
+                    },
+                )
+                .1,
+        })
+    }
+
     /// The limits in force now: the settings the control desk last published.
     fn limits(&self) -> crate::policy::input::PolicyLimits {
         self.settings.borrow().policy_limits()
@@ -1152,6 +1232,7 @@ impl ControlEnv for InstanceControlEnv {
             drawdown_halt_active: drawdown.is_some(),
             drawdown_measured: drawdown.map_or_default(|h| percent(&h.measured)),
             drawdown_limit: drawdown.map_or_default(|h| percent(&h.limit)),
+            ai_spend_halt: self.ai_spend_halt_facts(),
         }
     }
 
@@ -1239,6 +1320,12 @@ impl ControlEnv for InstanceControlEnv {
             );
         }
         values
+    }
+
+    fn resume_ai_spend(&self) {
+        if let Some(resumes) = self.ai_spend_resumes.get() {
+            let _ = resumes.send(());
+        }
     }
 
     fn resume_drawdown(&self, peak: crate::control::request::PeakFlag) {

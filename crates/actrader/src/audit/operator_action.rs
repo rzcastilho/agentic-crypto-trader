@@ -1,7 +1,8 @@
 //! The `operator_action` trail entry (`kind = "operator_action"`; envelope `v = 1` with body
-//! `v = 1`, or from feature 011 envelope `v = 8` with body `v = 2`): one entry per Operator
-//! control, appended before any order command (feature 010, contracts/trail-entries-v7.md,
-//! data-model.md §5; feature 011, contracts/trail-entries-v8.md).
+//! `v = 1`, from feature 011 envelope `v = 8` with body `v = 2`, from feature 012 envelope `v = 9`
+//! with body `v = 3`): one entry per Operator control, appended before any order command (feature
+//! 010, contracts/trail-entries-v7.md, data-model.md §5; feature 011, contracts/trail-entries-v8.md;
+//! feature 012, contracts/trail-entries-v9.md, data-model.md §12).
 //!
 //! Stored as one flat JSON object. The dashboard session is stored only as the opaque id inside
 //! `origin`, never the session secret. Refused and no-change actions are recorded too.
@@ -20,9 +21,13 @@ use crate::ids::InstanceId;
 use crate::policy::PolicyEvaluation;
 use crate::policy::input::decimal_opt;
 
-/// Newest `OperatorActionEntry.v`: body v2 adds the settings action types, outcomes and the
-/// `settings` field. A body v1 stays valid and is written for the feature 010 controls.
-pub const OPERATOR_ACTION_ENTRY_VERSION: u32 = 2;
+/// Newest `OperatorActionEntry.v`: body v3 adds the AI spend action types and the `ai_spend`
+/// field. Bodies v1 and v2 stay valid and are read unchanged.
+pub const OPERATOR_ACTION_ENTRY_VERSION: u32 = 3;
+
+/// `OperatorActionEntry.v` of the feature 011 settings actions: the settings action types,
+/// outcomes and the `settings` field.
+pub const OPERATOR_ACTION_ENTRY_V2: u32 = 2;
 
 /// `OperatorActionEntry.v` of the feature 010 controls.
 pub const OPERATOR_ACTION_ENTRY_V1: u32 = 1;
@@ -34,9 +39,14 @@ pub const OPERATOR_ACTION_ENVELOPE_VERSION: u32 = 1;
 /// Envelope `v` of a body v2 entry: the record format that introduced it (feature 011).
 pub const OPERATOR_ACTION_ENVELOPE_VERSION_V2: u32 = 8;
 
+/// Envelope `v` of a body v3 entry: the record format that introduced it (feature 012).
+pub const OPERATOR_ACTION_ENVELOPE_VERSION_V3: u32 = 9;
+
 /// The envelope `v` an entry of body version `body_v` is sealed with.
 pub fn envelope_version_for(body_v: u32) -> u32 {
     if body_v >= OPERATOR_ACTION_ENTRY_VERSION {
+        OPERATOR_ACTION_ENVELOPE_VERSION_V3
+    } else if body_v >= OPERATOR_ACTION_ENTRY_V2 {
         OPERATOR_ACTION_ENVELOPE_VERSION_V2
     } else {
         OPERATOR_ACTION_ENVELOPE_VERSION
@@ -141,6 +151,58 @@ impl ActionType {
     }
 }
 
+/// The AI spend part of a body v3 entry (data-model.md §12). The `origin` and
+/// `confirmation_text` of the data model are the entry's own fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AiSpendChange {
+    /// `ai_price_change`: a tier's price changed (`kind` and the values as display text).
+    AiPrice {
+        tier: String,
+        kind: SettingsChangeKind,
+        previous: String,
+        new: String,
+    },
+    /// `ai_daily_cap_change`: the daily cap changed.
+    AiDailyCap {
+        previous: String,
+        new: String,
+        kind: SettingsChangeKind,
+    },
+    /// `resume_ai_spend`: the Operator resumed after a spend halt; every figure is a decimal
+    /// string, `above` is whether the rolling spend was still above the threshold.
+    Resume {
+        acknowledged: bool,
+        shown_text: String,
+        rolling_30d: String,
+        pct: String,
+        threshold: String,
+        allocation: String,
+        above: bool,
+    },
+}
+
+impl ActionType {
+    /// Whether the action exists only from body v3.
+    pub fn is_ai_spend_action(self) -> bool {
+        matches!(
+            self,
+            ActionType::AiPriceChange | ActionType::AiDailyCapChange | ActionType::ResumeAiSpend
+        )
+    }
+}
+
+impl AiSpendChange {
+    /// The action type this body belongs to.
+    pub fn action_type(&self) -> ActionType {
+        match self {
+            Self::AiPrice { .. } => ActionType::AiPriceChange,
+            Self::AiDailyCap { .. } => ActionType::AiDailyCapChange,
+            Self::Resume { .. } => ActionType::ResumeAiSpend,
+        }
+    }
+}
+
 /// One `operator_action` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +230,9 @@ pub struct OperatorActionEntry {
     /// Body v2 only: what a settings or profile action changed. Absent on v1 bodies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<SettingsChange>,
+    /// Body v3 only: what an AI spend action changed. Absent on v1 and v2 bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_spend: Option<AiSpendChange>,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
 }
@@ -177,7 +242,7 @@ impl OperatorActionEntry {
     pub fn validate(&self) -> Result<(), RecordError> {
         let fail = |field: &'static str, message: &str| Err(RecordError::new(field, message));
         if !(OPERATOR_ACTION_ENTRY_V1..=OPERATOR_ACTION_ENTRY_VERSION).contains(&self.v) {
-            return fail("v", "must be 1 or 2");
+            return fail("v", "must be 1, 2 or 3");
         }
         if self.at.offset() != UtcOffset::UTC {
             return fail("at", "must be a UTC time");
@@ -190,6 +255,7 @@ impl OperatorActionEntry {
             );
         }
         self.validate_settings()?;
+        self.validate_ai_spend()?;
         if (self.outcome == Outcome::Refused) != self.refusal.is_some() {
             return fail("refusal", "is present exactly when the outcome is refused");
         }
@@ -207,7 +273,7 @@ impl OperatorActionEntry {
         let fail = |field: &'static str, message: &str| Err(RecordError::new(field, message));
         let v2_only = self.action_type.is_settings_action()
             || matches!(self.outcome, Outcome::Pending | Outcome::CancelledPending);
-        if self.v < OPERATOR_ACTION_ENTRY_VERSION {
+        if self.v < OPERATOR_ACTION_ENTRY_V2 {
             if v2_only {
                 return fail("v", "is 2 for a settings action type or outcome");
             }
@@ -237,6 +303,29 @@ impl OperatorActionEntry {
         Ok(())
     }
 
+    /// What exists from body v3 only: the AI spend action types and `ai_spend`.
+    fn validate_ai_spend(&self) -> Result<(), RecordError> {
+        let fail = |field: &'static str, message: &str| Err(RecordError::new(field, message));
+        if self.v < OPERATOR_ACTION_ENTRY_VERSION {
+            if self.action_type.is_ai_spend_action() {
+                return fail("v", "is 3 for an AI spend action type");
+            }
+            if self.ai_spend.is_some() {
+                return fail("ai_spend", "is written only in a body v3 entry");
+            }
+            return Ok(());
+        }
+        match &self.ai_spend {
+            Some(body) if body.action_type() == self.action_type => Ok(()),
+            _ if self.action_type.is_ai_spend_action() => fail(
+                "ai_spend",
+                "is present, and of the action's type, for an AI spend action",
+            ),
+            Some(_) => fail("ai_spend", "is present only for an AI spend action"),
+            None => Ok(()),
+        }
+    }
+
     /// Validate, then serialise to the compact JSON stored in the envelope.
     pub fn to_json(&self) -> Result<String, RecordError> {
         self.validate()?;
@@ -250,5 +339,139 @@ impl OperatorActionEntry {
             .map_err(|e| RecordError::new("operator_action", e.to_string()))?;
         entry.validate()?;
         Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::envelope::{EntryKind, Envelope, GENESIS_PREV};
+    use crate::audit::formats::decode_operator_action;
+    use crate::ids::{IdGenerator, SequenceIdGenerator};
+    use time::macros::datetime;
+
+    fn entry(v: u32, action_type: ActionType, ai: Option<AiSpendChange>) -> OperatorActionEntry {
+        let ids = SequenceIdGenerator::new();
+        let values = ActionValues {
+            state: InstanceState::Running,
+            position_qty: None,
+            stop: None,
+            peak: None,
+            threshold: "unlimited".to_owned(),
+        };
+        OperatorActionEntry {
+            v,
+            record_id: ids.next_id(),
+            instance_id: ids.next_id(),
+            action_id: Uuid::nil(),
+            action_type,
+            origin: Origin::CommandLine,
+            confirmation_text: "confirm".to_owned(),
+            confirmation_given: true,
+            outcome: Outcome::Done,
+            refusal: None,
+            before: values.clone(),
+            after: values,
+            kill: None,
+            decision_ref: None,
+            evaluation: None,
+            settings: None,
+            ai_spend: ai,
+            at: datetime!(2026-12-30 09:00:00 UTC),
+        }
+    }
+
+    fn bodies() -> [(ActionType, AiSpendChange); 3] {
+        [
+            (
+                ActionType::AiPriceChange,
+                AiSpendChange::AiPrice {
+                    tier: "standard".into(),
+                    kind: SettingsChangeKind::Loosen,
+                    previous: "1".into(),
+                    new: "2".into(),
+                },
+            ),
+            (
+                ActionType::AiDailyCapChange,
+                AiSpendChange::AiDailyCap {
+                    previous: "3.00".into(),
+                    new: "2.00".into(),
+                    kind: SettingsChangeKind::Tighten,
+                },
+            ),
+            (
+                ActionType::ResumeAiSpend,
+                AiSpendChange::Resume {
+                    acknowledged: true,
+                    shown_text: "rolling spend is above 5%".into(),
+                    rolling_30d: "52.5".into(),
+                    pct: "5.25".into(),
+                    threshold: "5".into(),
+                    allocation: "1000".into(),
+                    above: true,
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_ai_spend_body_round_trips_in_a_v3_entry_sealed_at_envelope_9() {
+        for (action, body) in bodies() {
+            let entry = entry(3, action, Some(body));
+            let json = entry.to_json().unwrap();
+            assert_eq!(OperatorActionEntry::from_json(&json).unwrap(), entry);
+            let envelope = Envelope::seal(
+                envelope_version_for(entry.v),
+                1,
+                EntryKind::OperatorAction,
+                GENESIS_PREV,
+                json,
+            )
+            .unwrap();
+            assert_eq!(envelope.v, 9);
+            assert_eq!(decode_operator_action(&envelope).unwrap(), entry);
+        }
+    }
+
+    #[test]
+    fn an_ai_spend_action_needs_body_v3_and_its_own_body() {
+        for (action, body) in bodies() {
+            assert!(entry(2, action, Some(body.clone())).to_json().is_err());
+            assert!(entry(3, action, None).to_json().is_err());
+        }
+        let (_, price) = bodies().into_iter().next().unwrap();
+        assert!(
+            entry(3, ActionType::AiDailyCapChange, Some(price.clone()))
+                .to_json()
+                .is_err()
+        );
+        assert!(
+            entry(3, ActionType::RequestCycle, Some(price))
+                .to_json()
+                .is_err()
+        );
+        assert!(entry(3, ActionType::RequestCycle, None).to_json().is_ok());
+    }
+
+    #[test]
+    fn older_actions_read_unchanged_with_no_ai_spend_body() {
+        for (v, envelope_v, action) in [
+            (1, 1, ActionType::RequestCycle),
+            (2, 8, ActionType::RequestCycle),
+        ] {
+            let entry = entry(v, action, None);
+            let json = entry.to_json().unwrap();
+            assert!(!json.contains("ai_spend"), "{json}");
+            let envelope =
+                Envelope::seal(envelope_v, 1, EntryKind::OperatorAction, GENESIS_PREV, json)
+                    .unwrap();
+            let read = decode_operator_action(&envelope).unwrap();
+            assert_eq!(read, entry);
+            assert!(read.ai_spend.is_none());
+        }
+        assert_eq!(envelope_version_for(1), 1);
+        assert_eq!(envelope_version_for(2), 8);
+        assert_eq!(envelope_version_for(3), 9);
     }
 }

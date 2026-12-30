@@ -27,6 +27,7 @@ use super::{App, api_error, glossary, html_reply, parse_body, reply};
 use crate::agents::roles::{AgentRole, ModelTier};
 use crate::agents::strategy_profiles::StrategyProfile;
 use crate::clock::format_rfc3339;
+use crate::config::ai::PriceKind;
 use crate::config::limits::{self, ChangeKind, INSTANCE_KEYS, LimitKey, Unit};
 use crate::config::settings::{SettingKey, SettingValue, SettingsSnapshot};
 use crate::control::desk::settings_view;
@@ -121,6 +122,10 @@ struct Page {
     page: usize,
 }
 
+/// Shown on the price rows only (feature 012, FR-005): amounts are in the quote asset.
+pub const PRICE_CURRENCY_NOTE: &str =
+    "prices in quote asset; convert if your provider bills in another currency";
+
 impl Page {
     fn pages(&self) -> usize {
         self.view.history.len().div_ceil(HISTORY_PAGE).max(1)
@@ -206,6 +211,50 @@ impl Page {
                 "explanation": "The model tier this agent role runs on. Advanced costs more and may reason better; it never changes a limit.",
             }));
         }
+        for tier in ModelTier::ALL {
+            for kind in PriceKind::ALL {
+                let setting = SettingKey::Price(tier, kind);
+                let Some(row) = self.row(setting) else {
+                    continue;
+                };
+                rows.push(json!({
+                    "key": setting.form_key(),
+                    "label": format!("{tier} tier price, {} per million units", kind.key()),
+                    "value": row.value, "default": "unknown", "unit": self.quote,
+                    "source": row.source, "source_label": row.source.label(),
+                    "pending": self.pending(setting),
+                    "currency_note": PRICE_CURRENCY_NOTE,
+                    "explanation": format!(
+                        "What the provider charges per million {} units of the {tier} tier. Without it, requests on this tier have an unknown cost and the daily cap cannot count them. {PRICE_CURRENCY_NOTE}.",
+                        kind.key()
+                    ),
+                }));
+            }
+        }
+        if let Some(row) = self.row(SettingKey::DailySpendCap) {
+            let setting = SettingKey::DailySpendCap;
+            rows.push(json!({
+                "key": setting.form_key(), "label": "daily AI spend cap",
+                "value": row.value, "default": "proposed from the interval",
+                "unit": self.quote,
+                "source": row.source, "source_label": row.source.label(),
+                "pending": self.pending(setting),
+                "explanation": DAILY_CAP_EXPLANATION,
+            }));
+        }
+        // The 30-day thresholds are fixed rules, shown for what they are and never editable
+        // (feature 012, FR-015): read-only, no form.
+        rows.push(json!({
+            "key": "ai.spend_30_day_thresholds",
+            "label": "30-day AI spend thresholds",
+            "value": format!(
+                "warning above {} %, halt above {} % of the allocation",
+                crate::spend::WARN_PCT, crate::spend::HALT_PCT
+            ),
+            "default": "fixed", "source": "fixed", "source_label": "fixed rule",
+            "pending": Value::Null,
+            "explanation": THIRTY_DAY_EXPLANATION,
+        }));
         rows
     }
 
@@ -894,6 +943,17 @@ async fn change_strategy(app: &App, control: &ControlRoutes, body: &Bytes) -> Re
 }
 
 /// What one role does and what a higher tier buys it, for the tier rows of the page.
+/// What the 30-day AI spend thresholds are, for their read-only row on the page.
+const THIRTY_DAY_EXPLANATION: &str = "AI spend over the last 30 days as a share of the allocation. \
+Above the first figure the Instance warns; above the second it stops opening positions until \
+you resume it from the dashboard after reading the spend. Neither can be changed here.";
+
+/// What the daily AI spend cap is, for its row on the page.
+const DAILY_CAP_EXPLANATION: &str = "The most the agents may cost in one UTC day. When the day's \
+known AI spend reaches it, no agent is invoked for an entry until 00:00 UTC; an open position is \
+still looked after by the Strategist alone. Raising it asks for a confirmation that states the \
+most you may then spend per day; lowering it does not. It cannot be above the allocation.";
+
 fn role_note(role: AgentRole) -> &'static str {
     match role {
         AgentRole::MarketAnalyst => {

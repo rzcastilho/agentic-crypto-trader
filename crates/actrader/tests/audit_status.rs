@@ -66,17 +66,14 @@ fn the_audit_section_shows_entries_last_entry_checkpoint_location_and_failures()
 }
 
 #[test]
-fn a_new_instance_has_no_entries_yet() {
+fn a_new_instance_has_only_its_settings_entry_yet() {
     let home = Home::new();
     let started = home.start(&["BTC/USDT", "1h"]);
     let text = human(&home, &started.id);
-    assert!(
-        text.contains("  Entries:      0\n  Last entry:   none\n  Checkpoint:   ok\n"),
-        "{text}"
-    );
+    assert!(text.contains("  Entries:      1\n"), "{text}");
     let audit = audit_json(&home, &started.id);
-    assert_eq!(audit["entries"], 0);
-    assert_eq!(audit["last_entry_at"], Value::Null);
+    assert_eq!(audit["entries"], 1);
+    assert_ne!(audit["last_entry_at"], Value::Null);
 }
 
 #[test]

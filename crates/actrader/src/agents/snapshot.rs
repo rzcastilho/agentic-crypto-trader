@@ -213,7 +213,7 @@ pub fn build(close: &CandleClose, inputs: &SnapshotInputs) -> AgentSnapshot {
 }
 
 /// Over 64 KiB: drop the oldest candles of every series, ten at a time, then the oldest news,
-/// and say what was dropped (FR-010).
+/// and say what was dropped (FR-010). The note that says so counts toward the bound.
 fn truncate(value: &mut Value) {
     let mut candles_dropped: BTreeMap<String, u64> = BTreeMap::new();
     let mut news_dropped = 0_u64;
@@ -243,8 +243,6 @@ fn truncate(value: &mut Value) {
         if !progressed {
             break;
         }
-    }
-    if !candles_dropped.is_empty() || news_dropped > 0 {
         value["truncation"] =
             json!({"candles_dropped": candles_dropped, "news_dropped": news_dropped});
     }
@@ -407,7 +405,7 @@ mod tests {
             "truncation": null,
         });
         truncate(&mut value);
-        assert!(value.to_string().len() <= MAX_SNAPSHOT_BYTES + 200);
+        assert!(value.to_string().len() <= MAX_SNAPSHOT_BYTES);
         assert!(
             value["truncation"]["candles_dropped"]["1h"]
                 .as_u64()

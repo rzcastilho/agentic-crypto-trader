@@ -17,6 +17,12 @@ fn write_account(home: &Home, text: &str) -> PathBuf {
     let dir = config_dir(home);
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
+    // An Anthropic start needs every tier priced (012): add prices unless the test sets them.
+    let text = if text.contains("ai.price") {
+        text.to_owned()
+    } else {
+        format!("{text}\n{}", common::DEFAULT_PRICES)
+    };
     fs::write(&path, text).unwrap();
     path
 }
@@ -175,8 +181,8 @@ fn profile_beats_account_and_command_line_beats_profile() {
     );
     drop(s);
 
-    // And without the account file the default does.
-    fs::remove_file(&account).unwrap();
+    // And without the account's allocation the default does (the account still prices the tiers).
+    fs::write(&account, common::DEFAULT_PRICES).unwrap();
     let s = home.start(&["BTC/USDT", "1h"]);
     let line = row(&s.summary, "allocation");
     assert!(line.contains("1000") && line.ends_with("default"), "{line}");

@@ -472,6 +472,7 @@ fn start_args(tiers: &[&str]) -> StartArgs {
         event_move: None,
         strategy_profile: None,
         tier: tiers.iter().map(|t| (*t).to_owned()).collect(),
+        ai_daily_cap: None,
         profile: None,
     }
 }

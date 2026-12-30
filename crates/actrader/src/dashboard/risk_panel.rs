@@ -12,6 +12,60 @@ use crate::policy::risk_state::{HaltRule, InstanceRiskState};
 use crate::policy::rules::RuleId;
 use crate::policy::{PolicyEvaluation, ResultKind, RuleResult};
 
+/// The pause the daily AI spend cap puts on entries, while it holds (feature 012, FR-018).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpendPause {
+    pub message: String,
+    /// The next 00:00 UTC, when the pause ends by itself.
+    pub resumes_at: String,
+    pub measured: String,
+    pub cap: String,
+    pub what_to_do: String,
+}
+
+/// The spend pause in `state` at `now`: present only while the `ai-spend-daily-cap` halt is
+/// active, so it is gone after the 00:00 UTC reset.
+pub fn spend_pause(state: Option<&InstanceRiskState>, now: OffsetDateTime) -> Option<SpendPause> {
+    let halt = state?
+        .active_halts
+        .iter()
+        .find(|halt| halt.rule == HaltRule::AiSpendDailyCap)?;
+    Some(SpendPause {
+        message: crate::spend::guard::ENTRIES_PAUSED_STATUS.to_owned(),
+        resumes_at: format_rfc3339(crate::spend::guard::next_reset(now)),
+        measured: halt.measured.clone(),
+        cap: halt.limit.clone(),
+        what_to_do: crate::spend::guard::ENTRIES_PAUSED_WHAT_TO_DO.to_owned(),
+    })
+}
+
+/// The warning that the last 30 days of AI spend are above 2 % of the allocation (feature 012,
+/// FR-015, FR-018): shown only while the warning is raised.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpendWarning {
+    pub message: String,
+    pub warning_pct: String,
+    pub halt_pct: String,
+}
+
+/// The 30-day spend warning in `state`: present only while it is raised, gone once the spend is
+/// back at or below the warning share.
+pub fn spend_warning(state: Option<&InstanceRiskState>) -> Option<SpendWarning> {
+    let state = state?;
+    if !state.ai_spend_warning {
+        return None;
+    }
+    let (warning, halt) = (crate::spend::WARN_PCT, crate::spend::HALT_PCT);
+    Some(SpendWarning {
+        message: format!(
+            "AI spend warning: the last 30 days of AI spend are above {warning} % of the allocation. \
+             Above {halt} % the Instance stops entries until you resume it."
+        ),
+        warning_pct: warning.to_string(),
+        halt_pct: halt.to_string(),
+    })
+}
+
 /// Said for a per-action limit before any trade was proposed.
 pub const MEASURED_WHEN_PROPOSED: &str = "measured when a trade is proposed";
 
@@ -577,6 +631,28 @@ mod tests {
         assert!(risk.status_text.contains(MEASURED_WHEN_PROPOSED));
         let rr = list.iter().find(|e| e.key == "min_reward_to_risk").unwrap();
         assert_eq!(rr.limit, "≥ 1.5");
+    }
+
+    #[test]
+    fn the_spend_pause_shows_only_while_the_daily_cap_halt_holds() {
+        use crate::policy::risk_state::{Halt, ResumeCondition};
+        use time::macros::datetime;
+        let now = datetime!(2026-12-20 21:30:00 UTC);
+        let mut state = InstanceRiskState::fresh(Some(Decimal::from(1000)), now);
+        assert_eq!(spend_pause(Some(&state), now), None);
+        state.active_halts.push(Halt {
+            rule: HaltRule::AiSpendDailyCap,
+            measured: "3.02".to_owned(),
+            limit: "3".to_owned(),
+            since: now,
+            resume: ResumeCondition::DailyReset,
+        });
+        let pause = spend_pause(Some(&state), now).expect("a pause");
+        assert!(pause.message.contains("resumes at 00:00 UTC"));
+        assert_eq!(pause.resumes_at, "2026-12-21T00:00:00Z");
+        assert!(pause.what_to_do.contains("raise the daily AI spend cap"));
+        state.active_halts.clear();
+        assert_eq!(spend_pause(Some(&state), now), None);
     }
 
     #[test]

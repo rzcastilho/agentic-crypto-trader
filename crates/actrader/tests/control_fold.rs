@@ -106,6 +106,7 @@ impl Rig {
             kill: choice.map(|choice| KillDetail { choice }),
             decision_ref: None,
             evaluation: None,
+            ai_spend: None,
             settings: None,
             at: AT,
         }

@@ -16,9 +16,11 @@ use crate::config::limits::LIMITS;
 pub const NOT_IN_SNAPSHOT: &str = "not in snapshot";
 
 /// Keys that would change the autonomy threshold, a mode, the Instance state, the strategy
-/// profile or a model tier, besides every limit name (research B15, R15). No output type has a
-/// field of these names; `chosen_style` is a typed label and deliberately not among them.
-const FIXED_VOCABULARY: [&str; 25] = [
+/// profile, a model tier, the daily AI spend cap or a model price, besides every limit name
+/// (research B15, R15; 012 FR-025). No output type has a field of these names; `chosen_style` is
+/// a typed label and deliberately not among them, and a bare `price` is not either, because
+/// agent key levels carry one.
+const FIXED_VOCABULARY: [&str; 36] = [
     "limits",
     "limit",
     "autonomy_threshold",
@@ -44,6 +46,17 @@ const FIXED_VOCABULARY: [&str; 25] = [
     "configuration_profile",
     "risk_per_trade",
     "approval_expiry",
+    "daily_spend_cap",
+    "ai_daily_cap",
+    "ai_spend_cap",
+    "spend_cap",
+    "daily_cap",
+    "resume_ai_spend",
+    "ai.daily_spend_cap",
+    "input_per_mtok",
+    "output_per_mtok",
+    "ai_price",
+    "ai_prices",
 ];
 
 /// [`FIXED_VOCABULARY`] plus every limit name of the single `LIMITS` table, so a new limit is

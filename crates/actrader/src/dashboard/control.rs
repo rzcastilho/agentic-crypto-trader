@@ -53,6 +53,20 @@ pub type TextFn = Arc<dyn Fn(&ControlAction) -> String + Send + Sync>;
 pub type LiveTextFn =
     Arc<dyn Fn(ControlAction) -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
 
+/// What the resume dialog of the 30-day AI spend halt shows now, read from the Instance; `None`
+/// while no `ai-spend-30-day` halt is active (feature 012).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiSpendResumeView {
+    pub text: String,
+    pub rolling_30d: Decimal,
+    pub pct: Decimal,
+    pub allocation: Decimal,
+    pub above: bool,
+}
+
+/// Reads the [`AiSpendResumeView`].
+pub type AiSpendResumeFn = Arc<dyn Fn() -> Option<AiSpendResumeView> + Send + Sync>;
+
 /// What the confirm step is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Issued {
@@ -84,6 +98,7 @@ pub struct ControlRoutes {
     clock: Arc<dyn Clock>,
     text: TextFn,
     live_text: Arc<OnceLock<LiveTextFn>>,
+    ai_spend_resume: Arc<OnceLock<AiSpendResumeFn>>,
     issued: Arc<Mutex<HashMap<String, Issued>>>,
     setting_tokens: Arc<Mutex<HashMap<String, SettingsToken>>>,
 }
@@ -102,6 +117,7 @@ impl ControlRoutes {
             clock,
             text: Arc::new(describe),
             live_text: Arc::default(),
+            ai_spend_resume: Arc::default(),
             issued: Arc::default(),
             setting_tokens: Arc::default(),
         }
@@ -196,6 +212,12 @@ impl ControlRoutes {
         let _ = self.live_text.set(text);
     }
 
+    /// Say what the resume dialog of the 30-day AI spend halt shows, once the Instance can read
+    /// its own figures. Set once, through any clone.
+    pub fn set_ai_spend_resume(&self, view: AiSpendResumeFn) {
+        let _ = self.ai_spend_resume.set(view);
+    }
+
     /// What the Operator is shown for `action` now.
     async fn text_of(&self, action: &ControlAction) -> String {
         match self.live_text.get() {
@@ -230,6 +252,9 @@ pub fn describe(action: &ControlAction) -> String {
             format!("Moves the stop up to {new_stop}.")
         }
         ControlAction::RequestCycle => "Starts a decision cycle now.".to_owned(),
+        ControlAction::ResumeAiSpend { .. } => {
+            "Resumes entries after the 30-day AI spend halt.".to_owned()
+        }
         ControlAction::ConfigProfileDelete { name } => {
             format!("Deletes the Configuration Profile {name}.")
         }
@@ -252,6 +277,13 @@ enum ResumeParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoParams {}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ResumeAiSpendParams {
+    #[serde(default)]
+    acknowledged: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -296,6 +328,11 @@ fn action_of(name: &str, parameters: &Value) -> Result<ControlAction, Response> 
                     peak,
                     acknowledged: true,
                 },
+            })
+            .map_err(malformed),
+        "resume_ai_spend" => serde_json::from_value::<ResumeAiSpendParams>(parameters.clone())
+            .map(|p| ControlAction::ResumeAiSpend {
+                acknowledged: p.acknowledged,
             })
             .map_err(malformed),
         "close" => serde_json::from_value::<NoParams>(parameters.clone())
@@ -381,7 +418,30 @@ pub(super) async fn preview(
         Ok(action) => action,
         Err(refusal) => return refusal,
     };
-    let text = control.text_of(&action).await;
+    let mut figures = json!({});
+    let text = if matches!(action, ControlAction::ResumeAiSpend { .. }) {
+        // Nothing to resume while the halt is not active (a second screen, or already cleared).
+        let Some(view) = control.ai_spend_resume.get().and_then(|view| view()) else {
+            return api_error(
+                StatusCode::CONFLICT,
+                "no_ai_spend_halt",
+                "No 30-day AI spend halt is active; it may already have been cleared.",
+                "Nothing was recorded.",
+                "Reload the page to see the current state.",
+                json!({}),
+            );
+        };
+        figures = json!({
+            "rolling_30d": view.rolling_30d.normalize().to_string(),
+            "pct": view.pct.normalize().to_string(),
+            "threshold_pct": crate::spend::HALT_PCT.to_string(),
+            "allocation": view.allocation.normalize().to_string(),
+            "above": view.above,
+        });
+        control.text_of(&action).await
+    } else {
+        control.text_of(&action).await
+    };
     let token = control.tokens.next_token();
     let issued = Issued {
         action: name,
@@ -401,7 +461,7 @@ pub(super) async fn preview(
         json!({
             "confirm_token": token,
             "text": text,
-            "figures": {},
+            "figures": figures,
             "stale_warning": stale_warning,
         })
         .to_string(),
@@ -458,7 +518,17 @@ pub(super) async fn act(State(app): State<App>, Path(name): Path<String>, body: 
         return token_refused("it expired");
     }
     let text = control.text_of(&action).await;
-    if issued.action != name || issued.parameters != parameters || issued.text != text {
+    // A resume whose halt is already cleared (a second screen) goes to the desk, which answers
+    // that it was cleared; the text the Operator read no longer exists to be compared.
+    let already_cleared = matches!(action, ControlAction::ResumeAiSpend { .. })
+        && control
+            .ai_spend_resume
+            .get()
+            .is_some_and(|view| view().is_none());
+    if issued.action != name
+        || issued.parameters != parameters
+        || (issued.text != text && !already_cleared)
+    {
         return token_refused("the action, its parameters or the text changed since it was shown");
     }
     let request = ControlRequest {

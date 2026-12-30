@@ -347,6 +347,24 @@
     if (button) { button.disabled = !needed || !peakChoice(); }
   }
 
+  // The 30-day AI spend warning and the halt's resume section follow the state (feature 012).
+  function applyAiSpend(state) {
+    var warning = document.getElementById('spend-warning');
+    if (warning) {
+      warning.replaceChildren();
+      var w = state.spend_warning;
+      warning.hidden = !w;
+      if (w) { warning.appendChild(el('strong', w.message)); }
+    }
+    var section = document.getElementById('resume-ai-spend');
+    if (section) {
+      var halt = (state.halts || []).filter(function (h) { return h.rule === 'ai_spend_30_day'; })[0];
+      section.hidden = !halt;
+      var measured = section.querySelector('[data-field="ai-spend-halt-measured"]');
+      if (measured && halt) { measured.textContent = halt.measured; }
+    }
+  }
+
   // The AI availability banner, filled and emptied as the state changes; text nodes only.
   function applyAi(state) {
     var section = document.getElementById('ai-unavailable');
@@ -462,6 +480,7 @@
     applyManualControls(state);
     applyResumeKilled(state);
     applyResumeDrawdown(state);
+    applyAiSpend(state);
   }
 
   // The banner says since when the shown state is stale; the figures say they are the last known
@@ -1052,6 +1071,71 @@
     document.getElementById('resume-drawdown-no').addEventListener('click', dismissDrawdown);
     Array.prototype.forEach.call(document.querySelectorAll('input[name="resume-peak"]'), function (r) {
       r.addEventListener('change', function () { drawdownButton.disabled = !peakChoice(); });
+    });
+  }
+
+  // The resume after the 30-day AI spend halt: the server writes the text with the figures, the
+  // Operator must tick the acknowledgement, and Dismiss sends nothing.
+  var pendingAiSpend = null;
+
+  function aiSpendResult(text) {
+    var result = document.getElementById('resume-ai-spend-result');
+    if (result) { result.textContent = text; }
+  }
+
+  function previewAiSpend() {
+    aiSpendResult('');
+    postControl('resume_ai_spend/preview', { acknowledged: true }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        aiSpendResult((b.what || 'The resume could not be prepared.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+        return;
+      }
+      pendingAiSpend = { token: b.confirm_token };
+      document.getElementById('resume-ai-spend-text').textContent = b.text;
+      document.getElementById('resume-ai-spend-ack').checked = false;
+      document.getElementById('resume-ai-spend-yes').disabled = true;
+      document.getElementById('resume-ai-spend-confirm').hidden = false;
+    }).catch(function () {
+      aiSpendResult('The resume could not be sent. Nothing was changed.');
+    });
+  }
+
+  function confirmAiSpend() {
+    if (!pendingAiSpend || !document.getElementById('resume-ai-spend-ack').checked) { return; }
+    var sent = pendingAiSpend;
+    pendingAiSpend = null;
+    document.getElementById('resume-ai-spend-confirm').hidden = true;
+    postControl('resume_ai_spend', { acknowledged: true, confirm_token: sent.token }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        aiSpendResult((b.what || 'The resume was not carried out.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+      } else if (b.outcome === 'done') {
+        aiSpendResult('Resumed after the AI spend halt.');
+      } else if (b.outcome === 'no_change') {
+        aiSpendResult('The halt was already cleared. Nothing was changed.');
+      } else {
+        var r = b.reason || {};
+        aiSpendResult((r.what || 'The resume was refused.') + ' ' + (r.did || '') + ' ' + (r.next || ''));
+      }
+    }).catch(function () {
+      aiSpendResult('The resume could not be sent. Nothing was changed.');
+    });
+  }
+
+  function dismissAiSpend() {
+    pendingAiSpend = null;
+    document.getElementById('resume-ai-spend-confirm').hidden = true;
+    aiSpendResult('Nothing was changed.');
+  }
+
+  var aiSpendButton = document.getElementById('resume-ai-spend-button');
+  if (aiSpendButton) {
+    aiSpendButton.addEventListener('click', previewAiSpend);
+    document.getElementById('resume-ai-spend-yes').addEventListener('click', confirmAiSpend);
+    document.getElementById('resume-ai-spend-no').addEventListener('click', dismissAiSpend);
+    document.getElementById('resume-ai-spend-ack').addEventListener('change', function (e) {
+      document.getElementById('resume-ai-spend-yes').disabled = !e.target.checked;
     });
   }
 

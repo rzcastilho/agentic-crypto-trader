@@ -13,11 +13,13 @@ use super::RECORD_FORMAT_V1;
 pub use super::approval_entry::*;
 pub use super::execution_entry::*;
 pub use super::operator_action::{
-    ActionValues, KillDetail, OPERATOR_ACTION_ENTRY_V1, OPERATOR_ACTION_ENTRY_VERSION,
-    OPERATOR_ACTION_ENVELOPE_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION_V2, OperatorActionEntry,
+    ActionValues, AiSpendChange, KillDetail, OPERATOR_ACTION_ENTRY_V1, OPERATOR_ACTION_ENTRY_V2,
+    OPERATOR_ACTION_ENTRY_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION,
+    OPERATOR_ACTION_ENVELOPE_VERSION_V2, OPERATOR_ACTION_ENVELOPE_VERSION_V3, OperatorActionEntry,
     OperatorDecisionRef, Refusal, SettingsChange, SettingsChangeKind, SettingsPromoted,
     envelope_version_for,
 };
+pub use super::spend_entry::*;
 use crate::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
 pub use crate::agents::strategy_profiles::StrategyChoice;
 use crate::agents::strategy_profiles::StrategyProfile;
@@ -377,6 +379,9 @@ pub const NO_AGENTS_IN_THIS_VERSION: &str = "no_agents_in_this_version";
 pub enum SkipReason {
     CandleCloseLearnedLate,
     PreviousCycleStillRunning,
+    /// The daily AI spend cap is reached and no position is open: no agent was invoked (012).
+    /// Named apart from [`NoActionReason::DailySpendCapReached`]: `Reason` is untagged.
+    AiSpendCapSkipped,
 }
 
 /// Why a cycle ended with no action (data-model.md §1 `NoActionReason`).
@@ -406,6 +411,11 @@ pub enum NoActionReason {
     ApprovalRequestPending,
     /// The Approval Request could not be recorded, so nothing was parked or placed (FR-024).
     ApprovalRequestNotRecorded,
+    /// The daily AI spend cap was reached, so no entry could proceed (feature 012, FR-012).
+    DailySpendCapReached,
+    /// A reduced cycle: the pre-check found the market quiet and the Market Analyst agreed
+    /// (feature 012, FR-019).
+    QuietMarket,
 }
 
 impl NoActionReason {
@@ -871,6 +881,10 @@ pub const RECORD_FORMAT_V7: u32 = 7;
 /// Format 7 plus the strategy profile (feature 011): `strategy_choice`, any shipped
 /// `versions.strategy_profile`, and the `operator_action` body v2. Same in-memory type.
 pub const RECORD_FORMAT_V8: u32 = 8;
+/// Format 8 plus AI spend controls (feature 012): the Decision Record `ai_spend` block, the
+/// `ai_spend_event` and `ai_spend_skip` entries, and the `operator_action` body v3. Same in-memory
+/// type.
+pub const RECORD_FORMAT_V9: u32 = 9;
 
 /// Which outcomes a cycle may produce (`DecisionRecordV4.allowed_outcomes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,7 +953,12 @@ pub struct DecisionRecordV4 {
     /// The profile the cycle ran under (format 8). `None` on a record read from an earlier
     /// format; [`DecisionRecordV4::strategy_choice`] then gives `trend_following@1`.
     pub strategy_choice: Option<StrategyChoice>,
+    /// The spend figures of the cycle (format 9). `None` on a record read from an earlier format.
+    pub ai_spend: Option<AiSpend>,
 }
+
+/// Stored from format 9 on; absent on an earlier record.
+const AI_SPEND_FIELD: &str = "ai_spend";
 
 /// Stored from format 8 on; absent means `trend_following@1` with no style.
 const STRATEGY_CHOICE_FIELD: &str = "strategy_choice";
@@ -964,7 +983,15 @@ impl DecisionRecordV4 {
             approval_request_id: None,
             initiator: Initiator::Agents,
             strategy_choice: None,
+            ai_spend: None,
         }
+    }
+
+    /// The cycle's spend figures (format 9).
+    #[must_use]
+    pub fn with_ai_spend(mut self, ai_spend: AiSpend) -> Self {
+        self.ai_spend = Some(ai_spend);
+        self
     }
 
     /// The profile this record's cycle ran under; `trend_following@1` for an earlier format.
@@ -980,14 +1007,14 @@ impl DecisionRecordV4 {
         self
     }
 
-    /// A record about to be written: format 8.
+    /// A record about to be written: format 9.
     pub fn new(
         mut base: DecisionRecordV3,
         event_reference_bid: Option<Decimal>,
         allowed_outcomes: AllowedOutcomes,
         discard: Option<Discard>,
     ) -> Self {
-        base.base.versions.record_format = RECORD_FORMAT_V8;
+        base.base.versions.record_format = RECORD_FORMAT_V9;
         let choice = StrategyChoice::default();
         base.base.versions.strategy_profile = choice.profile().id();
         Self {
@@ -998,6 +1025,7 @@ impl DecisionRecordV4 {
             approval_request_id: None,
             initiator: Initiator::Agents,
             strategy_choice: Some(choice),
+            ai_spend: None,
         }
     }
 
@@ -1033,14 +1061,16 @@ impl DecisionRecordV4 {
                 | RECORD_FORMAT_V6
                 | RECORD_FORMAT_V7
                 | RECORD_FORMAT_V8
+                | RECORD_FORMAT_V9
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 4, 5, 6, 7 or 8",
+                "must be 4, 5, 6, 7, 8 or 9",
             ));
         }
         self.validate_format_7()?;
         self.validate_format_8()?;
+        self.validate_format_9()?;
         self.validate_approval()?;
         self.base.base.validate()?;
         self.base.validate_policy_fields()?;
@@ -1104,6 +1134,20 @@ impl DecisionRecordV4 {
             return newer("outcome_reason");
         }
         Ok(())
+    }
+
+    /// What exists from format 9 only: the `ai_spend` block.
+    fn validate_format_9(&self) -> Result<(), RecordError> {
+        match &self.ai_spend {
+            Some(_) if self.base.base.versions.record_format < RECORD_FORMAT_V9 => {
+                Err(RecordError::new(
+                    AI_SPEND_FIELD,
+                    "is written only in a format 9 or later record",
+                ))
+            }
+            Some(block) => block.validate(),
+            None => Ok(()),
+        }
     }
 
     /// What exists from format 8 only: `strategy_choice`. The version record names the same
@@ -1184,6 +1228,12 @@ impl DecisionRecordV4 {
                 serde_json::to_value(choice).map_err(fail)?,
             );
         }
+        if let Some(block) = &self.ai_spend {
+            object.insert(
+                AI_SPEND_FIELD.into(),
+                serde_json::to_value(block).map_err(fail)?,
+            );
+        }
         if let Some(request) = self.approval_request_id {
             object.insert(
                 APPROVAL_REQUEST_ID_FIELD.into(),
@@ -1220,6 +1270,10 @@ impl DecisionRecordV4 {
             .remove(STRATEGY_CHOICE_FIELD)
             .map(|v| serde_json::from_value::<StrategyChoice>(v).map_err(fail))
             .transpose()?;
+        let ai_spend = object
+            .remove(AI_SPEND_FIELD)
+            .map(|v| serde_json::from_value::<AiSpend>(v).map_err(fail))
+            .transpose()?;
         let mut take = |name: &'static str| {
             object
                 .remove(name)
@@ -1240,6 +1294,7 @@ impl DecisionRecordV4 {
             approval_request_id,
             initiator,
             strategy_choice,
+            ai_spend,
         };
         record.validate()?;
         Ok(record)
@@ -1356,10 +1411,11 @@ impl DecisionRecordV2 {
                 | RECORD_FORMAT_V6
                 | RECORD_FORMAT_V7
                 | RECORD_FORMAT_V8
+                | RECORD_FORMAT_V9
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 2, 3, 4, 5, 6, 7 or 8",
+                "must be 2, 3, 4, 5, 6, 7, 8 or 9",
             ));
         }
         self.validate_providers()?;
@@ -1402,7 +1458,9 @@ impl DecisionRecordV2 {
                 "a skipped cycle ran no agents and has no reports",
             ));
         }
-        if self.written_late != skipped {
+        // A cycle the daily AI spend cap skipped was not written late (feature 012).
+        let late = skipped && self.skip_reason != Some(SkipReason::AiSpendCapSkipped);
+        if self.written_late != late {
             return Err(RecordError::new(
                 "written_late",
                 "must be true exactly when the outcome is skipped",
@@ -1424,6 +1482,12 @@ impl DecisionRecordV2 {
         let reason = self.outcome_reason.as_ref().map(|r| r.reason);
         let fits = match (self.outcome, reason) {
             (Outcome::EntryProposed | Outcome::PositionAction, None) => true,
+            // A cycle the daily AI spend cap ended still carries out the Position Action the
+            // Strategist decided (feature 012, FR-012).
+            (
+                Outcome::PositionAction,
+                Some(Reason::NoAction(NoActionReason::DailySpendCapReached)),
+            ) => true,
             (Outcome::EntryProposed, Some(Reason::Approval(_))) => {
                 self.versions.record_format >= RECORD_FORMAT_V6
             }

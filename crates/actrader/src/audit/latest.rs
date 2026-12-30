@@ -7,6 +7,7 @@ use std::path::Path;
 
 use super::envelope::EntryKind;
 use super::formats;
+use super::spend_entry::CycleMode;
 use crate::policy::PolicyEvaluation;
 
 /// The first window read from the end of the file; it doubles until an evaluation is found or the
@@ -16,6 +17,17 @@ const FIRST_WINDOW: u64 = 256 * 1024;
 /// The last policy evaluation recorded on the trail at `path`, or `None` when the file is absent
 /// or holds none. Entries that cannot be decoded are skipped: `verify` is where they are judged.
 pub fn latest_evaluation(path: &Path) -> io::Result<Option<PolicyEvaluation>> {
+    latest_decision(path, evaluation_of)
+}
+
+/// How the latest Decision Record on the trail at `path` ran against the AI spend controls
+/// (feature 012): its cycle mode and, for an escalated cycle, why. `None` when the trail holds no
+/// record with an `ai_spend` block.
+pub fn latest_cycle_mode(path: &Path) -> io::Result<Option<(CycleMode, Option<String>)>> {
+    latest_decision(path, cycle_mode_of)
+}
+
+fn latest_decision<T>(path: &Path, read: fn(&[u8]) -> Option<T>) -> io::Result<Option<T>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -41,7 +53,7 @@ pub fn latest_evaluation(path: &Path) -> io::Result<Option<PolicyEvaluation>> {
             .split(|b| *b == b'\n')
             .rev()
             .filter(|line| !line.is_empty())
-            .find_map(evaluation_of);
+            .find_map(read);
         if found.is_some() || start == 0 {
             return Ok(found);
         }
@@ -58,4 +70,13 @@ fn evaluation_of(line: &[u8]) -> Option<PolicyEvaluation> {
         .ok()?
         .policy_evaluations
         .pop()
+}
+
+fn cycle_mode_of(line: &[u8]) -> Option<(CycleMode, Option<String>)> {
+    let envelope = formats::decode_envelope(line).ok()?;
+    if envelope.kind != EntryKind::Decision {
+        return None;
+    }
+    let spend = formats::decode_decision_v4(&envelope).ok()?.ai_spend?;
+    Some((spend.cycle_mode, spend.escalation_reason))
 }

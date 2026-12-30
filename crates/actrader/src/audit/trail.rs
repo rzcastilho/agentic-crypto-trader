@@ -19,10 +19,11 @@ use super::RECORD_FORMAT_V1;
 use super::checkpoint::Checkpoint;
 use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
 use super::record::{
-    APPROVAL_ENVELOPE_VERSION, ApprovalEntry, Correction, DecisionRecord, DecisionRecordV2,
-    DecisionRecordV3, DecisionRecordV4, EXECUTION_ENVELOPE_VERSION, ExecutionEntry,
-    OperatorActionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3, RECORD_FORMAT_V6, RECORD_FORMAT_V7,
-    RECORD_FORMAT_V8, RecordError, RiskEventEntry, envelope_version_for,
+    APPROVAL_ENVELOPE_VERSION, AiSpendEventEntry, AiSpendSkipEntry, ApprovalEntry, Correction,
+    DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
+    EXECUTION_ENVELOPE_VERSION, ExecutionEntry, OperatorActionEntry, RECORD_FORMAT_V2,
+    RECORD_FORMAT_V3, RECORD_FORMAT_V6, RECORD_FORMAT_V7, RECORD_FORMAT_V8, RECORD_FORMAT_V9,
+    RecordError, RiskEventEntry, SPEND_ENTRY_VERSION, envelope_version_for,
 };
 use super::verify::record_id_at;
 use crate::clock::Clock;
@@ -435,11 +436,11 @@ impl TrailWriter {
     ) -> Result<(Appended, AppendReceipt), TrailError> {
         if !matches!(
             record.base.base.versions.record_format,
-            RECORD_FORMAT_V6 | RECORD_FORMAT_V7 | RECORD_FORMAT_V8
+            RECORD_FORMAT_V6 | RECORD_FORMAT_V7 | RECORD_FORMAT_V8 | RECORD_FORMAT_V9
         ) {
             return Err(TrailError::Rejected(RecordError {
                 field: "versions.record_format",
-                message: "must be 6, 7 or 8".into(),
+                message: "must be 6, 7, 8 or 9".into(),
             }));
         }
         self.append_decision_v4(record)
@@ -473,6 +474,26 @@ impl TrailWriter {
         )?;
         let receipt = AppendReceipt::from_append(appended.seq);
         Ok((appended, receipt))
+    }
+
+    /// Append one `ai_spend_event` entry (envelope `v = 9`, feature 012). Durable (and
+    /// checkpointed) on return; on error nothing more is accepted.
+    pub fn append_ai_spend_event(
+        &mut self,
+        entry: &AiSpendEventEntry,
+    ) -> Result<Appended, TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        self.append_entry(SPEND_ENTRY_VERSION, EntryKind::AiSpendEvent, json)
+    }
+
+    /// Append one `ai_spend_skip` entry (envelope `v = 9`, feature 012): a cycle the daily cap
+    /// skipped. Durable (and checkpointed) on return.
+    pub fn append_ai_spend_skip(
+        &mut self,
+        entry: &AiSpendSkipEntry,
+    ) -> Result<Appended, TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        self.append_entry(SPEND_ENTRY_VERSION, EntryKind::AiSpendSkip, json)
     }
 
     /// Append one `execution` entry (`v = 1`). Durable (and checkpointed) on return; on error
@@ -686,7 +707,9 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         | EntryKind::RiskEvent
         | EntryKind::Execution
         | EntryKind::Approval
-        | EntryKind::OperatorAction => None,
+        | EntryKind::OperatorAction
+        | EntryKind::AiSpendEvent
+        | EntryKind::AiSpendSkip => None,
     };
     Ok(ChainHead {
         count: envelope.seq,

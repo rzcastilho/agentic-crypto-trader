@@ -405,6 +405,8 @@ fn run(
                 | EntryKind::Execution
                 | EntryKind::Approval
                 | EntryKind::OperatorAction
+                | EntryKind::AiSpendEvent
+                | EntryKind::AiSpendSkip
         );
         if !versionless && envelope.v < newest_version {
             return Err(Box::new(Failure::at(

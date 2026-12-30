@@ -11,7 +11,7 @@ use common::Home;
 use std::sync::Arc;
 
 #[test]
-fn start_creates_the_store_with_an_empty_trail_and_a_zero_checkpoint() {
+fn start_creates_the_store_with_only_the_settings_entry_and_a_one_entry_checkpoint() {
     let home = Home::new();
     let s = home.start(&["BTC/USDT", "1h"]);
     let records = home.path().join("state/records").join(&s.id);
@@ -27,12 +27,10 @@ fn start_creates_the_store_with_an_empty_trail_and_a_zero_checkpoint() {
     );
 
     assert!(records.join("trail.jsonl").is_file());
-    assert_eq!(
-        std::fs::metadata(records.join("trail.jsonl"))
-            .unwrap()
-            .len(),
-        0
-    );
+    // The cap and prices in force are the only entry before the first cycle (012, FR-025).
+    let trail = std::fs::read_to_string(records.join("trail.jsonl")).unwrap();
+    assert_eq!(trail.lines().count(), 1, "{trail}");
+    assert!(trail.contains("ai_spend_event"), "{trail}");
     assert!(records.join("oplog.jsonl").is_file());
     assert!(records.join("market").is_dir());
     let checkpoint = Checkpoint::read(
@@ -42,8 +40,8 @@ fn start_creates_the_store_with_an_empty_trail_and_a_zero_checkpoint() {
             .join(format!("{}.checkpoint.json", s.id)),
     )
     .unwrap();
-    assert_eq!(checkpoint.count, 0);
-    assert_eq!(checkpoint.last_hash, None);
+    assert_eq!(checkpoint.count, 1);
+    assert!(checkpoint.last_hash.is_some());
 }
 
 #[test]

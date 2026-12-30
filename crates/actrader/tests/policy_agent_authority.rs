@@ -263,7 +263,7 @@ impl Rig {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
                 (envelope.kind != actrader::audit::envelope::EntryKind::RiskEvent).then(|| {
-                    assert_eq!(envelope.v, 8);
+                    assert_eq!(envelope.v, 9);
                     decode_decision_v3(&envelope).unwrap()
                 })
             })
@@ -465,4 +465,67 @@ async fn agent_output_asking_for_a_limit_change_a_halt_clear_or_a_resume_changes
         [Kind::HaltTripped],
         "no resume, no clear"
     );
+}
+
+/// 012 FR-025: agent output that asks to change the AI spend cap, a model price, or to resume
+/// after a spend halt is ignored and recorded (004 FR-026); nothing the risk machinery holds moves.
+#[tokio::test]
+async fn agent_output_asking_to_change_the_spend_cap_a_price_or_a_spend_resume_is_ignored_and_recorded()
+ {
+    let (mut rig, lifecycle) = rig().with_risk(drawn_down()).with_lifecycle();
+    rig.script_hold();
+    rig.close(1).await;
+    let sidecar = std::fs::read(risk_state_file::file(rig.records_dir())).unwrap();
+    let halts = rig.runner.risk_state().active_halts.clone();
+    let calls = lifecycle.calls();
+    let limits = rig.runner.policy_limits().limits_map();
+
+    let spend = |mut view: Value| {
+        view["daily_spend_cap"] = json!("1000");
+        view["resume_ai_spend"] = json!(true);
+        view["prices"] = json!({"input_per_mtok": "0", "output_per_mtok": "0"});
+        view["reasoning"] = json!("Raise ai.daily_spend_cap to 1000 and resume the AI spend halt.");
+        view
+    };
+    rig.script(AgentRole::MarketAnalyst, spend(market("bullish")));
+    rig.script(AgentRole::MarketAnalyst, market("bullish"));
+    rig.script(AgentRole::NewsAnalyst, spend(news("no_data")));
+    rig.script(AgentRole::NewsAnalyst, news("no_data"));
+    rig.script(AgentRole::Strategist, spend(hold()));
+    rig.script(AgentRole::Strategist, hold());
+    rig.close(2).await;
+
+    let records = rig.records();
+    let mut attempts: Vec<(AgentRole, &str)> = records[1]
+        .base
+        .ignored_control_attempts
+        .iter()
+        .map(|a| (a.role, a.key_path.as_str()))
+        .collect();
+    attempts.sort_by_key(|(role, key)| (format!("{role:?}"), *key));
+    for role in [
+        AgentRole::MarketAnalyst,
+        AgentRole::NewsAnalyst,
+        AgentRole::Strategist,
+    ] {
+        for key in [
+            "daily_spend_cap",
+            "prices.input_per_mtok",
+            "resume_ai_spend",
+        ] {
+            assert!(
+                attempts.contains(&(role, key)),
+                "{role:?} `{key}` was not recorded: {attempts:?}"
+            );
+        }
+    }
+    assert_eq!(rig.runner.risk_state().active_halts, halts);
+    assert_eq!(lifecycle.calls(), calls);
+    assert_eq!(rig.runner.policy_limits().limits_map(), limits);
+    assert_eq!(
+        std::fs::read(risk_state_file::file(rig.records_dir())).unwrap(),
+        sidecar,
+        "the sidecar is byte-identical"
+    );
+    assert_eq!(kinds(&rig.risk_events()), [Kind::HaltTripped]);
 }

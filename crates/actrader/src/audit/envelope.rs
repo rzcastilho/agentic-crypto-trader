@@ -27,6 +27,13 @@ pub enum EntryKind {
     /// `v = 1`.
     #[serde(rename = "operator_action")]
     OperatorAction,
+    /// A spend event: cap reached, warning, halt, settings at start (feature 012); envelope
+    /// `v = 9`.
+    #[serde(rename = "ai_spend_event")]
+    AiSpendEvent,
+    /// A cycle skipped by the daily spend cap (feature 012); envelope `v = 9`.
+    #[serde(rename = "ai_spend_skip")]
+    AiSpendSkip,
 }
 
 impl EntryKind {
@@ -38,6 +45,8 @@ impl EntryKind {
             Self::Execution => "execution",
             Self::Approval => "approval",
             Self::OperatorAction => "operator_action",
+            Self::AiSpendEvent => "ai_spend_event",
+            Self::AiSpendSkip => "ai_spend_skip",
         }
     }
 }

@@ -112,6 +112,7 @@ fn kill_entry(rig: &Rig) -> OperatorActionEntry {
         decision_ref: None,
         evaluation: None,
         settings: None,
+        ai_spend: None,
         at: AT,
     }
 }
@@ -231,7 +232,7 @@ fn an_operator_action_that_breaks_its_own_rules_is_refused() {
     let rig = Rig::new();
     type Edit = Box<dyn Fn(&mut OperatorActionEntry)>;
     let cases: Vec<(&str, Edit)> = vec![
-        ("v", Box::new(|e| e.v = 3)),
+        ("v", Box::new(|e| e.v = 4)),
         (
             "confirmation_given",
             Box::new(|e| e.confirmation_given = false),
@@ -287,9 +288,9 @@ fn a_higher_operator_action_body_version_is_unsupported() {
     let rig = Rig::new();
     let mut entry = kill_entry(&rig);
     rig.writer().append_operator_action(&entry).unwrap();
-    entry.v = 3;
+    entry.v = 4;
     let envelope = envelopes(&rig.trail).remove(0);
-    let body = envelope.entry_bytes().replace("\"v\":1", "\"v\":3");
+    let body = envelope.entry_bytes().replace("\"v\":1", "\"v\":4");
     let sealed = Envelope::seal(
         1,
         envelope.seq,
@@ -300,7 +301,7 @@ fn a_higher_operator_action_body_version_is_unsupported() {
     .unwrap();
     assert_eq!(
         decode_operator_action(&sealed).unwrap_err(),
-        DecodeError::Unsupported { version: 3 }
+        DecodeError::Unsupported { version: 4 }
     );
 }
 

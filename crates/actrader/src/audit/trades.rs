@@ -200,6 +200,124 @@ pub fn fold_trail(path: &Path) -> io::Result<Trades> {
     })
 }
 
+/// Which trade each cycle's AI spend belongs to (feature 012, data-model.md §4).
+///
+/// A trade is a position. Its cycles run from the cycle that produced the entry through the cycle
+/// that closed it, both inclusive, in trail order; a position still open runs to the last cycle.
+/// A cycle in no such span is "not attributed to a trade" and has no entry in the map. A trail
+/// that is missing has no attribution.
+pub fn attribute_cycles(path: &Path) -> io::Result<BTreeMap<Uuid, Uuid>> {
+    attribute_cycles_visiting(path, |_, _| {})
+}
+
+/// [`attribute_cycles`] that also hands the id and the usage entries of each decision record to
+/// `visit`, so a caller that needs the usage reads the trail once, not twice. A current-format
+/// record is read for those two fields alone: the rest of its (large) body is skipped, not built.
+pub fn attribute_cycles_visiting(
+    path: &Path,
+    mut visit: impl FnMut(Uuid, &[crate::gateway::usage::ModelUsage]),
+) -> io::Result<BTreeMap<Uuid, Uuid>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
+    };
+    // Decision records in trail order: (record_seq, cycle id).
+    let mut cycles: Vec<(u64, Uuid)> = Vec::new();
+    // Per position: the record_seq of the cycle that opened it and, once closed, of its closer.
+    let mut spans: BTreeMap<Uuid, (u64, Option<u64>)> = BTreeMap::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let Ok(envelope) = decode_envelope(line) else {
+            continue;
+        };
+        match envelope.kind {
+            EntryKind::Decision => {
+                #[derive(serde::Deserialize)]
+                struct Usage {
+                    record_id: crate::ids::InstanceId,
+                    #[serde(default)]
+                    usage: Vec<crate::gateway::usage::ModelUsage>,
+                }
+                let slim = (envelope.v >= 4)
+                    .then(|| serde_json::from_str::<Usage>(envelope.entry_bytes()).ok())
+                    .flatten();
+                if let Some(slim) = slim {
+                    let id = *slim.record_id.as_uuid();
+                    cycles.push((envelope.seq, id));
+                    visit(id, &slim.usage);
+                } else if let Ok(record) = super::formats::decode_decision_v4(&envelope) {
+                    let record = &record.base.base;
+                    cycles.push((envelope.seq, *record.record_id.as_uuid()));
+                    visit(*record.record_id.as_uuid(), &record.usage);
+                }
+            }
+            EntryKind::Execution => {
+                let Ok(entry) = decode_execution(&envelope) else {
+                    continue;
+                };
+                let Some(ExecOrigin::Decision(origin)) = &entry.origin else {
+                    continue;
+                };
+                match (&entry.event, entry.position_id) {
+                    (ExecutionEvent::PositionOpened(opened), _) => {
+                        spans
+                            .entry(opened.position.position_id)
+                            .or_insert((origin.record_seq, None));
+                    }
+                    (ExecutionEvent::PositionClosed(_), Some(id)) => {
+                        if let Some(span) = spans.get_mut(&id) {
+                            span.1.get_or_insert(origin.record_seq);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut attributed = BTreeMap::new();
+    for (position_id, (opened, closed)) in spans {
+        for (seq, cycle) in &cycles {
+            if *seq >= opened && closed.is_none_or(|end| *seq <= end) {
+                attributed.entry(*cycle).or_insert(position_id);
+            }
+        }
+    }
+    Ok(attributed)
+}
+
+/// What the costs page needs of the trades (feature 012, FR-021): the exchange fees of every
+/// fill per UTC day and per trade, and the gross result of the closed positions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TradeCosts {
+    /// Fees in the quote asset by the UTC day of the fill.
+    pub fees_by_day: BTreeMap<time::Date, Decimal>,
+    /// Fees in the quote asset by position.
+    pub fees_by_trade: BTreeMap<Uuid, Decimal>,
+    /// Every fee, in the quote asset.
+    pub fees_total: Decimal,
+    /// The gross result of the closed positions; `None` while no position has closed.
+    pub gross_result: Option<Decimal>,
+}
+
+/// Fold the fills and closed positions of `trades` into their [`TradeCosts`].
+pub fn trade_costs(trades: &Trades) -> TradeCosts {
+    let mut costs = TradeCosts::default();
+    for trade in &trades.positions {
+        let position_id = trade.position.position_id;
+        for fill in trade.orders.iter().flat_map(|order| &order.fills) {
+            let day = fill.observed_at.to_offset(time::UtcOffset::UTC).date();
+            *costs.fees_by_day.entry(day).or_default() += fill.fee_quote;
+            *costs.fees_by_trade.entry(position_id).or_default() += fill.fee_quote;
+            costs.fees_total += fill.fee_quote;
+        }
+        if trade.position.status == super::execution_entry::PositionStatus::Closed {
+            *costs.gross_result.get_or_insert_default() += trade.position.gross_result;
+        }
+    }
+    costs
+}
+
 fn action_type(action: &Value) -> String {
     action
         .get("type")

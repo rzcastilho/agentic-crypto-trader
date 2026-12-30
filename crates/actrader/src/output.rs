@@ -217,6 +217,147 @@ pub const CLAUDE_CODE_NOTICE: &str = "AI: agent requests use your Claude plan th
      If usage credits are turned on in your Claude account, requests past the limit can cost money;\n\
      turn them off or cap them there.\n";
 
+/// A cost with at least two fractional digits and no more than it has, so `0.1` reads `0.10`
+/// and `4.36608` is not rounded.
+fn exact_cost(value: rust_decimal::Decimal) -> String {
+    let mut shown = value.normalize();
+    if shown.scale() < 2 {
+        shown.rescale(2);
+    }
+    shown.to_string()
+}
+
+/// `value` with a comma between thousands, as the fixed allowances are written in the spec.
+fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The "AI spend" block of the startup summary (contracts/cli.md): prices, the expected daily
+/// spend with its basis, the cap and its source with the proposal, and the fixed 30-day
+/// thresholds, with the notice for an estimate above the halt amount or for caps not (fully)
+/// enforced.
+pub fn spend_summary(plan: &crate::spend::StartPlan) -> String {
+    use crate::spend::estimate::money;
+    use crate::spend::{HALT_PCT, WARN_PCT};
+    let quote = &plan.quote;
+    let hundred = rust_decimal::Decimal::from(100);
+    let mut out = String::from("\nAI spend\n");
+    let prices: Vec<String> = plan
+        .price_sources
+        .iter()
+        .map(|(tier, source)| {
+            let price = plan.prices.for_tier(*tier);
+            let shown = |p: Option<rust_decimal::Decimal>| {
+                p.map_or_else(|| "unknown".to_owned(), |p| p.normalize().to_string())
+            };
+            format!(
+                "{tier} {} / {} ({source})",
+                shown(price.input_per_mtok),
+                shown(price.output_per_mtok)
+            )
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "  Prices ({quote} per 1M units): {}",
+        prices.join(", ")
+    );
+    match &plan.estimate {
+        Some(e) => {
+            let _ = writeln!(
+                out,
+                "  Expected AI spend: {} {quote}/day ({} cycles × {}, basis: {})",
+                money(e.expected_daily),
+                e.cycles_per_day.normalize(),
+                exact_cost(e.full_cycle_cost),
+                e.basis.label()
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  Expected AI spend: unknown (no prices configured); no cap proposed"
+            );
+        }
+    }
+    if let Some(e) = &plan.estimate
+        && e.basis == crate::spend::estimate::Basis::WorstCase
+    {
+        let _ = writeln!(
+            out,
+            "  Worst case per cycle: {} {quote} ({} invocations × {} input and {} output units, at the highest prices in use)",
+            exact_cost(e.full_cycle_cost),
+            crate::spend::WORST_CASE_INVOCATIONS,
+            thousands(crate::spend::WORST_CASE_INPUT_UNITS),
+            thousands(crate::spend::WORST_CASE_OUTPUT_UNITS),
+        );
+    }
+    match (&plan.cap, &plan.estimate) {
+        (Some(cap), Some(e)) => {
+            let _ = writeln!(
+                out,
+                "  Daily cap: {} {quote} ({})   proposal: {}",
+                money(cap.value),
+                cap.source,
+                money(e.proposal)
+            );
+        }
+        (Some(cap), None) => {
+            let _ = writeln!(
+                out,
+                "  Daily cap: {} {quote} ({})",
+                money(cap.value),
+                cap.source
+            );
+        }
+        (None, _) => {
+            let _ = writeln!(out, "  Daily cap: none");
+        }
+    }
+    let share = |pct: u32| money(plan.allocation * rust_decimal::Decimal::from(pct) / hundred);
+    let _ = writeln!(
+        out,
+        "  30-day thresholds (fixed): warning above {WARN_PCT} % ({} {quote}), halt above {HALT_PCT} % ({} {quote})",
+        share(WARN_PCT),
+        share(HALT_PCT)
+    );
+    if let Some(e) = &plan.estimate
+        && e.exceeds_halt
+    {
+        let _ = writeln!(
+            out,
+            "  warning: expected 30-day spend {} exceeds the 30-day halt amount {}; the Instance is expected to reach its daily cap or the 30-day halt",
+            money(e.expected_daily * rust_decimal::Decimal::from(30)),
+            money(e.halt_amount)
+        );
+    }
+    match &plan.enforcement {
+        crate::spend::Enforcement::Full => {}
+        crate::spend::Enforcement::NotEnforced => {
+            out.push_str(
+                "  AI spend caps are not enforced: no prices configured; set prices to enable them\n",
+            );
+        }
+        crate::spend::Enforcement::Partial { unpriced } => {
+            let tiers: Vec<String> = unpriced.iter().map(ToString::to_string).collect();
+            let _ = writeln!(
+                out,
+                "  AI spend caps partly enforced: tier {} has no price",
+                tiers.join(", ")
+            );
+        }
+    }
+    out
+}
+
 /// The startup summary printed once the Instance is Running.
 pub fn startup_summary(record: &Record, records_dir: &std::path::Path) -> String {
     let mut out = String::new();
@@ -641,11 +782,173 @@ impl HaltView {
     }
 }
 
+/// How the 30-day AI spend halt ends: only the Operator, acknowledged, on the dashboard.
+pub const AI_SPEND_30_DAY_RESUME: &str =
+    "only an acknowledged resume on the dashboard, after you have read the spend";
+
+/// The 30-day AI spend as `status` shows it (feature 012, contracts/cli.md), worked out from the
+/// trail alone: the known spend, the allocation, and whether the warning or the halt holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThirtyDayStatus {
+    pub spend: rust_decimal::Decimal,
+    pub allocation: rust_decimal::Decimal,
+    pub quote: String,
+    pub warning: bool,
+    pub halt: bool,
+}
+
+impl ThirtyDayStatus {
+    fn pct(&self) -> String {
+        crate::spend::percent_of(self.spend, self.allocation)
+    }
+
+    /// `AI spend 30 days: 12.34 USDT = 1.23 % of 1000 USDT (warning > 2 %, halt > 5 %)`, and a
+    /// warning line while the warning is raised.
+    pub fn text(&self) -> String {
+        let show = |value: rust_decimal::Decimal| format!("{} {}", value.normalize(), self.quote);
+        let mut out = format!(
+            "AI spend 30 days: {} = {} % of {} (warning > {} %, halt > {} %)\n",
+            show(self.spend),
+            rust_decimal::Decimal::from_str_exact(&self.pct())
+                .unwrap_or_default()
+                .round_dp(2)
+                .normalize(),
+            show(self.allocation),
+            crate::spend::WARN_PCT,
+            crate::spend::HALT_PCT,
+        );
+        if self.warning {
+            let _ = writeln!(
+                out,
+                "Warning: AI spend of the last 30 days is above {} % of the allocation; entries halt above {} %.",
+                crate::spend::WARN_PCT,
+                crate::spend::HALT_PCT,
+            );
+        }
+        out
+    }
+}
+
+/// `status --json` with `ai_spend`: the costs report's spend figures (contracts/cli.md).
+pub fn with_ai_spend_json(status: &str, report: &crate::spend::report::CostsReport) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    let mut spend = report.to_json();
+    if let Some(object) = spend.as_object_mut() {
+        // The per-day, role and trade tables belong to the costs page, not to `status`.
+        for key in [
+            "days",
+            "roles",
+            "trades",
+            "not_attributed",
+            "total_cost",
+            "mode",
+            "quote",
+        ] {
+            object.remove(key);
+        }
+        if report.estimate.is_none() {
+            object.insert("estimate".to_owned(), serde_json::Value::Null);
+        }
+    }
+    value["ai_spend"] = spend;
+    document(&value)
+}
+
+/// The "AI spend today" line and the enforcement notice of `status` (contracts/cli.md), before
+/// the 30-day lines.
+pub fn ai_spend_today_text(report: &crate::spend::report::CostsReport) -> String {
+    use crate::spend::estimate::money;
+    let quote = &report.quote;
+    let show = |text: &str| {
+        text.parse::<rust_decimal::Decimal>()
+            .map_or_else(|_| text.to_owned(), money)
+    };
+    let today = &report.today;
+    let mut out = match (&today.cap, &today.pct_of_cap) {
+        (Some(cap), Some(pct)) => format!(
+            "AI spend today: {} / {} {quote} ({pct} %), resets 00:00 UTC",
+            show(&today.spend),
+            show(cap),
+        ),
+        _ => format!(
+            "AI spend today: {} {quote} (no daily cap), resets 00:00 UTC",
+            show(&today.spend)
+        ),
+    };
+    if today.unknown > 0 {
+        let _ = write!(
+            out,
+            "   [{} {} of unknown cost]",
+            today.unknown,
+            if today.unknown == 1 {
+                "request"
+            } else {
+                "requests"
+            }
+        );
+    }
+    out.push('\n');
+    match report.enforcement {
+        "not_enforced" => out.push_str(
+            "AI spend caps are not enforced: no prices configured; set prices to enable them\n",
+        ),
+        "partial" => {
+            let _ = writeln!(
+                out,
+                "AI spend caps partly enforced: tier {} has no price",
+                report.unpriced_tiers.join(", ")
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `status` with the AI spend lines before `Started:`: today against the cap, then the 30 days.
+pub fn with_ai_spend_text(status: &str, report: &crate::spend::report::CostsReport) -> String {
+    let thirty = ThirtyDayStatus {
+        spend: report.rolling_30d.spend.parse().unwrap_or_default(),
+        allocation: report.rolling_30d.allocation.parse().unwrap_or_default(),
+        quote: report.quote.clone(),
+        warning: report.warning,
+        halt: report
+            .halts
+            .iter()
+            .any(|h| h == crate::policy::risk_state::HaltRule::AiSpend30Day.as_str()),
+    };
+    let block = format!("{}{}", ai_spend_today_text(report), thirty.text());
+    status.replacen("\nStarted:   ", &format!("\n{block}Started:   "), 1)
+}
+
 /// One line per halt, as `status` shows them under the state (contracts/cli.md).
 pub fn halt_lines(id: &impl std::fmt::Display, halts: &[HaltView]) -> String {
     use crate::policy::risk_state::ResumeCondition;
     let mut out = String::new();
     for halt in halts {
+        if halt.rule == crate::policy::risk_state::HaltRule::AiSpendDailyCap {
+            let _ = writeln!(
+                out,
+                "  {}  (spent {} of the daily cap {}, since {})",
+                crate::spend::guard::ENTRIES_PAUSED_STATUS,
+                halt.measured,
+                halt.limit,
+                halt.since,
+            );
+            continue;
+        }
+        if halt.rule == crate::policy::risk_state::HaltRule::AiSpend30Day {
+            let _ = writeln!(
+                out,
+                "  halt {}  measured {}%  limit {}%  since {}  resumes: {}",
+                halt.rule.as_str(),
+                halt.measured,
+                halt.limit,
+                halt.since,
+                AI_SPEND_30_DAY_RESUME,
+            );
+            continue;
+        }
         let how = match halt.resume {
             ResumeCondition::Operator => {
                 format!(" (actrader resume {id} --acknowledge --reset-peak|--keep-peak)")

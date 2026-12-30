@@ -607,6 +607,7 @@ fn an_unknown_profile_name_at_start_is_refused_naming_the_setting_the_source_and
         event_move: None,
         strategy_profile: Some("momentum".into()),
         tier: Vec::new(),
+        ai_daily_cap: None,
         profile: None,
     };
     let error = args.resolve_command_line().unwrap_err();
