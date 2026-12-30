@@ -87,6 +87,9 @@ fn production_code(path: &Path) -> String {
 fn the_credential_is_read_out_in_exactly_one_place_the_anthropic_adapter() {
     let sites: Vec<String> = all_sources()
         .iter()
+        // The notification webhook destination (feature 013) is its own secret, read only by the
+        // notification channel; it is not the AI credential.
+        .filter(|file| !file.display().to_string().contains("/notify/"))
         .flat_map(|file| {
             let calls = production_code(file).matches("expose_secret()").count();
             std::iter::repeat_n(file.display().to_string(), calls)

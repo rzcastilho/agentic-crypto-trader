@@ -15,6 +15,7 @@ use crate::clock::Clock;
 use crate::domain::interval::Interval;
 use crate::domain::mode::Exchange;
 use crate::domain::pair::Pair;
+pub use crate::outcomes::{OutcomeRecorder, RequestSample};
 
 pub use error::{AdapterHealth, ErrorCategory, ErrorReason, ExchangeError};
 pub use types::{
@@ -59,6 +60,12 @@ pub trait ExchangeAdapter: Send + Sync + 'static {
 
     // Health
     fn health(&self) -> AdapterHealth;
+
+    /// The neutral record of recent request outcomes, for the health panel (feature 013). `None`
+    /// for an adapter that makes no requests.
+    fn outcomes(&self) -> Option<Arc<OutcomeRecorder>> {
+        None
+    }
 }
 
 /// The adapter selected by [`connect`]. Exchange-specific types stay private to `binance`.
@@ -174,6 +181,10 @@ impl ExchangeAdapter for Adapter {
 
     fn health(&self) -> AdapterHealth {
         self.0.health()
+    }
+
+    fn outcomes(&self) -> Option<Arc<OutcomeRecorder>> {
+        self.0.outcomes()
     }
 }
 

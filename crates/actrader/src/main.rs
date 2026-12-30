@@ -180,7 +180,27 @@ async fn reopen_dashboard(
         }
     };
     let guard = Guard::new(bound.port(), SessionSecret::generate(&OsSecretSource));
-    let app = actrader::dashboard::router(source, guard);
+    // Alert counts and the alert centre, read-only (no controls on a stopped Instance). Only an
+    // account log that already exists is opened: this process creates nothing (FR-013).
+    let alerts = paths
+        .account_store_file()
+        .is_file()
+        .then(|| actrader::alerts::store::AccountStore::open(&paths, Arc::clone(&clock)).ok())
+        .flatten()
+        .map(|store| {
+            actrader::dashboard::alerts_page::AlertsHandle::new(
+                Arc::new(store),
+                Arc::new(UuidV7Generator),
+                id.to_string(),
+            )
+            .with_channel(
+                Arc::new(actrader::notify::destination::SecretChannelSource::new(
+                    paths.clone(),
+                )),
+                &paths,
+            )
+        });
+    let app = actrader::dashboard::router_with_alerts(source, guard, None, alerts);
     print_stdout(&format!("http://127.0.0.1:{}/\n", bound.port()));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -476,9 +496,44 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
         });
     spend_report.estimate =
         actrader::spend::report::estimate_view(&spend_settings, &record, &trail);
+    // The account's alerts: a read-only fold of the account log (feature 013, FR-032).
+    let alerts = output::AlertsView::read(&paths.account_store_file())
+        .inspect_err(|e| eprintln!("alerts unavailable: {e}"))
+        .ok();
+    let notifications = output::NotificationsView::read(
+        paths,
+        std::env::var_os(actrader::secrets::NOTIFICATION_DESTINATION_ENV_VAR),
+    )
+    .inspect_err(|e| eprintln!("notifications unavailable: {e}"))
+    .ok();
+    let health = output::HealthView::read(
+        paths,
+        record.id,
+        record.mode == actrader::domain::mode::Mode::Paper,
+        actrader::notify::destination::resolve(
+            paths,
+            std::env::var_os(actrader::secrets::NOTIFICATION_DESTINATION_ENV_VAR),
+        )
+        .status()
+        .is_configured(),
+    )
+    .inspect_err(|e| eprintln!("health unavailable: {e}"))
+    .ok();
     print_stdout(&if json {
         let text = output::with_ai_spend_json(&text, &spend_report);
         let text = output::with_ai_json(&text, ai.as_ref());
+        let text = match &alerts {
+            Some(alerts) => output::with_alerts_json(&text, alerts),
+            None => text,
+        };
+        let text = match &notifications {
+            Some(n) => output::with_notifications_json(&text, n),
+            None => text,
+        };
+        let text = match &health {
+            Some(h) => output::with_health_json(&text, h),
+            None => text,
+        };
         let text = match &threshold {
             Some(line) => output::with_threshold_json(&text, line),
             None => text,
@@ -487,6 +542,18 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
     } else {
         let text = output::with_ai_spend_text(&text, &spend_report);
         let text = output::with_ai_text(&text, ai.as_ref());
+        let text = match &alerts {
+            Some(alerts) => output::with_alerts_text(&text, alerts),
+            None => text,
+        };
+        let text = match &notifications {
+            Some(n) => output::with_notifications_text(&text, n),
+            None => text,
+        };
+        let text = match &health {
+            Some(h) => output::with_health_text(&text, h),
+            None => text,
+        };
         let text = match &threshold {
             Some(line) => output::with_threshold_text(&text, line),
             None => text,
@@ -583,8 +650,16 @@ fn verify(id: &str, json: bool) -> Result<(), AppError> {
     );
     report.notes.extend(notes);
 
+    // The account alert log (feature 013) has its own chain; a break in it fails the command too.
+    let account_failure = account_log_failure(&paths);
+
     if json {
         print_stdout(&output::verify_json(&report));
+    }
+    if let Some(err) = account_failure
+        && report.passed()
+    {
+        return Err(err);
     }
     match output::verify_failure(&report) {
         None => {
@@ -599,6 +674,29 @@ fn verify(id: &str, json: bool) -> Result<(), AppError> {
             }
             Err(err)
         }
+    }
+}
+
+/// Check the account alert log chain; `None` when it is intact or does not exist yet.
+fn account_log_failure(paths: &Paths) -> Option<AppError> {
+    let log = paths.account_store_file();
+    match audit::verify::verify_account_log(&log) {
+        Ok(report) => report.failure.map(|(line, failure)| {
+            AppError::runtime(
+                format!(
+                    "the account alert log {} fails verification at line {line}: {}",
+                    log.display(),
+                    failure.phrase()
+                ),
+                "nothing was changed",
+                "keep the file as it is and restore it from a backup if you have one",
+            )
+        }),
+        Err(e) => Some(AppError::runtime(
+            format!("cannot read the account alert log {}: {e}", log.display()),
+            "nothing was changed",
+            "check that you own the file and can read it",
+        )),
     }
 }
 
@@ -1034,6 +1132,7 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
             &snapshot,
             &started.records_dir(&deps.paths),
         ));
+        print_stdout(&notifications_line(&deps.paths));
         print_stdout(&output::spend_summary(&spend_plan));
         print_stdout(&output::market_summary(&started.market_view()));
         if config.ai.provider.value == PROVIDER_CLAUDE_CODE {
@@ -1044,6 +1143,19 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
     let record = started.stop(cause).await?;
     print_stdout(&stop_line_of(&record));
     Ok(())
+}
+
+/// The startup `Notifications:` line: the channel as the secret store and environment describe
+/// it, and the account's minimum severity (feature 013).
+fn notifications_line(paths: &Paths) -> String {
+    let min = actrader::alerts::store::AccountStore::read_state(&paths.account_store_file())
+        .map(|state| state.settings.min_severity)
+        .unwrap_or(actrader::alerts::Severity::Warning);
+    actrader::notify::destination::startup_line(
+        paths,
+        std::env::var_os(actrader::secrets::NOTIFICATION_DESTINATION_ENV_VAR),
+        min,
+    )
 }
 
 #[cfg(test)]

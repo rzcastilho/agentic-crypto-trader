@@ -358,7 +358,11 @@ fn claude_code_gives_the_plan_notice_and_needs_no_key_even_with_one_stored() {
     assert!(!status.contains("ai credential: found"), "{status}");
     let row = status
         .lines()
-        .find(|l| l.to_lowercase().contains("provider"))
+        // The health block's "AI provider" line starts with a status symbol; skip it.
+        .find(|l| {
+            l.to_lowercase().contains("provider")
+                && !l.trim_start().starts_with(['✓', '⚠', '✗', '–', '?'])
+        })
         .expect("the provider row");
     assert!(
         row.contains("claude_code") && row.contains("config"),

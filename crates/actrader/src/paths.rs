@@ -136,6 +136,27 @@ impl Paths {
     pub fn checkpoint_file(&self, id: &InstanceId) -> PathBuf {
         self.instances_dir().join(format!("{id}.checkpoint.json"))
     }
+
+    /// The account store directory (feature 013): alerts, notifications and notification
+    /// settings shared by every Instance of the data directory, mode 0700.
+    pub fn account_dir(&self) -> PathBuf {
+        self.state_dir.join("account")
+    }
+
+    /// Append-only, hash-chained account log, mode 0600.
+    pub fn account_store_file(&self) -> PathBuf {
+        self.account_dir().join("alerts.jsonl")
+    }
+
+    /// Exclusive lock around the account log's read-tail, decide, append, fsync section.
+    pub fn account_lock_file(&self) -> PathBuf {
+        self.account_dir().join("alerts.lock")
+    }
+
+    /// Held by the one process that currently runs the notification sender.
+    pub fn sender_lock_file(&self) -> PathBuf {
+        self.account_dir().join("sender.lock")
+    }
 }
 
 /// Create `path` and any missing parents with mode 0700; tighten `path` itself if it existed.
@@ -229,6 +250,24 @@ mod tests {
         assert_eq!(
             p.stop_file(&id),
             std::path::Path::new("/h/state/instances/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a.stop")
+        );
+    }
+
+    #[test]
+    fn account_store_paths_sit_in_one_account_directory() {
+        let p = Paths::from_home("/h".as_ref());
+        assert_eq!(p.account_dir(), std::path::Path::new("/h/state/account"));
+        assert_eq!(
+            p.account_store_file(),
+            std::path::Path::new("/h/state/account/alerts.jsonl")
+        );
+        assert_eq!(
+            p.account_lock_file(),
+            std::path::Path::new("/h/state/account/alerts.lock")
+        );
+        assert_eq!(
+            p.sender_lock_file(),
+            std::path::Path::new("/h/state/account/sender.lock")
         );
     }
 

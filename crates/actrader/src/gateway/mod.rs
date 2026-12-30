@@ -227,6 +227,7 @@ pub struct Gateway {
     /// snapshot, so a price changed mid-run applies from the next cycle (feature 012, R2).
     prices: std::sync::Mutex<PriceTable>,
     availability: watch::Sender<Option<AiAvailability>>,
+    outcomes: availability::RequestOutcomes,
 }
 
 /// Held while a request is in flight. Dropped with it still armed, after the cycle deadline, the
@@ -262,6 +263,7 @@ impl Gateway {
         let prices = std::sync::Mutex::new(config.prices);
         Self {
             provider,
+            outcomes: Arc::new(crate::outcomes::OutcomeRecorder::new(Arc::clone(&clock))),
             clock,
             config,
             prices,
@@ -277,6 +279,11 @@ impl Gateway {
     /// The unit prices in force for the cycle now running.
     pub fn prices(&self) -> PriceTable {
         *self.prices.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The recent request outcomes, read-only, for the health panel (feature 013).
+    pub fn request_outcomes(&self) -> availability::RequestOutcomes {
+        Arc::clone(&self.outcomes)
     }
 
     /// Whether the provider answered the latest request; `None` until one fails.
@@ -425,6 +432,8 @@ impl Gateway {
                     .unwrap_or(u64::MAX);
             let at = self.clock.now();
             let price = self.prices().for_tier(tier);
+            self.outcomes
+                .record(outcome.is_ok(), Duration::from_millis(elapsed_ms));
             match outcome {
                 Ok(response) => {
                     let kind = match response.reply {

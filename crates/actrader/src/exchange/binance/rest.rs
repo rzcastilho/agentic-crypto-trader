@@ -20,6 +20,7 @@ use crate::exchange::error::ExchangeError;
 use crate::exchange::types::{
     Candle, CandleRange, FeeSchedule, FeeSource, RawCandle, TradingRules,
 };
+use crate::outcomes::OutcomeRecorder;
 
 /// Longest a request may wait for the budget before it fails as rate limited.
 const BUDGET_DEADLINE: Duration = Duration::from_secs(65);
@@ -183,10 +184,15 @@ pub struct RestClient {
     base: Url,
     budget: Arc<RequestBudget>,
     reachable: AtomicBool,
+    outcomes: Arc<OutcomeRecorder>,
 }
 
 impl RestClient {
-    pub fn new(base: Url, budget: Arc<RequestBudget>) -> Result<Self, ExchangeError> {
+    pub fn new(
+        base: Url,
+        budget: Arc<RequestBudget>,
+        outcomes: Arc<OutcomeRecorder>,
+    ) -> Result<Self, ExchangeError> {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -198,6 +204,7 @@ impl RestClient {
             base,
             budget,
             reachable: AtomicBool::new(true),
+            outcomes,
         })
     }
 
@@ -205,8 +212,22 @@ impl RestClient {
         self.reachable.load(Ordering::Relaxed)
     }
 
+    pub fn outcomes(&self) -> Arc<OutcomeRecorder> {
+        Arc::clone(&self.outcomes)
+    }
+
+    /// One request, its outcome recorded for the health panel. Time spent waiting for the
+    /// request budget is not the exchange's latency and is left out.
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<String, ExchangeError> {
         self.budget.acquire(BUDGET_DEADLINE).await?;
+        let started = std::time::Instant::now();
+        let result = self.send(path, query).await;
+        let served = result.as_ref().err().is_none_or(|e| !e.is_outage());
+        self.outcomes.record(served, started.elapsed());
+        result
+    }
+
+    async fn send(&self, path: &str, query: &[(&str, &str)]) -> Result<String, ExchangeError> {
         let url = format!("{}/{path}", self.base.as_str().trim_end_matches('/'));
         let response = match self.http.get(url).query(query).send().await {
             Ok(r) => r,

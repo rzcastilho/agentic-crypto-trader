@@ -1120,7 +1120,8 @@ fn resume_killed(state: &InstanceViewState) -> String {
 }
 
 /// The whole Instance view page for `state`.
-pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String {
+/// `alerts` is the line with the active alert counts and the link to the alert centre.
+pub fn render(state: &InstanceViewState, session: &str, legacy: &str, alerts: &str) -> String {
     let title = format!(
         "actrader — {} {} ({})",
         state.header.pair, state.header.interval, state.header.state
@@ -1128,6 +1129,7 @@ pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String 
     let mut body = String::new();
     body.push_str("<main>\n");
     body.push_str("<p id=\"costs-link\"><a href=\"/costs\">Costs: fees and AI spend</a></p>\n");
+    body.push_str(alerts);
     // The 001-004 status sections come first (the market header is the first `<header>`).
     body.push_str(legacy);
     body.push_str(&header(state));
