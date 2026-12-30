@@ -327,8 +327,23 @@ impl Gateway {
         tool_schema: &'static str,
         content: ContentParts,
     ) -> Invocation {
-        let started_at = self.clock.now();
         let tier = self.config.tier_of(role);
+        self.invoke_as(role, tier, attempt, deadline, tool_schema, content)
+            .await
+    }
+
+    /// [`Gateway::invoke`] on `tier`: the tier the cycle's settings snapshot gave `role`, not the
+    /// one the gateway was built with (feature 011, FR-028). The model and the price follow it.
+    pub async fn invoke_as(
+        &self,
+        role: AgentRole,
+        tier: ModelTier,
+        attempt: u8,
+        deadline: OffsetDateTime,
+        tool_schema: &'static str,
+        content: ContentParts,
+    ) -> Invocation {
+        let started_at = self.clock.now();
         let model = self.config.model_of(tier).to_owned();
         let finish = |result, usage, transport_retry| Invocation {
             result,

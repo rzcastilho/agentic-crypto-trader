@@ -164,6 +164,7 @@ fn awaiting_approval_and_its_request_id_go_together_and_need_format_6() {
 
     let mut old = rig.v6(0, V2Kind::EntryProposed).awaiting_approval(request);
     old.base.base.versions.record_format = 5;
+    old.strategy_choice = None;
     assert!(old.to_json().is_err(), "format 5 has no awaiting_approval");
 
     // Only an entry proposal can be waiting.
@@ -200,6 +201,7 @@ fn the_two_new_discard_reasons_are_format_6_only() {
 
         let mut old = record.clone();
         old.base.base.versions.record_format = 5;
+        old.strategy_choice = None;
         assert_eq!(old.to_json().unwrap_err().field, "discard.reason");
     }
     drop(writer);
@@ -365,6 +367,7 @@ fn readers_accept_formats_1_to_6_with_approval_entries_among_them() {
     let mut writer = rig.writer();
     let mut v4 = decision_v5(&rig.ids, built.instance_id, 4, V2Kind::Declined);
     v4.base.base.versions.record_format = 4;
+    v4.strategy_choice = None;
     for usage in &mut v4.base.base.usage {
         usage.provider = None;
     }

@@ -23,7 +23,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{App, api_error, reply};
-use crate::approval::threshold::TokenSource;
+use crate::approval::threshold::{RAISE_TOKEN_VALIDITY, TokenSource};
 use crate::clock::{Clock, format_rfc3339};
 use crate::control::desk::DeskHandle;
 use crate::control::request::{
@@ -62,6 +62,19 @@ struct Issued {
     expires_at: OffsetDateTime,
 }
 
+/// What a settings confirmation token is bound to (feature 011, R8): the setting, the value in
+/// force and the new value the Operator was shown, and the form's one-time id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsToken {
+    pub key: String,
+    pub in_force: Decimal,
+    pub new: Decimal,
+    pub request_id: Uuid,
+    pub text: String,
+    pub figures_used: Vec<(String, String)>,
+    pub expires_at: OffsetDateTime,
+}
+
 /// Everything the control routes need beyond the dashboard source.
 #[derive(Clone)]
 pub struct ControlRoutes {
@@ -72,6 +85,7 @@ pub struct ControlRoutes {
     text: TextFn,
     live_text: Arc<OnceLock<LiveTextFn>>,
     issued: Arc<Mutex<HashMap<String, Issued>>>,
+    setting_tokens: Arc<Mutex<HashMap<String, SettingsToken>>>,
 }
 
 impl ControlRoutes {
@@ -89,7 +103,84 @@ impl ControlRoutes {
             text: Arc::new(describe),
             live_text: Arc::default(),
             issued: Arc::default(),
+            setting_tokens: Arc::default(),
         }
+    }
+
+    /// The control desk the settings routes talk to.
+    pub fn desk(&self) -> &DeskHandle {
+        &self.desk
+    }
+
+    /// The injected clock and id generator the routes draw from.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub fn ids(&self) -> &Arc<dyn IdGenerator> {
+        &self.ids
+    }
+
+    /// Issue a confirmation token for a loosening; valid [`RAISE_TOKEN_VALIDITY`] on the injected
+    /// clock and bound to what it names.
+    pub fn issue_setting_token(
+        &self,
+        key: &str,
+        in_force: Decimal,
+        new: Decimal,
+        request_id: Uuid,
+        text: String,
+        figures_used: Vec<(String, String)>,
+    ) -> (String, OffsetDateTime) {
+        let token = self.tokens.next_token();
+        let expires_at = self.clock.now() + RAISE_TOKEN_VALIDITY;
+        self.setting_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                token.clone(),
+                SettingsToken {
+                    key: key.to_owned(),
+                    in_force,
+                    new,
+                    request_id,
+                    text,
+                    figures_used,
+                    expires_at,
+                },
+            );
+        (token, expires_at)
+    }
+
+    /// Spend `token`: single use whatever happens next. `Err` says why it does not count — it is
+    /// unknown or spent, it expired, or it was issued for another setting, value or form.
+    pub fn take_setting_token(
+        &self,
+        token: &str,
+        key: &str,
+        new: Decimal,
+        request_id: Uuid,
+    ) -> Result<SettingsToken, &'static str> {
+        let issued = self
+            .setting_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token)
+            .ok_or("it is unknown or was already used")?;
+        if self.clock.now() >= issued.expires_at {
+            return Err("it expired");
+        }
+        if issued.key != key || issued.new != new || issued.request_id != request_id {
+            return Err("the setting, its value or the form changed since it was shown");
+        }
+        Ok(issued)
+    }
+
+    /// Settings events for the SSE stream.
+    pub fn settings_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::control::desk::SettingsEvent> {
+        self.desk.settings_events()
     }
 
     /// Restate with `text` instead of the plain description.
@@ -139,6 +230,9 @@ pub fn describe(action: &ControlAction) -> String {
             format!("Moves the stop up to {new_stop}.")
         }
         ControlAction::RequestCycle => "Starts a decision cycle now.".to_owned(),
+        ControlAction::ConfigProfileDelete { name } => {
+            format!("Deletes the Configuration Profile {name}.")
+        }
     }
 }
 

@@ -570,6 +570,7 @@ pub fn decision_v5(
 ) -> actrader::audit::record::DecisionRecordV4 {
     let mut record = decision_v6(ids, instance_id, index, kind);
     record.base.base.versions.record_format = 5;
+    record.strategy_choice = None;
     record
 }
 
@@ -592,6 +593,7 @@ pub fn decision_v6(
         .map(|u| u.with_provider("anthropic"))
         .collect();
     record.base.base.versions.record_format = 6;
+    record.strategy_choice = None;
     record
 }
 
@@ -604,5 +606,6 @@ pub fn decision_v7(
 ) -> actrader::audit::record::DecisionRecordV4 {
     let mut record = decision_v6(ids, instance_id, index, kind);
     record.base.base.versions.record_format = 7;
+    record.strategy_choice = None;
     record
 }

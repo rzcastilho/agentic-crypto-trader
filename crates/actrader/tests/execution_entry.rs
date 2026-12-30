@@ -310,3 +310,88 @@ async fn nothing_in_a_run_is_an_order_to_the_exchange() {
     );
     rig.finish().await;
 }
+
+/// Feature 011: an order and a trade carry the profile they ran under (data-model.md
+/// `Execution entries.strategy`), written before the venue call and after the close, and a
+/// repeated submission of the same client order id adds neither an order nor an entry.
+#[tokio::test(start_paused = true)]
+async fn order_and_trade_entries_carry_the_strategy_and_a_resubmission_adds_nothing() {
+    use actrader::audit::record::ExecutionEntry;
+    use serde_json::json;
+
+    let rig = ExecRig::start();
+    rig.feed([MarketTick::Book(book("100.1", "100.2", T0))])
+        .await;
+    let (action, _) = entry(OrderMethod::Limit);
+    let again = action.clone();
+    rig.handle.execute(action).await;
+    rig.feed([MarketTick::Forming(forming_candle(
+        T0,
+        ["100.5", "101", "100.19", "100.4"],
+        "200",
+    ))])
+    .await;
+    assert!(rig.handle.snapshot().await.position.is_some());
+
+    let placed = |entries: &[Value]| {
+        entries
+            .iter()
+            .filter(|e| {
+                e["event"] == "order_request"
+                    && e["operation"] == "place"
+                    && e["order"]["purpose"] == "entry"
+            })
+            .count()
+    };
+    let before = rig.execution_entries();
+    assert_eq!(placed(&before), 1);
+    rig.handle.execute(again).await;
+    let after = rig.execution_entries();
+    assert_eq!(placed(&after), 1, "no second order");
+    // The repeat may be recorded as refused; it places, fills and opens nothing.
+    for e in &after[before.len()..] {
+        assert!(
+            !matches!(
+                e["event"].as_str(),
+                Some("order_request" | "order_update" | "fill" | "position_opened")
+            ),
+            "{e}"
+        );
+    }
+
+    // The stop is touched: the position closes.
+    rig.feed([MarketTick::Book(book(
+        "98",
+        "98.1",
+        T0 + time::Duration::minutes(1),
+    ))])
+    .await;
+    assert_eq!(rig.handle.snapshot().await.position, None);
+    let entries = rig.execution_entries();
+    let first_place = entries
+        .iter()
+        .position(|e| e["event"] == "order_request" && e["operation"] == "place")
+        .expect("an order_request");
+    let first_fill = entries.iter().position(|e| e["event"] == "fill").unwrap();
+    let closed = entries
+        .iter()
+        .position(|e| e["event"] == "position_closed")
+        .expect("a position_closed");
+    assert!(first_place < first_fill && first_fill < closed);
+
+    let expected = json!({"profile": "trend_following", "version": 1, "chosen_style": null});
+    for index in [first_place, closed] {
+        assert_eq!(entries[index]["strategy"], expected, "{}", entries[index]);
+        // The v8 decoder reads it back and writes the same bytes.
+        let entry = ExecutionEntry::from_json(&entries[index].to_string()).unwrap();
+        assert_eq!(entry.strategy, Some(Default::default()));
+        assert_eq!(entry.to_value().unwrap(), entries[index]);
+    }
+    // Only these two carry it.
+    for e in &entries {
+        let carries = matches!(e["event"].as_str(), Some("position_closed"))
+            || (e["event"] == "order_request" && e["operation"] == "place");
+        assert_eq!(e.get("strategy").is_some(), carries, "{e}");
+    }
+    rig.finish().await;
+}

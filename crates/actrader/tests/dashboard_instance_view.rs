@@ -265,6 +265,7 @@ mod approval_panel {
                 evaluation: &evaluation,
                 pair: "BTC/USDT".parse().unwrap(),
                 interval: Interval::M5,
+                expiry: actrader::approval::request::EXPIRY_CAP,
                 time_exit_candles: Some(12),
                 rationale: RATIONALE.to_owned(),
                 concerns: vec!["spread is wider than usual".to_owned()],

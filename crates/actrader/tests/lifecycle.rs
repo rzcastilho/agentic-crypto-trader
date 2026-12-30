@@ -171,7 +171,7 @@ fn status_reports_state_times_and_settings_with_sources() {
     assert_eq!(i["stopped_at"], Value::Null);
     assert_eq!(i["dashboard_address"], s.url.as_str());
     let settings = i["settings"].as_array().unwrap();
-    assert_eq!(settings.len(), 32);
+    assert_eq!(settings.len(), 33);
     let alloc = settings.iter().find(|s| s["key"] == "allocation").unwrap();
     assert_eq!(alloc["source"]["kind"], "command_line");
     // `market` (feature 002), `audit` (feature 003), `ai_credential` and `agent_warnings`

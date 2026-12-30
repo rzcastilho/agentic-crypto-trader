@@ -84,6 +84,9 @@ pub struct ControlFold {
     pub history: Vec<OperatorActionEntry>,
     /// The kill in force; cleared by a done `resume_killed`.
     pub kill: Option<KillProgress>,
+    /// When each settings action came into force, from the `settings_promoted` entry that named
+    /// it. Such an entry adds no history row of its own (feature 011).
+    pub in_force_from: std::collections::BTreeMap<uuid::Uuid, OffsetDateTime>,
 }
 
 impl ControlFold {
@@ -96,7 +99,25 @@ impl ControlFold {
         self.history.iter().find(|a| a.action_id == action_id)
     }
 
+    /// When the settings action `action_id` came into force; `None` while it is pending, never
+    /// took effect, or is not a settings action.
+    pub fn in_force_from(&self, action_id: uuid::Uuid) -> Option<OffsetDateTime> {
+        self.in_force_from.get(&action_id).copied()
+    }
+
     pub fn apply_operator_action(&mut self, entry: &OperatorActionEntry) {
+        if entry.action_type == ActionType::SettingsPromoted {
+            let promoted = entry.settings.as_ref().and_then(|s| s.promoted.as_ref());
+            for (id, at) in promoted.into_iter().flat_map(|p| {
+                p.action_ids
+                    .iter()
+                    .map(|id| (*id, p.in_force_from))
+                    .collect::<Vec<_>>()
+            }) {
+                self.in_force_from.insert(id, at);
+            }
+            return;
+        }
         self.history.push(entry.clone());
         if entry.outcome != Outcome::Done {
             return;

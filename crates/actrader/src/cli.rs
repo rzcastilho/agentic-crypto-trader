@@ -26,6 +26,8 @@ pub struct Cli {
     pub command: Command,
 }
 
+// `start` carries every setting as an option; the value is parsed once and never copied around.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Start a paper Instance in the foreground and serve its dashboard
@@ -48,11 +50,51 @@ pub enum Command {
     Trades(TradesArgs),
     /// Reopen a stopped Instance's dashboard from its stored records, read-only
     Dashboard(DashboardArgs),
+    /// List, show or delete Configuration Profiles
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
     /// Read the Decision Records of an Instance
     Record {
         #[command(subcommand)]
         command: RecordCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommand {
+    /// List the profiles in the account's profiles directory
+    List(ProfileListArgs),
+    /// Show the settings a profile holds and whether it is valid
+    Show(ProfileShowArgs),
+    /// Delete a profile
+    Delete(ProfileDeleteArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileListArgs {
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileShowArgs {
+    /// Profile name, as shown by `actrader profile list`
+    pub name: String,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileDeleteArgs {
+    /// Profile name, as shown by `actrader profile list`
+    pub name: String,
+    /// Do not ask for confirmation (required without a terminal)
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -235,6 +277,14 @@ pub struct StartArgs {
     /// Bid move that triggers an event cycle, 1% to 10% (default 3%)
     #[arg(long, value_name = "PCT", allow_hyphen_values = true)]
     pub event_move: Option<String>,
+    /// Strategy profile: trend_following, mean_reversion, breakout or discretionary (default
+    /// trend_following)
+    #[arg(long, value_name = "NAME")]
+    pub strategy_profile: Option<String>,
+    /// Model tier of an agent role as ROLE=TIER (market_analyst, news_analyst, strategist or
+    /// risk_manager; standard or advanced); repeatable
+    #[arg(long, value_name = "ROLE=TIER")]
+    pub tier: Vec<String>,
     /// Name of a profile in the account's `profiles` directory, layered over `config.toml`
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
@@ -311,6 +361,8 @@ impl StartArgs {
             limits: self.limit.clone(),
             slippage: self.slippage.clone(),
             event_move: self.event_move.clone(),
+            strategy_profile: self.strategy_profile.clone(),
+            tiers: self.tier.clone(),
         };
         let (layer, layer_errors) = raw.parse(&source);
         errors.extend(layer_errors);
@@ -346,6 +398,8 @@ mod tests {
             limit: Vec::new(),
             slippage: None,
             event_move: None,
+            strategy_profile: None,
+            tier: Vec::new(),
             profile: None,
         }
     }

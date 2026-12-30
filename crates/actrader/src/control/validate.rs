@@ -115,6 +115,8 @@ pub fn check(action: &ControlAction, facts: &ControlFacts) -> Applicability {
         ControlAction::CancelEntry { order_id } => check_cancel_entry(*order_id, facts),
         ControlAction::TightenStop { new_stop } => check_tighten_stop(*new_stop, facts),
         ControlAction::RequestCycle => check_request_cycle(facts),
+        // A profile is a file, not the Instance: always applicable (the desk checks the name).
+        ControlAction::ConfigProfileDelete { .. } => Applicability::Applicable,
     }
 }
 

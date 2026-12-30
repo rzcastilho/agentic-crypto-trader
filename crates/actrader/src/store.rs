@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{Clock, format_rfc3339};
+use crate::config::settings::{SettingsInForce, SettingsSnapshot};
 use crate::config::{Allocation, ResolvedConfig, SettingView};
 use crate::control::request::{
     CONTROL_REQUEST_FORMAT, ControlAction, ControlRequest, Origin, PeakFlag,
@@ -68,6 +69,9 @@ pub struct Record {
     pub pid: u32,
     pub started_at: String,
     pub stopped_at: Option<String>,
+    /// The settings in force and pending, kept current by the control desk (feature 011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_snapshot: Option<SettingsSnapshot>,
 }
 
 /// The record shared between the lifecycle code (writer) and the dashboard (reader).
@@ -203,6 +207,10 @@ impl OwnedInstance {
             pid: std::process::id(),
             started_at: now,
             stopped_at: None,
+            settings_snapshot: Some(SettingsSnapshot::of(&SettingsInForce::from_resolved(
+                config,
+                clock.now(),
+            ))),
         };
         let control_dir = match paths.ensure_control_dir(&id) {
             Ok(dir) => dir,
@@ -250,6 +258,19 @@ impl OwnedInstance {
             .map_err(|e| storage_error("write", &self.record_path, &e))?;
         *self.shared.write().expect("record lock poisoned") = next;
         Ok(())
+    }
+
+    /// Persist the settings snapshot in the lifecycle record: on start, on every promotion and on
+    /// every change of the pending set (feature 011). The record is written first and published
+    /// to readers after, like a transition; on a write failure the in-memory record still shows
+    /// the snapshot.
+    pub fn persist_settings(&self, snapshot: SettingsSnapshot) -> Result<(), AppError> {
+        let mut next = self.snapshot();
+        next.settings_snapshot = Some(snapshot);
+        let written = write_record(&self.record_path, &next)
+            .map_err(|e| storage_error("write", &self.record_path, &e));
+        *self.shared.write().expect("record lock poisoned") = next;
+        written
     }
 
     /// Move to `to` in memory only, for when the record file cannot be written: the dashboard
@@ -746,10 +767,11 @@ mod tests {
             "pid",
             "started_at",
             "stopped_at",
+            "settings_snapshot",
         ] {
             assert!(obj.contains_key(key), "missing {key}");
         }
-        assert_eq!(obj.len(), 16, "no extra fields");
+        assert_eq!(obj.len(), 17, "no extra fields");
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["state"], "Starting");
         assert_eq!(json["state_reason"], "starting");
@@ -765,8 +787,8 @@ mod tests {
         let settings = json["settings"].as_array().unwrap();
         assert_eq!(
             settings.len(),
-            32,
-            "six settings, thirteen limits, eleven ai keys, slippage and event_move"
+            33,
+            "six settings, thirteen limits, the strategy profile, eleven ai keys, slippage and event_move"
         );
         for s in settings {
             for k in ["key", "label", "value", "source"] {

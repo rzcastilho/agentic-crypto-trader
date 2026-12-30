@@ -12,6 +12,8 @@ use super::limits::{self, LimitKey, LimitValue, Syntax};
 use super::{
     Allocation, DashboardPort, ProfileName, ResolvedConfig, SettingsLayer, Source, Sourced,
 };
+use crate::agents::roles::{AgentRole, ModelTier};
+use crate::agents::strategy_profiles::StrategyProfile;
 use crate::domain::interval::Interval;
 use crate::domain::mode::{Exchange, Mode};
 use crate::domain::pair::Pair;
@@ -62,8 +64,11 @@ pub fn load_layers(paths: &Paths, profile: Option<&str>) -> (Vec<Layer>, Vec<App
             return (layers, errors);
         }
     };
+    // The name is matched exactly by listing the directory, so a file system that ignores case
+    // cannot let `Cautious` reach `cautious.toml`.
     let path = paths.profile_file(name.as_str());
-    match read_optional(&path) {
+    let exact = file::find_profile_exact(&paths.profiles_dir(), name.as_str());
+    match exact.map_or(Ok(None), |p| read_optional(&p)) {
         Ok(Some(text)) => {
             let source = Source::Profile {
                 name,
@@ -163,6 +168,9 @@ pub fn resolve(pair: Pair, interval: Interval, layers: &[Layer]) -> ResolvedConf
         if let Some(v) = s.event_move {
             config.event_move = stamp(v, &layer.source);
         }
+        if let Some(v) = s.strategy_profile {
+            config.strategy_profile = stamp(v, &layer.source);
+        }
         for (&key, &value) in &s.limits {
             config.limits[key as usize] = stamp(value, &layer.source);
         }
@@ -202,6 +210,9 @@ pub struct RawSettings {
     pub limits: Vec<String>,
     pub slippage: Option<String>,
     pub event_move: Option<String>,
+    pub strategy_profile: Option<String>,
+    /// `ROLE=TIER` strings from `--tier`.
+    pub tiers: Vec<String>,
 }
 
 impl RawSettings {
@@ -230,7 +241,14 @@ impl RawSettings {
                     .iter()
                     .filter_map(|arg| parse_limit_arg(arg, source, &mut errors))
                     .collect(),
-                ai: AiLayer::default(),
+                ai: AiLayer {
+                    tiers: self
+                        .tiers
+                        .iter()
+                        .filter_map(|arg| parse_tier_arg(arg, source, &mut errors))
+                        .collect(),
+                    ..AiLayer::default()
+                },
                 slippage: self
                     .slippage
                     .as_deref()
@@ -239,6 +257,15 @@ impl RawSettings {
                     .event_move
                     .as_deref()
                     .and_then(|t| parse_exec_param(ExecKey::EventMove, t, source, &mut errors)),
+                strategy_profile: self.strategy_profile.as_deref().and_then(|t| {
+                    match StrategyProfile::parse_named(t) {
+                        Ok(profile) => Some(profile),
+                        Err(e) => {
+                            errors.push(refuse("strategy_profile", source, e));
+                            None
+                        }
+                    }
+                }),
             };
         (layer, errors)
     }
@@ -296,6 +323,57 @@ pub fn process_environment_layers() -> (Vec<Layer>, Vec<AppError>) {
 }
 
 /// `KEY=VALUE` from `--limit`; later repeats of a key win when collected into the layer's map.
+/// One `--tier ROLE=TIER`: the role and the tier, or the problem naming the roles and tiers there
+/// are (feature 011, FR-027).
+fn parse_tier_arg(
+    arg: &str,
+    source: &Source,
+    errors: &mut Vec<AppError>,
+) -> Option<(AgentRole, ModelTier)> {
+    let roles = || {
+        AgentRole::ALL
+            .iter()
+            .map(|r| r.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let tiers = || ModelTier::ALL.map(ModelTier::as_str).join(", ");
+    let Some((name, text)) = arg.split_once('=') else {
+        errors.push(refuse(
+            "tier",
+            source,
+            ValueError::new(
+                format!("tier \"{arg}\" is not written as ROLE=TIER"),
+                format!("write --tier ROLE=TIER with ROLE one of {}", roles()),
+            ),
+        ));
+        return None;
+    };
+    let Some(role) = AgentRole::ALL.into_iter().find(|r| r.as_str() == name) else {
+        errors.push(refuse(
+            "tier",
+            source,
+            ValueError::new(
+                format!("tier role \"{name}\" is not recognised"),
+                format!("use one of {}", roles()),
+            ),
+        ));
+        return None;
+    };
+    let Some(tier) = ModelTier::parse(text) else {
+        errors.push(refuse(
+            &format!("tier.{name}"),
+            source,
+            ValueError::new(
+                format!("tier \"{text}\" is not a model tier for the {name} role"),
+                format!("use one of {}", tiers()),
+            ),
+        ));
+        return None;
+    };
+    Some((role, tier))
+}
+
 fn parse_limit_arg(
     arg: &str,
     source: &Source,

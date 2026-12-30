@@ -106,6 +106,7 @@ impl Rig {
             kill: choice.map(|choice| KillDetail { choice }),
             decision_ref: None,
             evaluation: None,
+            settings: None,
             at: AT,
         }
     }
@@ -449,4 +450,115 @@ fn a_done_resume_ends_the_kill_and_a_later_kill_starts_a_new_one() {
     let progress = rig.fold().kill.unwrap();
     assert_eq!(progress.choice, KillChoice::KeepPositions);
     assert_eq!(rig.fold().history.len(), 3);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature 011: settings actions fold; a promotion is "in force from", not a row.
+// ---------------------------------------------------------------------------------------------
+
+impl Rig {
+    /// A body v2 entry for a settings action.
+    fn settings_action(
+        &self,
+        action_type: ActionType,
+        outcome: Outcome,
+        change: actrader::audit::record::SettingsChange,
+    ) -> OperatorActionEntry {
+        let mut entry = self.action(action_type, outcome, None);
+        entry.v = 2;
+        entry.action_id = *self.ids.next_id().as_uuid();
+        entry.after = entry.before.clone();
+        entry.settings = Some(change);
+        entry
+    }
+}
+
+fn change(setting: &str) -> actrader::audit::record::SettingsChange {
+    use actrader::audit::record::{SettingsChange, SettingsChangeKind};
+    SettingsChange {
+        setting: setting.to_owned(),
+        previous: "1%".to_owned(),
+        new: "1.5%".to_owned(),
+        in_force_before: "1%".to_owned(),
+        kind: SettingsChangeKind::Loosen,
+        bound: None,
+        figures_used: vec![],
+        profile: None,
+        profile_values: None,
+        promoted: None,
+    }
+}
+
+#[test]
+fn a_promotion_folds_onto_the_actions_it_names_and_adds_no_history_row() {
+    use actrader::audit::record::SettingsPromoted;
+
+    let rig = Rig::new();
+    let first = rig.settings_action(
+        ActionType::LimitChange,
+        Outcome::Pending,
+        change("risk_per_trade"),
+    );
+    let second = rig.settings_action(
+        ActionType::StrategyProfileChange,
+        Outcome::Pending,
+        change("strategy_profile"),
+    );
+    let at = AT + Duration::minutes(5);
+    let mut promoted = rig.settings_action(
+        ActionType::SettingsPromoted,
+        Outcome::Done,
+        actrader::audit::record::SettingsChange {
+            promoted: Some(SettingsPromoted {
+                action_ids: vec![first.action_id, second.action_id],
+                in_force_from: at,
+            }),
+            ..change("risk_per_trade")
+        },
+    );
+    promoted.confirmation_text = String::new();
+    promoted.confirmation_given = false;
+    let mut writer = rig.writer();
+    for entry in [&first, &second, &promoted] {
+        writer.append_operator_action(entry).unwrap();
+    }
+    drop(writer);
+
+    let fold = rig.fold();
+    // Two rows: the actions themselves, not the promotion.
+    assert_eq!(fold.history.len(), 2);
+    assert_eq!(fold.history[0].action_id, first.action_id);
+    assert_eq!(fold.history[1].action_id, second.action_id);
+    assert!(fold.recorded(promoted.action_id).is_none());
+    // Each one reads "in force from …".
+    assert_eq!(fold.in_force_from(first.action_id), Some(at));
+    assert_eq!(fold.in_force_from(second.action_id), Some(at));
+    assert_eq!(fold.in_force_from(promoted.action_id), None);
+    // Settings actions never change the kill.
+    assert!(fold.kill.is_none());
+}
+
+#[test]
+fn a_pending_action_has_no_in_force_time_and_the_new_action_types_decode() {
+    let rig = Rig::new();
+    let pending = rig.settings_action(
+        ActionType::ModelTierChange,
+        Outcome::Pending,
+        change("tier.strategist"),
+    );
+    let cancelled = rig.settings_action(
+        ActionType::ModelTierChange,
+        Outcome::CancelledPending,
+        change("tier.strategist"),
+    );
+    let mut writer = rig.writer();
+    writer.append_operator_action(&pending).unwrap();
+    writer.append_operator_action(&cancelled).unwrap();
+    drop(writer);
+    let fold = rig.fold();
+    assert_eq!(fold.history.len(), 2);
+    assert_eq!(fold.history[0].action_type, ActionType::ModelTierChange);
+    assert_eq!(fold.history[0].outcome, Outcome::Pending);
+    assert_eq!(fold.history[1].outcome, Outcome::CancelledPending);
+    assert_eq!(fold.in_force_from(pending.action_id), None);
 }

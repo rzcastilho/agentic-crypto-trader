@@ -469,6 +469,7 @@
   function setDisconnected(disconnected, text) {
     var banner = document.getElementById('disconnected');
     window.setTimeout(lockThreshold, 0);
+    window.setTimeout(lockSettings, 0);
     if (banner) {
       banner.hidden = !disconnected;
       if (disconnected) {
@@ -803,6 +804,11 @@
       if (state) { apply(state); }
     });
     source.addEventListener('heartbeat', seen);
+    source.addEventListener('settings', function () {
+      seen();
+      invalidateConfirmations('The settings changed, so the confirmation was closed. Read the cost again before confirming.');
+      refreshSettings();
+    });
     source.addEventListener('activity', function (event) {
       seen();
       onActivity(event);
@@ -1179,6 +1185,250 @@
   if (manualYes) {
     manualYes.addEventListener('click', confirmManual);
     document.getElementById('manual-confirm-no').addEventListener('click', dismissManual);
+  }
+
+  // The settings page (feature 011). Each row has its own form with a one-time request id; every
+  // control is locked while the stream is stale or disconnected, and a submit on a locked control
+  // sends nothing and queues nothing (FR-018). Server text goes in through textContent only.
+  function uuid7() {
+    var bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    var ms = Date.now();
+    for (var i = 5; i >= 0; i--) { bytes[i] = ms % 256; ms = Math.floor(ms / 256); }
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    var hex = Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+  }
+
+  function settingsLocked() {
+    var banner = document.getElementById('disconnected');
+    return !!(banner && !banner.hidden) || stopped;
+  }
+
+  function lockSettings() {
+    var locked = settingsLocked();
+    if (locked) { invalidateConfirmations(null); }
+    var controls = document.querySelectorAll('.setting-form input, .setting-form button');
+    for (var i = 0; i < controls.length; i++) { controls[i].disabled = locked; }
+    var results = document.querySelectorAll('.setting-form .result');
+    if (locked) {
+      for (var j = 0; j < results.length; j++) {
+        results[j].textContent = 'Live updates stopped — the page cannot change settings until they resume.';
+      }
+    }
+  }
+
+  function settingsResult(form, text) {
+    var node = form.querySelector('.result');
+    if (node) { node.textContent = text; }
+  }
+
+  function settingsPost(rest, payload) {
+    var meta = document.querySelector('meta[name="actrader-session"]');
+    return window.fetch('/api/settings/' + rest, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Actrader-Session': meta.getAttribute('content') },
+      body: JSON.stringify(payload)
+    }).then(function (response) {
+      return response.json().then(function (body) { return { status: response.status, body: body }; });
+    });
+  }
+
+  function settingsRefusalText(b) {
+    return b.message || b.accepted || ((b.what || 'The change was not made.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+  }
+
+  function closeConfirmation(form) {
+    var box = form.querySelector('.confirmation');
+    if (box && box.parentNode) { box.parentNode.removeChild(box); }
+  }
+
+  // An open confirmation is only true for the values it was worked out from: drop it when the
+  // settings change or the page can no longer change them.
+  function invalidateConfirmations(note) {
+    var boxes = document.querySelectorAll('.setting-form .confirmation');
+    for (var i = 0; i < boxes.length; i++) {
+      var form = boxes[i].closest('.setting-form');
+      closeConfirmation(form);
+      if (form && note) { settingsResult(form, note); }
+      if (form) { form.setAttribute('data-request-id', uuid7()); }
+    }
+  }
+
+  function applySetting(form, key, payload) {
+    if (settingsLocked()) { closeConfirmation(form); lockSettings(); return; }
+    settingsPost(encodeURIComponent(key), payload).then(function (outcome) {
+      var b = outcome.body || {};
+      closeConfirmation(form);
+      if (outcome.status === 200 && b.outcome === 'pending') {
+        settingsResult(form, 'Recorded. It takes effect ' + b.takes_effect + '.');
+      } else if (outcome.status === 200) {
+        settingsResult(form, b.outcome === 'cancelled_pending' ? 'The pending change was cancelled.' : 'Nothing needed changing.');
+      } else if (b.reason === 'stale') {
+        settingsResult(form, 'The setting changed while you were reading (now ' + b.in_force_now + '). ' + settingsRefusalText(b));
+      } else {
+        settingsResult(form, settingsRefusalText(b));
+      }
+      form.setAttribute('data-request-id', uuid7());
+    }).catch(function () {
+      settingsResult(form, 'The change could not be sent. Nothing was changed.');
+    });
+  }
+
+  function showConfirmation(form, key, payload, preview) {
+    closeConfirmation(form);
+    var confirmation = preview.confirmation;
+    var box = document.createElement('div');
+    box.className = 'confirmation';
+    box.setAttribute('role', 'alertdialog');
+    var text = document.createElement('p');
+    text.className = 'confirmation-text';
+    text.textContent = confirmation ? confirmation.text : 'Apply this change?';
+    box.appendChild(text);
+    if (confirmation && confirmation.figures_used && confirmation.figures_used.length) {
+      var list = document.createElement('ul');
+      confirmation.figures_used.forEach(function (pair) {
+        var item = document.createElement('li');
+        item.textContent = pair[0] + ': ' + pair[1];
+        list.appendChild(item);
+      });
+      box.appendChild(list);
+    }
+    (preview.warnings || []).forEach(function (warning) {
+      var note = document.createElement('p');
+      note.className = 'warning';
+      note.textContent = 'Warning: ' + warning;
+      box.appendChild(note);
+    });
+    var yes = document.createElement('button');
+    yes.type = 'button';
+    yes.className = 'confirm-yes';
+    yes.textContent = confirmation ? 'Confirm and loosen' : 'Apply';
+    var no = document.createElement('button');
+    no.type = 'button';
+    no.className = 'confirm-no';
+    no.textContent = 'Dismiss';
+    yes.addEventListener('click', function () {
+      payload.confirm_token = confirmation ? confirmation.token : null;
+      applySetting(form, key, payload);
+    });
+    // Dismissing sends nothing: no token is spent and nothing is recorded or queued.
+    no.addEventListener('click', function () {
+      closeConfirmation(form);
+      form.setAttribute('data-request-id', uuid7());
+      settingsResult(form, 'Dismissed. Nothing was changed.');
+    });
+    box.appendChild(yes);
+    box.appendChild(no);
+    form.appendChild(box);
+    settingsResult(form, '');
+  }
+
+  function submitSetting(form, event) {
+    event.preventDefault();
+    if (settingsLocked()) { lockSettings(); return; }
+    var key = form.getAttribute('data-key');
+    var payload = { request_id: form.getAttribute('data-request-id') || uuid7(), value: form.elements.value.value.trim(), confirm_token: null };
+    settingsPost(encodeURIComponent(key) + '/preview', { request_id: payload.request_id, value: payload.value }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        settingsResult(form, settingsRefusalText(b));
+        return;
+      }
+      if (b.confirmation || (b.warnings && b.warnings.length)) {
+        showConfirmation(form, key, payload, b);
+      } else {
+        applySetting(form, key, payload);
+      }
+    }).catch(function () {
+      settingsResult(form, 'The change could not be sent. Nothing was changed.');
+    });
+  }
+
+  // Save as profile (feature 011, user story 6): preview first; an existing profile is replaced
+  // only after its old and new values are read and confirmed.
+  function submitProfile(form, event) {
+    event.preventDefault();
+    if (settingsLocked()) { lockSettings(); return; }
+    var name = form.elements.name.value.trim();
+    var requestId = form.getAttribute('data-request-id') || uuid7();
+    settingsPost('profile/preview', { request_id: requestId, name: name }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) { settingsResult(form, settingsRefusalText(b)); return; }
+      var save = function () {
+        settingsPost('profile', { request_id: requestId, name: name, confirm_token: b.token }).then(function (done) {
+          var d = done.body || {};
+          closeConfirmation(form);
+          form.setAttribute('data-request-id', uuid7());
+          if (done.status === 200) {
+            settingsResult(form, (d.outcome === 'overwritten' ? 'Replaced profile ' : 'Saved profile ') + d.name + ' at ' + d.path + '. This Instance did not change.');
+          } else {
+            settingsResult(form, settingsRefusalText(d));
+          }
+        }).catch(function () { settingsResult(form, 'The profile could not be sent. Nothing was saved.'); });
+      };
+      if (!b.exists) { save(); return; }
+      closeConfirmation(form);
+      var box = document.createElement('div');
+      box.className = 'confirmation';
+      var text = document.createElement('p');
+      text.textContent = b.text;
+      var yes = document.createElement('button');
+      yes.type = 'button';
+      yes.textContent = 'Replace profile';
+      var no = document.createElement('button');
+      no.type = 'button';
+      no.textContent = 'Dismiss';
+      yes.addEventListener('click', save);
+      no.addEventListener('click', function () {
+        closeConfirmation(form);
+        form.setAttribute('data-request-id', uuid7());
+        settingsResult(form, 'Dismissed. Nothing was saved.');
+      });
+      box.appendChild(text);
+      box.appendChild(yes);
+      box.appendChild(no);
+      form.appendChild(box);
+      settingsResult(form, '');
+    }).catch(function () { settingsResult(form, 'The profile could not be sent. Nothing was saved.'); });
+  }
+
+  (function () {
+    var forms = document.querySelectorAll('.profile-form');
+    for (var i = 0; i < forms.length; i++) {
+      (function (form) { form.addEventListener('submit', function (event) { submitProfile(form, event); }); })(forms[i]);
+    }
+  })();
+
+  function refreshSettings() {
+    if (!document.querySelector('main.settings')) { return; }
+    window.fetch('/api/settings').then(function (response) { return response.json(); }).then(function (data) {
+      (data.settings || []).forEach(function (row) {
+        var article = document.querySelector('.setting[data-key="' + row.key + '"]');
+        if (!article) { return; }
+        var value = article.querySelector('[data-field="value"]');
+        if (value) { value.textContent = row.value; }
+        var sourceNode = article.querySelector('[data-field="source"]');
+        if (sourceNode) { sourceNode.textContent = 'Source: ' + row.source_label; }
+        var badge = article.querySelector('[data-field="pending"]');
+        if (row.pending && !badge) {
+          badge = document.createElement('p');
+          badge.setAttribute('data-field', 'pending');
+          badge.className = 'badge';
+          article.insertBefore(badge, article.querySelector('form'));
+        }
+        if (badge) {
+          if (row.pending) { badge.textContent = 'Pending: ' + row.pending.value + ' — takes effect ' + (row.pending.takes_effect || 'at the next candle close'); }
+          else if (badge.parentNode) { badge.parentNode.removeChild(badge); }
+        }
+      });
+    }).catch(function () {});
+  }
+
+  var settingForms = document.querySelectorAll('.setting-form');
+  for (var sf = 0; sf < settingForms.length; sf++) {
+    (function (form) { form.addEventListener('submit', function (event) { submitSetting(form, event); }); })(settingForms[sf]);
   }
   connect();
 })();

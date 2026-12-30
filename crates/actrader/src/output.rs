@@ -50,16 +50,156 @@ fn table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String {
     out
 }
 
+/// A change waiting for the next candle close, as `status` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingView {
+    pub value: String,
+    /// `about HH:MM UTC`; `null` once the Instance stopped before the change came into force.
+    pub takes_effect: Option<String>,
+    pub never_took_effect: bool,
+}
+
+impl PendingView {
+    /// The words after `pending: `.
+    fn text(&self) -> String {
+        match &self.takes_effect {
+            Some(at) => format!("pending: {}, takes effect {at}", self.value),
+            None => format!(
+                "pending: {}, never took effect (the Instance stopped first)",
+                self.value
+            ),
+        }
+    }
+}
+
+/// One setting of `status`: the row of the record, with the value and source in force now when
+/// the lifecycle record holds a settings snapshot, and what is pending (feature 011, FR-034).
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusSetting {
+    #[serde(flatten)]
+    pub view: SettingView,
+    pub pending: Option<PendingView>,
+}
+
+/// The record's settings with the snapshot's values in force and the pending ones.
+pub fn status_settings(record: &Record) -> Vec<StatusSetting> {
+    let snapshot = record.settings_snapshot.as_ref();
+    let live = !matches!(
+        record.state,
+        InstanceState::Stopped | InstanceState::Failed | InstanceState::Stopping
+    );
+    record
+        .settings
+        .iter()
+        .map(|row| {
+            let snap_key = row
+                .key
+                .strip_prefix("ai.tier.")
+                .map_or_else(|| row.key.clone(), |role| format!("tier.{role}"));
+            let mut view = row.clone();
+            let mut pending = None;
+            if let Some(snapshot) = snapshot {
+                if let Some(held) = snapshot.in_force.iter().find(|r| r.key == snap_key) {
+                    view.value.clone_from(&held.value);
+                    view.source = held.source.clone();
+                }
+                pending = snapshot
+                    .pending
+                    .iter()
+                    .find(|p| p.key == snap_key)
+                    .map(|p| PendingView {
+                        value: p.value.clone(),
+                        takes_effect: live
+                            .then(|| {
+                                snapshot
+                                    .promote_at
+                                    .as_deref()
+                                    .and_then(|at| {
+                                        time::OffsetDateTime::parse(
+                                            at,
+                                            &time::format_description::well_known::Rfc3339,
+                                        )
+                                        .ok()
+                                    })
+                                    .map(|at| {
+                                        format!("about {:02}:{:02} UTC", at.hour(), at.minute())
+                                    })
+                            })
+                            .flatten(),
+                        never_took_effect: !live,
+                    });
+            }
+            StatusSetting { view, pending }
+        })
+        .collect()
+}
+
+/// What a limit looser than its default costs, for the suffix of its row (feature 011, FR-032):
+/// the allocation is the capital, and no market figure is used.
+fn looser_than_default(record: &Record, row: &crate::config::SettingView) -> Option<String> {
+    use crate::config::limits::{self, ChangeKind};
+    use rust_decimal::Decimal;
+    let key = LimitKey::from_key(&row.key)?;
+    let number = |text: &str| {
+        text.trim_end_matches(|c: char| !c.is_ascii_digit())
+            .parse::<Decimal>()
+            .ok()
+    };
+    let value = number(&row.value)?;
+    let default = key.spec().default;
+    if limits::direction(key, default, value) != ChangeKind::Loosen {
+        return None;
+    }
+    let pct = |k: LimitKey| {
+        record
+            .settings
+            .iter()
+            .find(|s| s.key == k.key())
+            .and_then(|s| number(&s.value))
+            .unwrap_or(k.spec().default)
+    };
+    let allocation = record.allocation.to_string().parse::<Decimal>().ok()?;
+    let figures = crate::control::consequence::ConsequenceFigures {
+        quote_asset: record.pair.quote().to_owned(),
+        allocation,
+        capital: allocation,
+        capital_day_start: allocation,
+        peak_equity: allocation,
+        loss_today: Decimal::ZERO,
+        drawdown_now: Decimal::ZERO,
+        entries_today: 0,
+        last_price: None,
+        avg_traded_value_per_interval: None,
+        interval: record.interval,
+        risk_per_trade_pct: pct(LimitKey::RiskPerTrade),
+        position_value_cap_pct: pct(LimitKey::PositionValueCap),
+        daily_loss_pct: pct(LimitKey::InstanceDailyLoss),
+        drawdown_pct: pct(LimitKey::InstanceDrawdown),
+    };
+    Some(format!(
+        "looser than default \u{2014} {}",
+        crate::control::consequence::startup_phrase(key, default, value, &figures)
+    ))
+}
+
 /// The settings table and the limits table, each row with its source.
 fn settings_tables(record: &Record) -> String {
     let mut settings = Vec::new();
     let mut limits = Vec::new();
-    for s in &record.settings {
+    for effective in status_settings(record) {
+        let s = &effective.view;
         let mut value = s.value.clone();
         if s.key == "allocation" {
             value = format!("{value} {}", record.pair.quote());
         }
-        let cells = [s.label.clone(), value, s.source.label()];
+        let mut source = s.source.label();
+        if let Some(suffix) = looser_than_default(record, s) {
+            source = format!("{source}  {suffix}");
+        }
+        if let Some(pending) = &effective.pending {
+            source = format!("{source}  {}", pending.text());
+        }
+        let cells = [s.label.clone(), value, source];
         if LimitKey::from_key(&s.key).is_some() {
             limits.push(cells);
         } else {
@@ -950,7 +1090,7 @@ struct InstanceStatus<'a> {
     state_changed_at: &'a str,
     started_at: &'a str,
     stopped_at: Option<&'a str>,
-    settings: &'a [SettingView],
+    settings: Vec<StatusSetting>,
 }
 
 #[derive(Serialize)]
@@ -1041,7 +1181,7 @@ pub fn status_json_halts(
             state_changed_at: &record.state_changed_at,
             started_at: &record.started_at,
             stopped_at: record.stopped_at.as_deref(),
-            settings: &record.settings,
+            settings: status_settings(record),
         },
         market,
         audit,
@@ -2527,6 +2667,8 @@ fn outcome_text(outcome: crate::control::request::Outcome) -> &'static str {
         Outcome::Done => "done",
         Outcome::NoChange => "no_change",
         Outcome::Refused => "refused",
+        Outcome::Pending => "pending",
+        Outcome::CancelledPending => "cancelled_pending",
     }
 }
 
@@ -2783,6 +2925,7 @@ mod tests {
             pid: 1,
             started_at: "2026-12-20T12:00:00Z".to_owned(),
             stopped_at: None,
+            settings_snapshot: None,
         }
     }
 
@@ -3023,9 +3166,9 @@ mod tests {
         assert_eq!(i["exchange"], "binance");
         assert_eq!(i["stopped_at"], serde_json::Value::Null);
         let settings = i["settings"].as_array().unwrap();
-        assert_eq!(settings.len(), 32);
+        assert_eq!(settings.len(), 33);
         for s in settings {
-            assert_eq!(s.as_object().unwrap().len(), 4);
+            assert_eq!(s.as_object().unwrap().len(), 5);
             assert!(s["value"].is_string());
             assert!(s["source"]["kind"].is_string());
         }

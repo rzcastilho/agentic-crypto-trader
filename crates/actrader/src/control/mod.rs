@@ -6,6 +6,7 @@
 
 pub mod banner;
 pub mod confirm;
+pub mod consequence;
 pub mod desk;
 pub mod flatten;
 pub mod fold;

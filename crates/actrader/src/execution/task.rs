@@ -8,7 +8,7 @@
 //! sidecars. This file holds the shell and the generic effect application; the rules that decide
 //! which orders to place or cancel arrive with the stories.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +42,7 @@ use crate::audit::execution_entry::{
     PositionRecord, ProtectionCorrected, ProtectionRestored,
 };
 use crate::audit::paper_account_file::{self, PaperAccountFile, TRAIL_UNWRITABLE_UNPROTECTED};
+use crate::audit::record::StrategyChoice;
 use crate::audit::risk_state_file;
 use crate::audit::trail::{TrailError, TrailWriter};
 use crate::clock::Clock;
@@ -56,6 +57,9 @@ use crate::policy::risk_state::{InstanceRiskState, OpenPosition};
 
 /// How often the task checks its own state without a market event (FR-018).
 pub const SUPERVISION_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The placement window until a cycle's snapshot says otherwise: the RP-9 default (feature 011).
+pub const DEFAULT_PLACEMENT_WINDOW: Duration = Duration::from_secs(60);
 
 /// A protection-path append that failed is retried at most this many more times (spec FR-014).
 pub const PROTECTION_APPEND_RETRIES: u32 = 2;
@@ -120,6 +124,10 @@ enum Command {
     Execute(Box<ExecutableAction>, oneshot::Sender<ExecutionReport>),
     CycleStarted(Decimal),
     CycleEnded(Decimal),
+    /// The strategy profile cycle `Uuid` ran under (feature 011, FR-026).
+    CycleStrategy(Uuid, StrategyChoice),
+    /// The placement window the running cycle's snapshot holds (feature 011, research R6).
+    CyclePlacementWindow(Duration),
     Snapshot(oneshot::Sender<PositionSnapshot>),
     StopMonitoring(oneshot::Sender<()>),
     /// The Operator killed (`true`) or resumed (`false`) the Instance: while killed, no entry is
@@ -158,6 +166,19 @@ impl ExecutionHandle {
     /// A cycle started at best bid `bid`.
     pub fn cycle_started(&self, bid: Decimal) {
         let _ = self.commands.send(Command::CycleStarted(bid));
+    }
+
+    /// The cycle `cycle_id` ran under `choice`: the orders and trades it leads to carry it.
+    /// Sent before the cycle's action, so the task has it when the action is executed.
+    pub fn cycle_strategy(&self, cycle_id: Uuid, choice: StrategyChoice) {
+        let _ = self.commands.send(Command::CycleStrategy(cycle_id, choice));
+    }
+
+    /// The placement window in force for the cycle now running, read from its settings snapshot
+    /// (never from a pending change). Sent before the cycle's action: an entry placed from then on
+    /// keeps this window, whatever is promoted while it is in flight (feature 011, research R6).
+    pub fn cycle_placement_window(&self, window: Duration) {
+        let _ = self.commands.send(Command::CyclePlacementWindow(window));
     }
 
     /// The cycle ended; `bid` is the best bid then.
@@ -398,6 +419,19 @@ pub struct Core {
     halted: bool,
     /// The Operator killed the Instance: entries are refused (feature 010).
     killed: bool,
+    /// The profile of the latest cycle that reached the Executor (feature 011).
+    cycle_strategy: Option<(Uuid, StrategyChoice)>,
+    /// The profile of the latest entry placed; a position opened by it is stamped with it.
+    entry_strategy: Option<StrategyChoice>,
+    /// The profile each position was entered under, kept until the task stops.
+    position_strategies: HashMap<Uuid, StrategyChoice>,
+    /// The placement window of the latest cycle snapshot: what the next entry captures.
+    placement_window: Duration,
+    /// The window each resting entry captured when it was placed (research R6).
+    entry_windows: std::collections::BTreeMap<ClientOrderId, Duration>,
+    /// When the open position must have its protective stop confirmed, from the window its entry
+    /// captured; cleared once the stop stands.
+    protection_deadline: Option<(Uuid, OffsetDateTime)>,
     /// Operator and kill sales issued so far: each gets its own client order id.
     control_sequence: u32,
     /// Evaluations of the Operator or kill phases whose approval was used: one approval covers
@@ -459,6 +493,12 @@ impl Core {
             trail_seq: 0,
             halted: false,
             killed: false,
+            cycle_strategy: None,
+            entry_strategy: None,
+            position_strategies: HashMap::new(),
+            placement_window: DEFAULT_PLACEMENT_WINDOW,
+            entry_windows: std::collections::BTreeMap::new(),
+            protection_deadline: None,
             control_sequence: 0,
             used_control_approvals: BTreeSet::new(),
             suspended: false,
@@ -640,6 +680,10 @@ impl Core {
                 let _ = reply.send(report);
             }
             Command::CycleStarted(bid) => self.monitor.on_cycle_started(bid),
+            Command::CycleStrategy(cycle_id, choice) => {
+                self.cycle_strategy = Some((cycle_id, choice));
+            }
+            Command::CyclePlacementWindow(window) => self.placement_window = window,
             Command::CycleEnded(bid) => {
                 self.last_bid.get_or_insert(bid);
                 let open = self.position.as_ref().is_some_and(|p| p.is_open());
@@ -668,6 +712,7 @@ impl Core {
     }
 
     fn on_tick(&mut self, tick: MarketTick) {
+        self.enforce_placement_window();
         let observation = match tick {
             MarketTick::Book(book) => {
                 self.last_bid = Some(book.bid);
@@ -858,6 +903,7 @@ impl Core {
                 }
             }
         }
+        self.enforce_placement_window();
         self.write_sidecar();
     }
 
@@ -905,6 +951,35 @@ impl Core {
 
     // -- recording --------------------------------------------------------------------------
 
+    /// The profile an order or trade entry carries: the one its position was entered under, else
+    /// the one of its own cycle, else the one of the latest entry; `trend_following@1` when none
+    /// was told (FR-026).
+    fn strategy_of(&mut self, entry: &ExecutionEntry) -> StrategyChoice {
+        let own = entry.cycle_id.and_then(|cycle| {
+            self.cycle_strategy
+                .filter(|(id, _)| *id == cycle)
+                .map(|(_, choice)| choice)
+        });
+        let placing = matches!(
+            &entry.event,
+            ExecutionEvent::OrderRequest(OrderRequest {
+                operation: OrderOperation::Place,
+                ..
+            })
+        );
+        if placing && own.is_some() {
+            self.entry_strategy = own;
+        }
+        let known = entry
+            .position_id
+            .and_then(|id| self.position_strategies.get(&id).copied());
+        let choice = known.or(own).or(self.entry_strategy).unwrap_or_default();
+        if let Some(id) = entry.position_id {
+            self.position_strategies.entry(id).or_insert(choice);
+        }
+        choice
+    }
+
     fn next_id(&self) -> InstanceId {
         self.ids.next_id()
     }
@@ -931,6 +1006,15 @@ impl Core {
         entry.position_id = position_id;
         entry.cycle_id = cycle_id;
         entry.origin = origin;
+        if matches!(
+            &entry.event,
+            ExecutionEvent::OrderRequest(OrderRequest {
+                operation: OrderOperation::Place,
+                ..
+            }) | ExecutionEvent::PositionClosed(_)
+        ) {
+            entry.strategy = Some(self.strategy_of(&entry));
+        }
         let mut attempts_left = retries;
         loop {
             let result = match self.trail.lock() {
@@ -1145,6 +1229,11 @@ impl Core {
             && matches!(outcome, PlaceOutcome::Accepted)
         {
             stored.reservation = order.reservation;
+        }
+        // The entry keeps the window of the snapshot it was decided under (research R6).
+        if order.purpose == OrderPurpose::Entry && matches!(outcome, PlaceOutcome::Accepted) {
+            self.entry_windows
+                .insert(order.client_id.clone(), self.placement_window);
         }
         self.write_sidecar();
         Ok(result)
@@ -1702,6 +1791,7 @@ impl Core {
                 decision_ref: Some(plan.decision_ref.clone()),
             })
         };
+        let opens = opening.is_some();
         let fill = self.apply_fill(client_id, draft, opening)?;
         if protected {
             self.record_position_changed(PositionChangeWhy::EntryFill);
@@ -1709,7 +1799,53 @@ impl Core {
         } else {
             self.place_protection();
         }
+        if opens {
+            self.arm_protection_deadline(client_id);
+        }
         Ok(fill)
+    }
+
+    /// The window a first entry fill starts: the one its entry captured when it was placed, never
+    /// the current snapshot's. A stop confirmed in the same step leaves no deadline (research R6).
+    fn arm_protection_deadline(&mut self, client_id: &ClientOrderId) {
+        let window = self
+            .entry_windows
+            .remove(client_id)
+            .unwrap_or(self.placement_window);
+        self.protection_deadline = self
+            .position
+            .as_ref()
+            .filter(|p| p.is_open() && p.stop_order_id.is_none())
+            .and_then(|p| {
+                let window = time::Duration::try_from(window).ok()?;
+                Some((p.position_id, self.clock.now() + window))
+            });
+    }
+
+    #[cfg(test)]
+    fn command_placement_window(&mut self, window: Duration) {
+        self.placement_window = window;
+    }
+
+    /// An open position whose protective stop is still not confirmed when its window ends is
+    /// sold at market and the Instance halts, as when the stop is rejected twice (FR-017,
+    /// Constitution II). Skipped when halted: the forced exit needs its record first (FR-014).
+    fn enforce_placement_window(&mut self) {
+        let Some((position_id, deadline)) = self.protection_deadline else {
+            return;
+        };
+        let unconfirmed = self.position.as_ref().is_some_and(|p| {
+            p.is_open() && p.position_id == position_id && p.stop_order_id.is_none()
+        });
+        if !unconfirmed {
+            self.protection_deadline = None;
+            return;
+        }
+        if self.halted || self.clock.now() < deadline {
+            return;
+        }
+        self.protection_deadline = None;
+        self.forced_exit("the protective stop was not confirmed within the placement window");
     }
 
     /// Decides a system rule against the state as it is now.
@@ -1901,12 +2037,14 @@ impl Core {
         };
         if !order.status.is_live() {
             self.plans.remove(client_id);
+            self.entry_windows.remove(client_id);
             return;
         }
         if self.cancel_order(client_id, reason, false).is_err() {
             return;
         }
         let plan = self.plans.remove(client_id);
+        self.entry_windows.remove(client_id);
         let held = self
             .position
             .clone()
@@ -2696,5 +2834,96 @@ mod tests {
         let before = rig.events().len();
         core.supervise();
         assert_eq!(rig.events().len(), before);
+    }
+
+    // -- placement window per entry (feature 011, research R6) ---------------------------------
+
+    /// An open position of 2 at 100 with its stop not yet confirmed, opened by the entry placed
+    /// under `window`; the window is then changed to 10 s.
+    fn unconfirmed_position(rig: &Rig, window: Duration) -> (Core, ClientOrderId) {
+        let mut core = rig.core();
+        core.start();
+        core.last_bid = Some(dec("100"));
+        core.last_ask = Some(dec("100.1"));
+        core.command_placement_window(window);
+        let order = entry_order(&core, 0, "100", "2", "202");
+        let client_id = order.client_id.clone();
+        core.place_order(order, false).unwrap();
+        core.command_placement_window(Duration::from_secs(10));
+        core.apply_fill(&client_id, &maker_fill("100", "2"), Some(opening()))
+            .unwrap();
+        core.arm_protection_deadline(&client_id);
+        (core, client_id)
+    }
+
+    #[test]
+    fn an_entry_keeps_the_window_it_was_placed_under_and_the_next_one_takes_the_new_value() {
+        let rig = Rig::new();
+        let mut core = rig.core();
+        core.start();
+        core.command_placement_window(Duration::from_secs(30));
+        let first = entry_order(&core, 0, "100", "1", "101");
+        let first_id = first.client_id.clone();
+        core.place_order(first, false).unwrap();
+        core.command_placement_window(Duration::from_secs(10));
+        let second = entry_order(&core, 1, "99", "1", "100");
+        let second_id = second.client_id.clone();
+        core.place_order(second, false).unwrap();
+        assert_eq!(core.entry_windows[&first_id], Duration::from_secs(30));
+        assert_eq!(core.entry_windows[&second_id], Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_stop_not_confirmed_waits_the_captured_window_not_the_promoted_one() {
+        let rig = Rig::new();
+        let (mut core, _) = unconfirmed_position(&rig, Duration::from_secs(30));
+        assert_eq!(
+            core.protection_deadline.map(|(_, at)| at),
+            Some(T0 + time::Duration::seconds(30)),
+            "30 s from the fill, though 10 s is in force now"
+        );
+        rig.clock.advance(Duration::from_secs(29));
+        core.enforce_placement_window();
+        assert!(
+            core.position().unwrap().is_open(),
+            "still inside the window"
+        );
+        assert!(rig.halts.lock().unwrap().is_empty());
+
+        rig.clock.advance(Duration::from_secs(1));
+        core.enforce_placement_window();
+        assert!(!core.position().unwrap().is_open(), "sold at market");
+        assert!(rig.events().contains(&"position_closed".to_owned()));
+        let halts = rig.halts.lock().unwrap().clone();
+        assert_eq!(halts.len(), 1);
+        assert!(
+            halts[0].contains("placement window"),
+            "reason: {}",
+            halts[0]
+        );
+        assert!(core.account().invariants_hold());
+    }
+
+    #[test]
+    fn a_confirmed_stop_leaves_no_deadline() {
+        let rig = Rig::new();
+        let (mut core, _) = unconfirmed_position(&rig, Duration::from_secs(30));
+        core.place_protection();
+        assert_eq!(core.protective_orders().len(), 2);
+        rig.clock.advance(Duration::from_secs(300));
+        core.enforce_placement_window();
+        assert!(core.protection_deadline.is_none());
+        assert!(core.position().unwrap().is_open());
+        assert!(rig.halts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_halted_task_does_not_sell_on_the_deadline() {
+        let rig = Rig::new();
+        let (mut core, _) = unconfirmed_position(&rig, Duration::from_secs(30));
+        core.halted = true;
+        rig.clock.advance(Duration::from_secs(60));
+        core.enforce_placement_window();
+        assert!(core.position().unwrap().is_open(), "no unrecorded order");
     }
 }

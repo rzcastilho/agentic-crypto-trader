@@ -18,8 +18,8 @@ use actrader::execution::executor::ExecutableAction;
 use actrader::execution::fill_model::Observation;
 use actrader::execution::monitor::{MonitorContext, MonitorState, on_tick};
 use actrader::execution::{
-    ClientOrderId, Costs, CycleKey, Fill, FillDraft, FillTrigger, Liquidity, NewOrder, Order,
-    OrderKind, OrderPurpose, Origin, PaperVenue, Position, RecordRef,
+    ClientOrderId, Costs, CycleKey, FaultPlan, Fill, FillDraft, FillTrigger, Liquidity, NewOrder,
+    Order, OrderKind, OrderPurpose, Origin, PaperVenue, Position, RecordRef,
 };
 use actrader::market::MarketTick;
 use actrader::policy::input::OrderMethod;
@@ -541,5 +541,81 @@ async fn a_stop_reacts_within_a_hundred_milliseconds_in_process() {
          plan goal < 100 ms"
     );
     assert_eq!(closed(&rig.execution_entries())["exit_type"], "stop");
+    rig.finish().await;
+}
+
+// -- Placement window per entry (feature 011, research R6) -----------------------------------
+//
+// The placement window is how long a filled entry may stand without a confirmed protective stop.
+// The cycle's snapshot hands it to the Executor before the entry; the entry keeps it. A window
+// that is promoted while the entry is in flight changes the next entry, never this one.
+
+/// The window the cycle that decides the entry runs under, then the one promoted after it.
+const WINDOW_AT_ENTRY: StdDuration = StdDuration::from_secs(30);
+const WINDOW_AFTER_PROMOTION: StdDuration = StdDuration::from_secs(10);
+
+/// An entry placed under a 30 s window, a promotion to 10 s while it rests, then its fill.
+async fn entry_in_flight_across_a_promotion(rig: &ExecRig) {
+    rig.feed([MarketTick::Book(book("100.1", "100.2", T0))])
+        .await;
+    rig.handle.cycle_placement_window(WINDOW_AT_ENTRY);
+    rig.handle.execute(entry(Some(12))).await;
+    // The next cycle's snapshot carries the promoted value; the entry is still resting.
+    rig.handle.cycle_placement_window(WINDOW_AFTER_PROMOTION);
+    rig.feed([MarketTick::Forming(forming_candle(
+        T0,
+        ["100.5", "101", "100.19", "100.4"],
+        "200",
+    ))])
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_promoted_while_an_entry_rests_does_not_disturb_its_protection() {
+    let rig = ExecRig::start();
+    entry_in_flight_across_a_promotion(&rig).await;
+
+    let position = rig
+        .handle
+        .snapshot()
+        .await
+        .position
+        .expect("the entry filled");
+    assert_eq!(position.quantity, px("4.173"));
+    // The stop was confirmed in the fill's own step, so no deadline stands, whichever window.
+    rig.harness.advance_all(WINDOW_AT_ENTRY * 2).await;
+    rig.settle().await;
+    assert!(rig.handle.snapshot().await.position.is_some());
+    assert!(rig.halts.lock().unwrap().is_empty(), "nothing halted");
+    let entries = rig.execution_entries();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e["event"] == "order_request"
+                && e["operation"] == "place"
+                && e["order"]["purpose"] == "forced_exit")
+            .count(),
+        0,
+        "no market sale"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_not_confirmed_still_sells_at_market_and_halts_whatever_the_window() {
+    // Unchanged from 006 (Constitution II): a stop rejected twice is not waited for.
+    let rig = ExecRig::start_with_faults(FaultPlan::none().reject(OrderPurpose::ProtectiveStop, 2));
+    entry_in_flight_across_a_promotion(&rig).await;
+
+    assert_eq!(
+        rig.handle.snapshot().await.position,
+        None,
+        "the position was sold"
+    );
+    let entries = rig.execution_entries();
+    assert_eq!(closed(&entries)["exit_type"], "forced");
+    let halts = rig.halts.lock().unwrap().clone();
+    assert_eq!(halts.len(), 1);
+    assert!(halts[0].contains("protection"), "reason: {}", halts[0]);
     rig.finish().await;
 }

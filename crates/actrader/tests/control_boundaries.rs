@@ -51,10 +51,11 @@ fn mentions(text: &str, word: &str) -> bool {
 }
 
 /// The top-level modules of this crate that `src/control/` may import from.
-const ALLOWED: [&str; 8] = [
+const ALLOWED: [&str; 9] = [
     "approval",
     "audit",
     "clock",
+    "config",
     "control",
     "domain",
     "execution",
@@ -148,4 +149,65 @@ fn the_scan_helper_matches_whole_tokens_only() {
     assert!(!mentions("use crate::gateway_extra;", "crate::gateway"));
     assert!(!mentions("let hypertext = 1;", "hyper"));
     assert!(mentions("use hyper::Body;", "hyper"));
+}
+
+// ---- Feature 011: settings are written only by the desk (FR-031, research R15) ----------------
+
+/// Every Rust file of `src/<relative>`: a directory is scanned whole, a file alone.
+fn sources(relative: &str) -> Vec<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join(relative);
+    let mut files = Vec::new();
+    if path.is_dir() {
+        rust_files(&path, &mut files);
+    } else {
+        files.push(path);
+    }
+    assert!(!files.is_empty(), "nothing to scan at src/{relative}");
+    files
+}
+
+#[test]
+fn the_settings_and_consequence_modules_import_no_gateway_or_provider() {
+    let forbidden = [
+        "crate::gateway",
+        "reqwest",
+        "anthropic",
+        "Anthropic",
+        "openai",
+        "OpenAI",
+    ];
+    for relative in ["config/settings.rs", "control/consequence.rs"] {
+        for file in sources(relative) {
+            let text = code(&file);
+            for word in forbidden {
+                assert!(
+                    !mentions(&text, word),
+                    "{} must not mention `{word}`",
+                    file.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn agents_and_gateway_import_nothing_from_control() {
+    for relative in ["agents", "gateway"] {
+        for file in sources(relative) {
+            let text = code(&file);
+            for word in [
+                "crate::control",
+                "super::control",
+                "crate::dashboard::control",
+            ] {
+                assert!(
+                    !mentions(&text, word),
+                    "{} must not mention `{word}`: no agent-facing type has a handle to the desk",
+                    file.display()
+                );
+            }
+        }
+    }
 }

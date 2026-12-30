@@ -187,3 +187,147 @@ async fn kill_keeping_positions_stops_entries_and_marks_the_instance_killed() {
     assert!(rig.rig.handle.snapshot().await.position.is_some());
     assert_eq!(rig.order_requests("exit"), 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Feature 011: the desk publishes the settings in force.
+// ---------------------------------------------------------------------------------------------
+
+mod settings {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::common::control::DeskRig;
+    use crate::common::execution::ExecRig;
+    use actrader::config::ResolvedConfig;
+    use actrader::config::limits::LimitKey;
+    use actrader::config::settings::{SettingKey, SettingValue, SettingsAnswer};
+    use actrader::domain::interval::Interval;
+    use actrader::policy::input::PolicyLimits;
+    use uuid::Uuid;
+
+    const RISK: SettingKey = SettingKey::Limit(LimitKey::RiskPerTrade);
+
+    fn limit(text: &str) -> SettingValue {
+        SettingValue::Limit(text.parse().unwrap())
+    }
+
+    fn id(rig: &DeskRig) -> Uuid {
+        *rig.rig.harness.ids.next_id().as_uuid()
+    }
+
+    use actrader::ids::IdGenerator as _;
+
+    #[tokio::test(start_paused = true)]
+    async fn policy_limits_are_the_ones_of_the_snapshot_the_desk_publishes() {
+        let rig = DeskRig::start(ExecRig::start(), 0);
+        let config = ResolvedConfig::with_defaults("BTC/USDT".parse().unwrap(), Interval::H1);
+        let published = rig.desk.settings_in_force();
+        assert_eq!(
+            published.policy_limits(),
+            PolicyLimits::from_resolved(&config)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cycle_keeps_the_snapshot_it_cloned_even_when_a_new_one_is_published() {
+        let rig = DeskRig::start(ExecRig::start(), 0);
+        let mut feed = rig.desk.settings();
+        // A cycle starts: it clones the Arc once.
+        let at_cycle_start = Arc::clone(&feed.borrow_and_update());
+
+        let request = id(&rig);
+        let answer = rig.desk.change_setting(request, RISK, limit("1.5")).await;
+        assert!(
+            matches!(answer, Some(SettingsAnswer::Pending { .. })),
+            "{answer:?}"
+        );
+        // A pending change is not published.
+        assert!(!feed.has_changed().unwrap());
+        assert!(Arc::ptr_eq(&rig.desk.settings_in_force(), &at_cycle_start));
+
+        // The candle closes: the change is promoted and published.
+        rig.rig.harness.advance(Duration::from_secs(3600));
+        let promotion = rig.desk.promote_due().await.expect("due");
+        assert_eq!(promotion.action_ids, [request]);
+        assert!(feed.has_changed().unwrap());
+        let published = Arc::clone(&feed.borrow_and_update());
+        assert_eq!(published.value(RISK), limit("1.5"));
+        assert_eq!(
+            published.policy_limits().risk_per_trade,
+            "1.5".parse().unwrap()
+        );
+
+        // The running cycle still sees what it started with.
+        assert_eq!(at_cycle_start.value(RISK), limit("1"));
+        assert_eq!(
+            at_cycle_start.policy_limits().risk_per_trade,
+            "1".parse().unwrap()
+        );
+        assert!(!Arc::ptr_eq(&published, &at_cycle_start));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_promoted_before_the_candle_close() {
+        let rig = DeskRig::start(ExecRig::start(), 0);
+        let request = id(&rig);
+        rig.desk.change_setting(request, RISK, limit("1.5")).await;
+        rig.rig.harness.advance(Duration::from_secs(60));
+        assert!(rig.desk.promote_due().await.is_none());
+        assert_eq!(rig.desk.settings_in_force().value(RISK), limit("1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_request_id_gets_the_recorded_answer_and_acts_once() {
+        let rig = DeskRig::start(ExecRig::start(), 0);
+        let request = id(&rig);
+        let first = rig.desk.change_setting(request, RISK, limit("1.5")).await;
+        let again = rig.desk.change_setting(request, RISK, limit("2")).await;
+        assert_eq!(first, again);
+        rig.rig.harness.advance(Duration::from_secs(3600));
+        rig.desk.promote_due().await.expect("due");
+        assert_eq!(rig.desk.settings_in_force().value(RISK), limit("1.5"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_desk_has_the_lifecycle_record_hold_every_change_of_the_pending_set() {
+        let rig = DeskRig::start(ExecRig::start(), 0);
+        let (a, b, c) = (id(&rig), id(&rig), id(&rig));
+        // created, replaced, cancelled by changing back, then created again and promoted
+        rig.desk.change_setting(a, RISK, limit("1.5")).await;
+        rig.desk.change_setting(b, RISK, limit("1.8")).await;
+        rig.desk.change_setting(c, RISK, limit("1")).await;
+        let d = id(&rig);
+        rig.desk.change_setting(d, RISK, limit("2")).await;
+        rig.rig.harness.advance(Duration::from_secs(3600));
+        rig.desk.promote_due().await.expect("due");
+
+        let snapshots = rig.env.snapshots.lock().unwrap().clone();
+        let pending: Vec<_> = snapshots
+            .iter()
+            .map(|s| s.pending.first().map(|p| p.value.clone()))
+            .collect();
+        assert_eq!(
+            pending,
+            [
+                Some("1.5%".to_owned()),
+                Some("1.8%".to_owned()),
+                None,
+                Some("2%".to_owned()),
+                None
+            ]
+        );
+        let last = snapshots.last().unwrap();
+        assert_eq!(
+            last.in_force
+                .iter()
+                .find(|r| r.key == "risk_per_trade")
+                .unwrap()
+                .value,
+            "2%"
+        );
+        // A change to the value in force with nothing pending changes no record.
+        let before = snapshots.len();
+        rig.desk.change_setting(id(&rig), RISK, limit("2")).await;
+        assert_eq!(rig.env.snapshots.lock().unwrap().len(), before);
+    }
+}

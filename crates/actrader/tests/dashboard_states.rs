@@ -239,6 +239,35 @@ fn a_disconnected_page_locks_the_threshold_control_and_dismiss_sends_nothing() {
     assert!(!dismiss.contains("fetch("), "{dismiss}");
 }
 
+/// FR-018 (feature 011): the settings page locks every control while the stream is stale or
+/// disconnected, shows the dashboard's own explanation, and a submit on a locked control sends
+/// nothing and queues nothing.
+#[test]
+fn a_disconnected_page_locks_every_settings_control_and_a_locked_submit_sends_nothing() {
+    let js = include_str!("../src/dashboard/assets/app.js");
+    assert!(js.contains("function lockSettings"));
+    assert!(js.contains("setTimeout(lockSettings"));
+    assert!(js.contains(".setting-form input, .setting-form button"));
+    // The explanation text is the dashboard's, shown where the result goes, and goes in as text.
+    assert!(js.contains("Live updates stopped"));
+    let submit = js
+        .split("function submitSetting")
+        .nth(1)
+        .expect("submit handler");
+    let submit = &submit[..submit.find("window.fetch(").expect("one fetch")];
+    // Everything before the first request is the lock check: it returns before any fetch.
+    assert!(
+        submit.contains("if (settingsLocked()) { lockSettings(); return; }"),
+        "{submit}"
+    );
+    // Nothing is stored for later: no timer, no queue, no storage.
+    let whole = js.split("function submitSetting").nth(1).unwrap();
+    let whole = &whole[..whole.find("function refreshSettings").unwrap()];
+    for forbidden in ["setTimeout", "localStorage", "queue", "retry"] {
+        assert!(!whole.contains(forbidden), "{forbidden}");
+    }
+}
+
 /// A page opened before any request exists renders the card empty, so the script must name the
 /// asset in the reduced-quantity label when a request arrives.
 #[test]

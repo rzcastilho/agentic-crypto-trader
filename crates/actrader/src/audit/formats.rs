@@ -26,7 +26,8 @@ use super::RECORD_FORMAT_VERSION;
 use super::approval_entry::{APPROVAL_ENTRY_VERSION, APPROVAL_ENVELOPE_VERSION, ApprovalEntry};
 use super::envelope::{EntryKind, Envelope};
 use super::operator_action::{
-    OPERATOR_ACTION_ENTRY_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION, OperatorActionEntry,
+    OPERATOR_ACTION_ENTRY_V1, OPERATOR_ACTION_ENTRY_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION,
+    OPERATOR_ACTION_ENVELOPE_VERSION_V2, OperatorActionEntry,
 };
 use super::record::{
     Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
@@ -131,11 +132,16 @@ pub fn decode_approval(envelope: &Envelope) -> Result<ApprovalEntry, DecodeError
         .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
 }
 
-/// The `operator_action` entry of a `kind = "operator_action"` envelope (envelope `v = 1`, body
-/// `v = 1`). A body from a newer version is [`DecodeError::Unsupported`], never damage.
+/// The `operator_action` entry of a `kind = "operator_action"` envelope (envelope `v = 1` with
+/// body `v = 1`, or envelope `v = 8` with body `v = 2`). A body from a newer version is
+/// [`DecodeError::Unsupported`], never damage.
 pub fn decode_operator_action(envelope: &Envelope) -> Result<OperatorActionEntry, DecodeError> {
-    if envelope.kind != EntryKind::OperatorAction || envelope.v != OPERATOR_ACTION_ENVELOPE_VERSION
-    {
+    let body_v = match envelope.v {
+        OPERATOR_ACTION_ENVELOPE_VERSION => OPERATOR_ACTION_ENTRY_V1,
+        OPERATOR_ACTION_ENVELOPE_VERSION_V2 => OPERATOR_ACTION_ENTRY_VERSION,
+        _ => 0,
+    };
+    if envelope.kind != EntryKind::OperatorAction || body_v == 0 {
         return Err(DecodeError::Unreadable(
             "the entry is not an operator_action entry".into(),
         ));
@@ -144,6 +150,12 @@ pub fn decode_operator_action(envelope: &Envelope) -> Result<OperatorActionEntry
         .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
     if probe.v > OPERATOR_ACTION_ENTRY_VERSION {
         return Err(DecodeError::Unsupported { version: probe.v });
+    }
+    if probe.v != body_v {
+        return Err(DecodeError::Unreadable(format!(
+            "the entry body is version {} inside a version {} envelope",
+            probe.v, envelope.v
+        )));
     }
     OperatorActionEntry::from_json(envelope.entry_bytes())
         .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
@@ -488,10 +500,10 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_reported_even_when_it_added_fields() {
-        let text = line(8, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
+        let text = line(9, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
         assert_eq!(
             decode_envelope(text.as_bytes()).unwrap_err(),
-            DecodeError::Unsupported { version: 8 }
+            DecodeError::Unsupported { version: 9 }
         );
     }
 
