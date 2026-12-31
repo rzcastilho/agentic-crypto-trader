@@ -4,11 +4,12 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
+use crate::approval::threshold::{AutonomyThreshold, ThresholdSource, ThresholdState};
 use crate::audit::ai_availability_file::{Reported, UNKNOWN_DETAIL};
 use crate::audit::summary::{AuditSummary, CheckpointState};
 use crate::audit::verify::{NoteKind, VerificationReport};
 use crate::audit::warnings::AgentWarnings;
-use crate::clock::local;
+use crate::clock::{format_rfc3339, local};
 use crate::config::limits::LimitKey;
 use crate::config::{Allocation, SettingView};
 use crate::domain::interval::Interval;
@@ -593,6 +594,72 @@ pub fn with_ai_text(status: &str, reported: Option<&Reported>) -> String {
     status.replacen("\nStarted:   ", &format!("\n{line}Started:   "), 1)
 }
 
+/// The autonomy threshold in force and where it came from, for `status` (FR-003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThresholdLine {
+    value: AutonomyThreshold,
+    quote: String,
+    source: ThresholdSource,
+}
+
+impl ThresholdLine {
+    /// The threshold `state` holds, shown in `quote`.
+    pub fn of(state: &ThresholdState, quote: &str) -> Self {
+        Self {
+            value: state.current,
+            quote: quote.to_owned(),
+            source: state.source,
+        }
+    }
+
+    fn source_text(&self) -> String {
+        match self.source {
+            ThresholdSource::Default(mode) => format!("default ({})", mode.as_str()),
+            ThresholdSource::Dashboard { at } => format!("dashboard, {}", format_rfc3339(at)),
+        }
+    }
+
+    /// `Autonomy threshold: unlimited (default (paper))` / `… 50 USDT (dashboard, <UTC>)`.
+    pub fn line(&self) -> String {
+        let shown = match self.value {
+            AutonomyThreshold::Unlimited => self.value.as_text(),
+            AutonomyThreshold::Limit(_) => format!("{} {}", self.value.as_text(), self.quote),
+        };
+        format!("Autonomy threshold: {shown} ({})", self.source_text())
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let (source, mode, changed_at) = match self.source {
+            ThresholdSource::Default(mode) => ("default", Some(mode.as_str()), None),
+            ThresholdSource::Dashboard { at } => ("dashboard", None, Some(format_rfc3339(at))),
+        };
+        serde_json::json!({
+            "value": self.value.as_text(),
+            "quote": self.quote,
+            "source": source,
+            "mode": mode,
+            "changed_at": changed_at,
+        })
+    }
+}
+
+/// `status` with the `Autonomy threshold:` line before `Started:`.
+pub fn with_threshold_text(status: &str, threshold: &ThresholdLine) -> String {
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}\nStarted:   ", threshold.line()),
+        1,
+    )
+}
+
+/// `status --json` with the additive top-level `autonomy_threshold`.
+pub fn with_threshold_json(status: &str, threshold: &ThresholdLine) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["autonomy_threshold"] = threshold.json();
+    document(&value)
+}
+
 /// `status --json` with the additive top-level `ai_availability`, `null` with nothing to report.
 pub fn with_ai_json(status: &str, reported: Option<&Reported>) -> String {
     let mut value: serde_json::Value =
@@ -685,6 +752,13 @@ pub fn verify_pass_text(report: &VerificationReport) -> String {
         "Entries:    {} checked",
         grouped(report.entries_checked)
     );
+    if report.approval_entries > 0 {
+        let _ = writeln!(
+            out,
+            "Approvals:  {} approval entries checked",
+            grouped(report.approval_entries)
+        );
+    }
     let _ = writeln!(out, "First:      {}", when(&report.first_entry_at));
     let _ = writeln!(out, "Last:       {}", when(&report.last_entry_at));
     for note in &report.notes {
@@ -1211,6 +1285,127 @@ pub fn record_show_v4_text(
     out
 }
 
+/// The Approval section of `record show`: the request's figures, how it ended, and every re-check
+/// rule result (feature 009, FR-027). Printed after the Policy Engine results and before the
+/// orders. `running` says whether the Instance is still running, for the derived label of a
+/// request nobody decided (never stored).
+pub fn record_show_approval_text(
+    outcome: &crate::approval::fold::ApprovalOutcome,
+    running: bool,
+) -> String {
+    use crate::audit::record::OperatorActionKind;
+    let request = &outcome.request;
+    let mut out = String::from("Approval\n");
+    let mut line = |text: String| {
+        out.push_str("  ");
+        out.push_str(&escape_controls(&text));
+        out.push('\n');
+    };
+    line(format!("Request:    {}", request.request_id));
+    let status = outcome.display_status(running);
+    if status == crate::approval::fold::ENDED_WITHOUT_DECISION {
+        line(
+            "Status:     ended without a decision \u{2014} the Instance stopped running before \
+             anyone decided; nothing was placed"
+                .to_owned(),
+        );
+    } else {
+        line(format!("Status:     {status}"));
+    }
+    let threshold = match request.threshold_at_creation {
+        crate::approval::threshold::AutonomyThreshold::Unlimited => "unlimited".to_owned(),
+        crate::approval::threshold::AutonomyThreshold::Limit(limit) => limit.to_string(),
+    };
+    line(format!("Threshold:  {threshold} when asked"));
+    line(format!(
+        "Entry:      buy {} {} at {} (order value {}, largest loss {})",
+        request.quantity,
+        request.pair,
+        request.reference_price,
+        request.order_value,
+        request.max_loss_quote
+    ));
+    line(format!(
+        "Asked:      {}  expires {}",
+        local_at(request.created_at),
+        local_at(request.expires_at)
+    ));
+    if let (Some(at), Some(session)) = (outcome.resolved_at, &outcome.session) {
+        let action = match outcome.action {
+            Some(OperatorActionKind::Approve) => "approved",
+            Some(OperatorActionKind::ApproveReduced) => "approved a reduced quantity",
+            Some(OperatorActionKind::Reject) => "rejected",
+            None => "no Operator action",
+        };
+        line(format!(
+            "Resolved:   {} \u{2014} {action} (session {session})",
+            local_at(at)
+        ));
+    } else if let Some(at) = outcome.resolved_at {
+        line(format!("Resolved:   {}", local_at(at)));
+    }
+    if let Some(quantity) = outcome.approved_quantity {
+        line(format!("Approved quantity: {}", quantity.normalize()));
+    }
+    if let Some(note) = &outcome.note {
+        line(format!("Note:       {note}"));
+    }
+    if let Some(reason) = outcome.reason {
+        line(format!(
+            "Cancelled:  {}",
+            format!("{reason:?}").to_lowercase()
+        ));
+    }
+    for check in &outcome.re_checks {
+        line(format!(
+            "Re-check {} \u{2014} {}",
+            check.evaluation_id,
+            if check.verdict == crate::policy::Verdict::Approved {
+                "passed"
+            } else {
+                "failed"
+            }
+        ));
+        for result in &check.results {
+            let measured = result
+                .measured
+                .iter()
+                .map(|(k, v)| format!("{k} = {v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            line(format!(
+                "  {} {}  limit {}  measured {measured}",
+                if result.result == crate::policy::ResultKind::Pass {
+                    "pass  "
+                } else {
+                    "FAILED"
+                },
+                result.rule.as_str(),
+                result.limit,
+            ));
+        }
+    }
+    out
+}
+
+/// The `approval` member of `record show --json`: the request, how it ended and its re-checks.
+pub fn record_show_approval_json(
+    outcome: &crate::approval::fold::ApprovalOutcome,
+    running: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "request": outcome.request,
+        "status": outcome.status.as_str(),
+        "display_status": outcome.display_status(running),
+        "resolved_at": outcome.resolved_at.map(crate::clock::format_rfc3339),
+        "session": outcome.session,
+        "approved_quantity": outcome.approved_quantity.map(|q| q.to_string()),
+        "note": outcome.note,
+        "re_checks": outcome.re_checks,
+        "failed_rules": outcome.failed_rules,
+    })
+}
+
 /// The record as the Operator reads it (no colour; local times with the zone named).
 pub fn record_show_text(
     instance_id: &str,
@@ -1635,6 +1830,17 @@ pub fn record_show_json(
     format: u32,
     record: &crate::audit::record::DecisionRecordV3,
 ) -> String {
+    record_show_json_with(instance_id, seq, format, record, None)
+}
+
+/// [`record_show_json`] with the `approval` member: `null` for a cycle that made no request.
+pub fn record_show_json_with(
+    instance_id: &str,
+    seq: u64,
+    format: u32,
+    record: &crate::audit::record::DecisionRecordV3,
+    approval: Option<serde_json::Value>,
+) -> String {
     let mut body = record.to_value().unwrap_or(serde_json::Value::Null);
     // A record written before format 5 has no provider name: say so with `null`.
     if let Some(usage) = body.get_mut("usage").and_then(|u| u.as_array_mut()) {
@@ -1647,6 +1853,7 @@ pub fn record_show_json(
         "seq": seq,
         "format": format,
         "record": body,
+        "approval": approval,
     });
     format!("{document}\n")
 }

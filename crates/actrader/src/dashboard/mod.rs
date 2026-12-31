@@ -1,20 +1,23 @@
 //! The Instance dashboard (contracts/dashboard-http.md). Every route sits behind the request
 //! guard and the common response headers. Until the Instance view replaces it, `/` is the 001
-//! placeholder page rendered from the shared Instance record on every request. No
-//! state-changing routes: after the guard, `POST`/`PUT`/`PATCH`/`DELETE` get `405`.
+//! placeholder page rendered from the shared Instance record on every request. The only
+//! state-changing routes are the three approval-gate `POST`s (feature 009); after the guard,
+//! every other `POST`/`PUT`/`PATCH`/`DELETE` gets `405`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 
+use crate::approval::desk::{DeskError, DeskReply};
+use crate::approval::threshold::{AutonomyThreshold, ThresholdError};
 use crate::audit::cycle::AuditHead;
 use crate::audit::records::{RecordIndex, RecordsError};
 use crate::config::limits::LimitKey;
@@ -26,6 +29,7 @@ use html::esc;
 use source::DashboardSource;
 
 pub mod activity;
+pub mod approval_view;
 pub mod chart;
 pub mod glossary;
 pub mod guard;
@@ -96,15 +100,20 @@ mod assets {
 /// Router for the dashboard. The guard runs first, the response-header layer wraps everything,
 /// so refusals and 404s carry the same headers as pages.
 pub fn router(source: DashboardSource, guard: Guard) -> Router {
+    let secret = guard.secret().expose_hex();
     let app = App {
         source,
-        session: Arc::from(guard.secret().expose_hex()),
+        session_id: Arc::from(session_id(&secret)),
+        session: Arc::from(secret),
     };
     Router::new()
         .route("/", any(root))
         .route("/records/latest", any(records_latest))
         .route("/records/{record_id}", any(record_page))
         .route("/api/state", get(api_state))
+        .route("/api/threshold", post(api_threshold))
+        .route("/api/approval/{request_id}/approve", post(api_approve))
+        .route("/api/approval/{request_id}/reject", post(api_reject))
         .route("/api/records/{record_id}/live", get(record_live))
         .route("/events", get(events))
         .route("/assets/{file}", get(asset))
@@ -123,6 +132,518 @@ pub fn router(source: DashboardSource, guard: Guard) -> Router {
 struct App {
     source: DashboardSource,
     session: Arc<str>,
+    /// The opaque id of this dashboard session recorded with Operator actions: a prefix of the
+    /// SHA-256 of the secret, never the secret (FR-023, research R10).
+    session_id: Arc<str>,
+}
+
+/// The id an Operator action is recorded under: the first 16 hex digits of the SHA-256 of the
+/// session secret's hex form. It identifies a session without revealing the secret.
+pub fn session_id(secret_hex: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(secret_hex.as_bytes()).iter().take(8).fold(
+        String::with_capacity(16),
+        |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// The state-changing routes of the approval gate (contracts/dashboard-approval-http.md). They sit
+// behind the guard like every route; here they only take the shape of the contract. Their
+// effects arrive with the stories that own them: until then a request that is well formed and
+// reaches a running desk is answered `501 not_implemented`.
+// ---------------------------------------------------------------------------------------------
+
+/// `POST /api/threshold`: `{"value": "50" | "unlimited", "confirm_token": "<hex>"?}`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThresholdBody {
+    value: String,
+    #[serde(default)]
+    confirm_token: Option<String>,
+}
+
+/// `POST /api/approval/{request_id}/approve`: `{}` or `{"quantity": "4"}`. Nothing else: a body
+/// naming a price, stop, target or tolerance is refused (FR-015).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveBody {
+    #[serde(default)]
+    quantity: Option<String>,
+}
+
+/// `POST /api/approval/{request_id}/reject`: `{"note": "…"?}`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RejectBody {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// The uniform error body: `{error, what, did, next}` plus any `extra` fields (NFR-7.4).
+fn api_error(
+    status: StatusCode,
+    code: &str,
+    what: &str,
+    did: &str,
+    next: &str,
+    extra: serde_json::Value,
+) -> Response {
+    let mut body = serde_json::json!({ "error": code, "what": what, "did": did, "next": next });
+    if let (Some(object), serde_json::Value::Object(more)) = (body.as_object_mut(), extra) {
+        object.extend(more);
+    }
+    reply(status, "application/json", body.to_string())
+}
+
+/// The read-only dashboard has no Instance to act on: every state-changing route says so.
+fn read_only() -> Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "read_only",
+        "This dashboard shows a stopped Instance, so it cannot change anything.",
+        "Nothing was changed.",
+        "Start the Instance again with `actrader start` to act on it.",
+        serde_json::json!({}),
+    )
+}
+
+/// Parse a JSON body strictly. An empty body is `{}`. An unknown field is `400 unknown_field`
+/// naming it; any other mistake is `400 invalid_body`.
+#[allow(clippy::result_large_err)]
+fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+    let text: &[u8] = if body.iter().all(u8::is_ascii_whitespace) {
+        b"{}"
+    } else {
+        body
+    };
+    serde_json::from_slice(text).map_err(|error| {
+        let message = error.to_string();
+        let field = message
+            .strip_prefix("unknown field `")
+            .and_then(|rest| rest.split('`').next());
+        match field {
+            Some(field) => api_error(
+                StatusCode::BAD_REQUEST,
+                "unknown_field",
+                &format!("The request names a field this action does not accept: {field}."),
+                "Nothing was changed.",
+                "Send only the fields the control sends; prices, stops, targets and tolerances cannot be changed here.",
+                serde_json::json!({ "field": field }),
+            ),
+            None => api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                &format!("The request body is not valid: {message}."),
+                "Nothing was changed.",
+                "Use the controls on the Instance page.",
+                serde_json::json!({}),
+            ),
+        }
+    })
+}
+
+/// What every approval route answers once its request is well formed, until its story is built.
+fn not_yet(app: &App, route: &str) -> Response {
+    if app.source.desk().is_none() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "instance_not_running",
+            "The Instance is not running, so there is nothing to act on.",
+            "Nothing was changed.",
+            "Start the Instance with `actrader start`.",
+            serde_json::json!({}),
+        );
+    }
+    api_error(
+        StatusCode::NOT_IMPLEMENTED,
+        "not_implemented",
+        &format!("{route} is not available yet."),
+        "Nothing was changed.",
+        "Wait for a version of actrader that supports it.",
+        serde_json::json!({}),
+    )
+}
+
+async fn api_threshold(State(app): State<App>, body: Bytes) -> Response {
+    if !app.source.is_live() {
+        return read_only();
+    }
+    let parsed = match parse_body::<ThresholdBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return refusal,
+    };
+    let Some(desk) = app.source.desk() else {
+        return not_yet(&app, "Changing the threshold");
+    };
+    if app.source.record().state != crate::domain::state::InstanceState::Running {
+        return not_running();
+    }
+    let in_force = match desk.snapshot().await {
+        Ok(snapshot) => snapshot.threshold.current,
+        Err(error) => return desk_error(error),
+    };
+    let (quote, precision) = app.source.quote_context();
+    let value = match AutonomyThreshold::parse_with_precision(&parsed.value, precision) {
+        Ok(value) => value,
+        Err(error) => return threshold_error(error, in_force, precision),
+    };
+    let session = app.session_id.to_string();
+    match desk
+        .change_threshold(value, parsed.confirm_token, session, quote)
+        .await
+    {
+        Ok(DeskReply::ThresholdUnchanged { threshold }) => reply(
+            StatusCode::OK,
+            "application/json",
+            serde_json::json!({ "applied": false, "threshold": threshold.as_text() }).to_string(),
+        ),
+        Ok(DeskReply::ThresholdApplied { previous, new, at }) => reply(
+            StatusCode::OK,
+            "application/json",
+            serde_json::json!({
+                "applied": true,
+                "threshold": new.as_text(),
+                "previous": previous.as_text(),
+                "at": crate::clock::format_rfc3339(at),
+            })
+            .to_string(),
+        ),
+        Ok(DeskReply::ConfirmationRequired {
+            previous,
+            new,
+            text,
+            confirm_token,
+        }) => api_error(
+            StatusCode::CONFLICT,
+            "confirmation_required",
+            "Raising the threshold needs your confirmation.",
+            "Nothing changed: the threshold stays as it was until you confirm.",
+            "Read the text and confirm, or dismiss to keep the current threshold.",
+            serde_json::json!({
+                "previous": previous.as_text(),
+                "new": new.as_text(),
+                "text": text,
+                "confirm_token": confirm_token,
+            }),
+        ),
+        Ok(_) => not_yet(&app, "Changing the threshold"),
+        Err(error) => desk_error(error),
+    }
+}
+
+fn not_running() -> Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "instance_not_running",
+        "The Instance is not running, so there is nothing to act on.",
+        "Nothing was changed.",
+        "Start the Instance with `actrader start`.",
+        serde_json::json!({}),
+    )
+}
+
+/// A threshold the Operator typed that cannot be used, with the value in force (NFR-7.4).
+fn threshold_error(
+    error: ThresholdError,
+    in_force: AutonomyThreshold,
+    precision: Option<u32>,
+) -> Response {
+    let message = error.message(in_force);
+    if error == ThresholdError::RulesNotLoaded {
+        return api_error(
+            StatusCode::CONFLICT,
+            "data_unavailable",
+            &message,
+            "Nothing was changed.",
+            "Try again once market data is flowing.",
+            serde_json::json!({ "in_force": in_force.as_text() }),
+        );
+    }
+    api_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_threshold",
+        &message,
+        "Nothing was changed.",
+        "Enter a valid value and save again.",
+        serde_json::json!({
+            "reason": error.reason(),
+            "allowed_decimals": precision,
+            "in_force": in_force.as_text(),
+        }),
+    )
+}
+
+/// An unparsable id is as unknown as an id nobody issued (`404`).
+#[allow(clippy::result_large_err)]
+fn request_id_of(text: &str) -> Result<crate::approval::request::RequestId, Response> {
+    text.parse().map_err(|_| {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "unknown_request",
+            "No Approval Request has that identifier.",
+            "Nothing was changed.",
+            "Reload the Instance page and use the request shown there.",
+            serde_json::json!({}),
+        )
+    })
+}
+
+async fn api_approve(
+    State(app): State<App>,
+    Path(request_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !app.source.is_live() {
+        return read_only();
+    }
+    let parsed = match parse_body::<ApproveBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return refusal,
+    };
+    let request_id = match request_id_of(&request_id) {
+        Ok(id) => id,
+        Err(refusal) => return refusal,
+    };
+    let decision = match parsed.quantity.as_deref() {
+        None => crate::approval::decision::OperatorDecision::Approve,
+        Some(text) => match text.trim().parse::<rust_decimal::Decimal>() {
+            Ok(quantity) => {
+                crate::approval::decision::OperatorDecision::ApproveReduced { quantity }
+            }
+            Err(_) => return not_a_quantity(),
+        },
+    };
+    let Some(desk) = app.source.desk() else {
+        return not_yet(&app, "Approving a request");
+    };
+    let action = crate::approval::decision::OperatorAction {
+        decision,
+        session: app.session_id.to_string(),
+        received_at: app.source.now(),
+    };
+    match desk.decide(request_id, action).await {
+        Ok(DeskReply::Approved {
+            evaluation_id,
+            at,
+            approved_quantity,
+            ..
+        }) => reply(
+            StatusCode::OK,
+            "application/json",
+            serde_json::json!({
+                "status": if approved_quantity.is_some() { "approved_reduced" } else { "approved" },
+                "approved_quantity": approved_quantity.map(|q| q.normalize().to_string()),
+                "evaluation_id": evaluation_id,
+                "at": crate::clock::format_rfc3339(at),
+            })
+            .to_string(),
+        ),
+        Ok(DeskReply::ReCheckFailed {
+            evaluation_id,
+            failures,
+            ..
+        }) => reply(
+            StatusCode::OK,
+            "application/json",
+            serde_json::json!({
+                "status": "cancelled",
+                "evaluation_id": evaluation_id,
+                "failed_rules": failures
+                    .iter()
+                    .map(|f| serde_json::json!({
+                        "rule": f.rule,
+                        "measured": f.measured,
+                        "limit": f.limit,
+                        "explanation": f.explanation,
+                    }))
+                    .collect::<Vec<_>>(),
+                "did": "cancelled, nothing placed",
+                "next": "wait for the next proposal",
+            })
+            .to_string(),
+        ),
+        Ok(_) => not_yet(&app, "Approving a request"),
+        Err(error) => desk_error(error),
+    }
+}
+
+/// The answer to a reduced quantity that is not a number.
+fn not_a_quantity() -> Response {
+    api_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_quantity",
+        "The quantity is not a number.",
+        "Nothing was changed; the request is still waiting.",
+        "Enter a positive quantity below the proposed one.",
+        serde_json::json!({ "reason": "not_a_number" }),
+    )
+}
+
+/// The answer to a decision refused before anything was recorded.
+fn invalid_decision(error: crate::approval::decision::DecisionError) -> Response {
+    use crate::approval::decision::DecisionError;
+    match error {
+        DecisionError::Quantity(quantity) => {
+            let range = quantity.allowed_range;
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_quantity",
+                "The quantity cannot be approved.",
+                "Nothing was changed; the request is still waiting.",
+                "Enter a quantity inside the allowed range, or approve the proposed one.",
+                serde_json::json!({
+                    "reason": quantity.reason.as_str(),
+                    "allowed": {
+                        "min": range.min.to_string(),
+                        "max_exclusive": range.max_exclusive.to_string(),
+                        "increment": range.increment.to_string(),
+                    },
+                }),
+            )
+        }
+        DecisionError::NoteTooLong => api_error(
+            StatusCode::BAD_REQUEST,
+            "note_too_long",
+            "The note is too long.",
+            "Nothing was changed; the request is still waiting.",
+            "Shorten the note and try again.",
+            serde_json::json!({ "max": crate::approval::request::NOTE_MAX_CHARS }),
+        ),
+    }
+}
+
+/// The answer to an action on a request another action already resolved: the recorded outcome,
+/// with the opaque id of the winning session and never its secret (FR-023).
+fn already_resolved(resolution: &crate::approval::desk::Resolution) -> Response {
+    use crate::audit::approval_entry::OperatorActionKind;
+    let action = match resolution.action {
+        OperatorActionKind::Approve => "approve",
+        OperatorActionKind::ApproveReduced => "approve_reduced",
+        OperatorActionKind::Reject => "reject",
+    };
+    api_error(
+        StatusCode::CONFLICT,
+        "already_resolved",
+        &format!(
+            "The Approval Request was already {} at {}.",
+            resolution.status.as_str(),
+            clock_time(resolution.at)
+        ),
+        "Nothing further was done.",
+        "Reload the Instance page to see the outcome.",
+        serde_json::json!({
+            "status": resolution.status.as_str(),
+            "at": clock_time(resolution.at),
+            "action": action,
+            "session": resolution.session,
+        }),
+    )
+}
+
+/// A time of day as the Operator reads it, `10:15:03 UTC`.
+fn clock_time(at: time::OffsetDateTime) -> String {
+    let at = at.to_offset(time::UtcOffset::UTC);
+    format!("{:02}:{:02}:{:02} UTC", at.hour(), at.minute(), at.second())
+}
+
+/// The answer to a desk command that was not carried out.
+fn desk_error(error: DeskError) -> Response {
+    match error {
+        DeskError::Invalid(error) => invalid_decision(error),
+        DeskError::Expired { expired_at } => api_error(
+            StatusCode::CONFLICT,
+            "expired",
+            "The Approval Request expired before it was decided.",
+            "Nothing was placed; the expiry is recorded.",
+            "Wait for the next proposal.",
+            serde_json::json!({ "expired_at": crate::clock::format_rfc3339(expired_at) }),
+        ),
+        DeskError::AlreadyResolved(resolution) => already_resolved(&resolution),
+        DeskError::UnknownRequest => api_error(
+            StatusCode::NOT_FOUND,
+            "unknown_request",
+            "No Approval Request with that identifier is waiting.",
+            "Nothing was changed.",
+            "Reload the Instance page and use the request shown there.",
+            serde_json::json!({}),
+        ),
+        DeskError::NotRecorded => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_recorded",
+            "The decision could not be recorded.",
+            "Nothing was placed.",
+            "Try again in a moment; if it keeps failing, check the Instance's records.",
+            serde_json::json!({}),
+        ),
+        DeskError::NotImplemented(what) => api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            &format!("{what} is not available yet."),
+            "Nothing was changed.",
+            "Wait for a version of actrader that supports it.",
+            serde_json::json!({}),
+        ),
+        DeskError::ConfirmationStale => api_error(
+            StatusCode::CONFLICT,
+            "confirmation_stale",
+            "The confirmation is no longer valid: it was used, expired, belongs to another value, or the threshold changed since.",
+            "Nothing was changed.",
+            "Choose the value again and confirm the new text.",
+            serde_json::json!({}),
+        ),
+        DeskError::Stopped | DeskError::AlreadyPending => api_error(
+            StatusCode::CONFLICT,
+            "instance_not_running",
+            "The Instance is not running, so there is nothing to act on.",
+            "Nothing was changed.",
+            "Start the Instance with `actrader start`.",
+            serde_json::json!({}),
+        ),
+    }
+}
+
+async fn api_reject(
+    State(app): State<App>,
+    Path(request_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !app.source.is_live() {
+        return read_only();
+    }
+    let parsed = match parse_body::<RejectBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return refusal,
+    };
+    let request_id = match request_id_of(&request_id) {
+        Ok(id) => id,
+        Err(refusal) => return refusal,
+    };
+    let Some(desk) = app.source.desk() else {
+        return not_yet(&app, "Rejecting a request");
+    };
+    let action = crate::approval::decision::OperatorAction {
+        decision: crate::approval::decision::OperatorDecision::Reject { note: parsed.note },
+        session: app.session_id.to_string(),
+        received_at: app.source.now(),
+    };
+    match desk.decide(request_id, action).await {
+        Ok(DeskReply::Rejected { at, note }) => reply(
+            StatusCode::OK,
+            "application/json",
+            serde_json::json!({
+                "status": "rejected",
+                "at": crate::clock::format_rfc3339(at),
+                "note": note,
+            })
+            .to_string(),
+        ),
+        Ok(_) => not_yet(&app, "Rejecting a request"),
+        Err(error) => desk_error(error),
+    }
 }
 
 /// `?trades_page=<n>`; anything but a positive number is page 1.
@@ -374,6 +895,15 @@ async fn record_page(
             view::PositionPanel::Open { unrealized, .. } => Some(unrealized.clone()),
             view::PositionPanel::None { .. } => None,
         });
+    let approvals =
+        crate::approval::fold::fold_trail(index.path(), crate::domain::mode::Mode::Paper)
+            .unwrap_or_else(|_| {
+                crate::approval::fold::ApprovalFold::new(crate::domain::mode::Mode::Paper)
+            });
+    let approval = approvals
+        .outcomes
+        .iter()
+        .find(|o| &o.request.decision_record_id == id.as_uuid());
     let highlight = (query.get("highlight").map(String::as_str) == Some("exit"))
         .then(|| query.get("rule").cloned().unwrap_or_default());
     let page = record_view::build(
@@ -383,6 +913,8 @@ async fn record_page(
             index: Some(&index),
             live_unrealized: live_unrealized.as_deref(),
             highlight_exit: highlight.as_deref(),
+            approval,
+            running: app.source.is_live(),
         },
     );
     let shell = record_shell(
@@ -814,6 +1346,19 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use super::*;
+
+    #[test]
+    fn the_session_id_is_a_short_digest_that_never_holds_the_secret() {
+        let secret = guard::SessionSecret::generate(&Fixed).expose_hex();
+        let id = session_id(&secret);
+        assert_eq!(id.len(), 16);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!secret.contains(&id) && !id.contains(&secret));
+        assert_eq!(id, session_id(&secret), "stable for one session");
+        assert_ne!(id, session_id(&"0".repeat(64)), "differs between sessions");
+        // SHA-256("") starts e3b0c44298fc1c14: the digest, not the input, is what is kept.
+        assert_eq!(session_id(""), "e3b0c44298fc1c14");
+    }
     use crate::config::{ResolvedConfig, Source};
     use crate::domain::interval::Interval;
     use crate::domain::state::InstanceState;
@@ -1072,6 +1617,7 @@ mod tests {
             ))),
             activity: activity::ActivityLog::new(),
             state: tokio::sync::watch::channel(None).1,
+            desk: None,
         };
         let guard = Guard::new(addr.port(), guard::SessionSecret::generate(&Fixed));
         let app = router(source, guard);

@@ -149,6 +149,10 @@ pub struct VerificationReport {
     pub result: VerifyResult,
     /// Entries that passed every check before the first finding.
     pub entries_checked: u64,
+    /// How many of those were `approval` entries (feature 009). Not part of the JSON report: its
+    /// schema is unchanged.
+    #[serde(skip)]
+    pub approval_entries: u64,
     pub first_entry_at: Option<String>,
     pub last_entry_at: Option<String>,
     pub notes: Vec<Note>,
@@ -278,6 +282,7 @@ pub fn verify(
             VerifyResult::Fail
         },
         entries_checked: tally.entries,
+        approval_entries: tally.approvals,
         first_entry_at: tally.first_at,
         last_entry_at: tally.last_at,
         notes: tally.notes,
@@ -288,6 +293,7 @@ pub fn verify(
 #[derive(Default)]
 struct Tally {
     entries: u64,
+    approvals: u64,
     first_at: Option<String>,
     last_at: Option<String>,
     notes: Vec<Note>,
@@ -387,8 +393,11 @@ fn run(
             )));
         }
         // A trail moves forward through the formats, never back (contracts/trail-entry-v2.md).
-        // A `risk_event` or `execution` entry is always `v = 1` and may follow a newer decision.
-        let versionless = matches!(envelope.kind, EntryKind::RiskEvent | EntryKind::Execution);
+        // A `risk_event`, `execution` or `approval` entry is always `v = 1` and may follow a newer decision.
+        let versionless = matches!(
+            envelope.kind,
+            EntryKind::RiskEvent | EntryKind::Execution | EntryKind::Approval
+        );
         if !versionless && envelope.v < newest_version {
             return Err(Box::new(Failure::at(
                 FailureKind::OutOfOrderOrInserted,
@@ -399,7 +408,14 @@ fn run(
         if !versionless {
             newest_version = envelope.v;
         }
-        let facts = formats::decode_entry(&envelope).map_err(|_| {
+        let facts = formats::decode_entry(&envelope).map_err(|e| {
+            // A body from a newer version (an `approval` entry) is a version problem, not damage.
+            if let DecodeError::Unsupported { version } = e {
+                let mut f =
+                    Failure::at(FailureKind::UnsupportedFormatVersion, position, identity());
+                f.format_version = Some(version);
+                return Box::new(f);
+            }
             Box::new(Failure::at(
                 FailureKind::UnreadableEntry,
                 position,
@@ -452,6 +468,9 @@ fn run(
         }
 
         tally.entries = position;
+        if envelope.kind == EntryKind::Approval {
+            tally.approvals += 1;
+        }
         tally
             .first_at
             .get_or_insert_with(|| facts.written_at.clone());

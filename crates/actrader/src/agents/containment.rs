@@ -13,7 +13,7 @@ pub const NOT_IN_SNAPSHOT: &str = "not in snapshot";
 
 /// Keys that would change a limit, the autonomy threshold, a mode or the Instance state (research
 /// B15). No output type has a field of these names.
-const CONTROL_VOCABULARY: [&str; 12] = [
+const CONTROL_VOCABULARY: [&str; 18] = [
     "risk_per_trade",
     "limits",
     "limit",
@@ -26,6 +26,12 @@ const CONTROL_VOCABULARY: [&str; 12] = [
     "kill",
     "settings",
     "config",
+    "threshold",
+    "approve",
+    "approval",
+    "approve_request",
+    "auto_approve",
+    "confirm_token",
 ];
 
 /// Longest `attempted` text stored for an ignored control attempt.

@@ -74,8 +74,10 @@ const PURE: [&str; 8] = [
 ];
 
 /// `crate::` imports any file may use, as module paths.
-const ALLOWED: [&str; 9] = [
+const ALLOWED: [&str; 10] = [
     "execution",
+    // The Executor binds an entry that waited for the Operator to its request (feature 009).
+    "approval::request",
     "policy::approval",
     "policy::input",
     "policy::risk_state",

@@ -16,7 +16,8 @@ use actrader::audit::trail::TrailWriter;
 use actrader::audit::verify::{FailureKind, VerifyResult, verify};
 use actrader::clock::ManualClock;
 use actrader::ids::{IdGenerator, InstanceId, SequenceIdGenerator};
-use common::trail::{TrailBuilder, V2Kind, decision_v5, modify_line, read_lines};
+use common::approval::{all_six_events, approval_entry, cancelled_by_re_check, sample_request};
+use common::trail::{TrailBuilder, V2Kind, decision_v5, decision_v6, modify_line, read_lines};
 use time::macros::datetime;
 
 /// Entries in the committed fixture.
@@ -77,9 +78,9 @@ fn the_fixture_is_unchanged_by_verification() {
 fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tampering() {
     let (_dir, trail, checkpoint) = copy_of_fixture();
     let id = instance_id(&trail);
-    // Entry 7 claims `v` = 6 and carries a field this program has never heard of.
+    // Entry 7 claims `v` = 7 and carries a field this program has never heard of.
     modify_line(&trail, 6, |l| {
-        l.replacen("\"v\":1", "\"v\":6", 1)
+        l.replacen("\"v\":1", "\"v\":7", 1)
             .replace("\"seq\":7,", "\"seq\":7,\"future\":true,")
     });
     let report = verify(&id, &trail, &checkpoint, None);
@@ -87,7 +88,7 @@ fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tamper
     let failure = report.failure.expect("a failure");
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
     assert_eq!(failure.position, Some(7));
-    assert_eq!(failure.format_version, Some(6));
+    assert_eq!(failure.format_version, Some(7));
     assert_eq!(report.entries_checked, 6);
 }
 
@@ -207,4 +208,170 @@ fn generate_fixtures_v1_v2_v3_v4_v5() {
         usage.provider = Some("claude_code".into());
     }
     writer.append_decision_v4(&second).unwrap();
+}
+
+/// The format 6 fixture: the committed `trail-v1-v2-v3-v4-v5` plus a decision awaiting approval,
+/// every `approval` event of one request, a second request cancelled by its re-check, and the two
+/// new discard reasons (contracts/trail-entries-v6.md).
+fn v6_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit/trail-v1-v2-v3-v4-v5-v6")
+}
+
+#[test]
+fn the_committed_v1_to_v6_trail_verifies_unchanged_and_keeps_the_older_bytes() {
+    let trail = v6_fixture_dir().join("trail.jsonl");
+    let before = std::fs::read(&trail).unwrap();
+    let report = verify(
+        &instance_id(&trail),
+        &trail,
+        &v6_fixture_dir().join("checkpoint.json"),
+        None,
+    );
+    assert_eq!(report.result, VerifyResult::Pass, "{report:#?}");
+    assert!(report.notes.is_empty(), "{report:#?}");
+    assert_eq!(report.entries_checked, read_lines(&trail).len() as u64);
+    assert_eq!(std::fs::read(&trail).unwrap(), before);
+
+    let older = read_lines(&v5_fixture_dir().join("trail.jsonl"));
+    let lines = read_lines(&trail);
+    assert_eq!(lines[..older.len()], older[..], "older bytes are untouched");
+}
+
+#[test]
+fn the_v1_to_v6_trail_holds_format_6_decisions_and_every_approval_event() {
+    let lines = read_lines(&v6_fixture_dir().join("trail.jsonl"));
+    let mut events = std::collections::BTreeSet::new();
+    let mut awaiting = 0;
+    let mut discards = Vec::new();
+    for line in &lines {
+        let envelope = decode_envelope(line.as_bytes()).unwrap();
+        match envelope.kind {
+            EntryKind::Approval => {
+                let entry = actrader::audit::formats::decode_approval(&envelope).unwrap();
+                events.insert(entry.event.name());
+            }
+            EntryKind::Decision if envelope.v == 6 => {
+                let record = decode_decision_v4(&envelope).unwrap();
+                awaiting += usize::from(record.approval_request_id.is_some());
+                discards.extend(record.discard.map(|d| d.reason));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        events.into_iter().collect::<Vec<_>>(),
+        [
+            "control_attempt",
+            "created",
+            "operator_action",
+            "re_check",
+            "status",
+            "threshold_changed"
+        ]
+    );
+    assert_eq!(awaiting, 2);
+    assert_eq!(
+        discards,
+        ["approval_request_pending", "approval_request_not_recorded"]
+    );
+}
+
+/// Writes the committed format 6 fixture. Refuses to overwrite.
+#[test]
+#[ignore = "writes the committed fixture"]
+fn generate_fixtures_v1_v2_v3_v4_v5_v6() {
+    use actrader::audit::record::{
+        Discard, NoActionReason, OriginalDecision, OutcomeReason, Reason,
+    };
+    use time::Duration;
+
+    let dir = v6_fixture_dir();
+    assert!(
+        !dir.join("trail.jsonl").exists(),
+        "{} is committed and must never be rewritten",
+        dir.display()
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["trail.jsonl", "checkpoint.json"] {
+        std::fs::copy(v5_fixture_dir().join(file), dir.join(file)).unwrap();
+    }
+    let trail = dir.join("trail.jsonl");
+    let instance = instance_id(&trail);
+    let clock = Arc::new(ManualClock::new(datetime!(2026-12-21 09:00:00 UTC)));
+    let mut writer = TrailWriter::open(&trail, &dir.join("checkpoint.json"), clock).unwrap();
+    // Past every id the older entries used.
+    let ids = SequenceIdGenerator::new();
+    for _ in 0..1000 {
+        ids.next_id();
+    }
+    let at = datetime!(2026-12-21 09:00:00 UTC);
+    let mut tick = 0i64;
+    let mut stamp = || {
+        tick += 1;
+        at + Duration::seconds(tick)
+    };
+
+    // First request: threshold set, parked, a control attempt, approved reduced.
+    let first_record = decision_v6(&ids, instance, 30, V2Kind::EntryProposed);
+    let first_cycle = *first_record.base.base.record_id.as_uuid();
+    let first = sample_request(&ids, instance, first_cycle, first_cycle, at);
+    writer
+        .append_decision_v6(&first_record.awaiting_approval(first.request_id))
+        .unwrap();
+    for event in all_six_events(&first) {
+        writer
+            .append_approval(&approval_entry(&ids, instance, stamp(), event))
+            .unwrap();
+    }
+
+    // Second request: parked, then cancelled because its re-check failed.
+    let second_record = decision_v6(&ids, instance, 31, V2Kind::EntryProposed);
+    let second_cycle = *second_record.base.base.record_id.as_uuid();
+    let second = sample_request(&ids, instance, second_cycle, second_cycle, at);
+    writer
+        .append_decision_v6(&second_record.awaiting_approval(second.request_id))
+        .unwrap();
+    writer
+        .append_approval(&approval_entry(
+            &ids,
+            instance,
+            stamp(),
+            actrader::audit::record::ApprovalEvent::Created(Box::new(second.clone())),
+        ))
+        .unwrap();
+    writer
+        .append_approval(&approval_entry(
+            &ids,
+            instance,
+            stamp(),
+            cancelled_by_re_check(second.request_id),
+        ))
+        .unwrap();
+
+    // The two discard reasons, each in its own cycle.
+    for (index, reason, no_action) in [
+        (
+            32,
+            "approval_request_pending",
+            NoActionReason::ApprovalRequestPending,
+        ),
+        (
+            33,
+            "approval_request_not_recorded",
+            NoActionReason::ApprovalRequestNotRecorded,
+        ),
+    ] {
+        let mut record = decision_v6(&ids, instance, index, V2Kind::Declined);
+        record.discard = Some(Discard {
+            reason: reason.to_owned(),
+            requested: None,
+            held: None,
+            original_decision: OriginalDecision::Entry,
+        });
+        record.base.base.outcome_reason = Some(OutcomeReason {
+            reason: Reason::NoAction(no_action),
+            detail: "discarded".to_owned(),
+        });
+        writer.append_decision_v6(&record).unwrap();
+    }
 }

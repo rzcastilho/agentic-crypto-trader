@@ -15,6 +15,8 @@ use tokio::task::JoinHandle;
 use super::activity::ActivityLog;
 use super::chart;
 use super::view::{self, InstanceViewState, Integrity};
+use crate::approval::desk::DeskHandle;
+use crate::approval::fold::{ApprovalFold, fold_trail as approval_fold_trail};
 use crate::audit::ai_availability_file;
 use crate::audit::cycle::SharedAudit;
 use crate::audit::latest;
@@ -58,6 +60,9 @@ pub enum DashboardSource {
         activity: ActivityLog,
         /// The latest [`InstanceViewState`] the refresher published; `None` until the first.
         state: watch::Receiver<Option<Arc<InstanceViewState>>>,
+        /// The approval desk of the running Instance; the state-changing routes talk to it.
+        /// `None` where no Instance runs behind the dashboard (tests of the dashboard alone).
+        desk: Option<DeskHandle>,
     },
     Stored {
         record: Box<Record>,
@@ -84,6 +89,15 @@ impl DashboardSource {
         matches!(self, Self::Live { .. })
     }
 
+    /// The approval desk of the running Instance; `None` for a stored source, and for a live one
+    /// that has no Instance behind it.
+    pub fn desk(&self) -> Option<&DeskHandle> {
+        match self {
+            Self::Live { desk, .. } => desk.as_ref(),
+            Self::Stored { .. } => None,
+        }
+    }
+
     /// The refresher's published state; `None` for a stored source, which has no live feed.
     /// The activity feed of a live source; `None` for a stored one (nothing is happening).
     pub fn activity(&self) -> Option<&ActivityLog> {
@@ -108,6 +122,21 @@ impl DashboardSource {
         }
     }
 
+    /// What a threshold needs of the market: the quote currency (from the Instance's pair) and
+    /// the decimals the quote price allows, `None` until the trading rules are loaded.
+    pub fn quote_context(&self) -> (String, Option<u32>) {
+        let quote = self.record().pair.quote().to_owned();
+        let precision = match self {
+            Self::Live { market, .. } => market
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|view| view.rules.price_increment.normalize().scale()),
+            Self::Stored { .. } => None,
+        };
+        (quote, precision)
+    }
+
     /// The lifecycle record as of now (a copy).
     pub fn record(&self) -> Record {
         match self {
@@ -124,6 +153,7 @@ impl DashboardSource {
 pub struct Gatherer {
     index: Option<RecordIndex>,
     trades: Option<(u64, Trades)>,
+    approvals: Option<(u64, ApprovalFold)>,
     candles: Option<(u64, Vec<Candle>)>,
     evaluation: Option<(u64, Option<PolicyEvaluation>)>,
     integrity: Option<Verified>,
@@ -282,6 +312,15 @@ impl Gatherer {
             }
             None => self.index = RecordIndex::build(&trail).ok(),
         }
+        if self
+            .approvals
+            .as_ref()
+            .is_none_or(|(len, _)| *len != trail_len)
+        {
+            let folded = approval_fold_trail(&trail, record.mode)
+                .unwrap_or_else(|_| ApprovalFold::new(record.mode));
+            self.approvals = Some((trail_len, folded));
+        }
         let integrity = self.integrity(record, records_dir, &trail, trail_len, now, previous);
         let paper = PaperView::read(
             records_dir,
@@ -332,6 +371,7 @@ impl Gatherer {
                 ai: ai.as_ref(),
                 limit_of: &|key| limits(key),
                 integrity,
+                approval: self.approvals.as_ref().map(|(_, fold)| fold),
             },
             previous,
         )
@@ -398,6 +438,19 @@ pub fn live(
     clock: Arc<dyn Clock>,
     activity: ActivityLog,
 ) -> (DashboardSource, JoinHandle<()>) {
+    live_with_desk(record, market, audit, records_dir, clock, activity, None)
+}
+
+/// [`live`] with the approval desk of the Instance behind the dashboard.
+pub fn live_with_desk(
+    record: SharedRecord,
+    market: SharedMarket,
+    audit: SharedAudit,
+    records_dir: PathBuf,
+    clock: Arc<dyn Clock>,
+    activity: ActivityLog,
+    desk: Option<DeskHandle>,
+) -> (DashboardSource, JoinHandle<()>) {
     let (tx, rx) = watch::channel(None::<Arc<InstanceViewState>>);
     let source = DashboardSource::Live {
         record: Arc::clone(&record),
@@ -407,6 +460,7 @@ pub fn live(
         clock: Arc::clone(&clock),
         activity,
         state: rx,
+        desk,
     };
     let task = tokio::spawn(async move {
         let mut gatherer = Gatherer::default();

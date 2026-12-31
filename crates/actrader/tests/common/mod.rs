@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+pub mod approval;
 pub mod dashboard;
 pub mod execution;
 pub mod fake_announcements;
 pub mod fake_anthropic;
 pub mod fake_binance;
 pub mod fake_claude;
+pub mod gated;
 pub mod policy;
 pub mod trail;
 

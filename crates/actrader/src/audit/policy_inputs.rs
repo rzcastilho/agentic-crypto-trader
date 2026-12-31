@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 
 use crate::domain::interval::Interval;
 use crate::market::driver::CandleClose;
-use crate::market::snapshot::StaleReasonView;
+use crate::market::snapshot::{MarketView, StaleReasonView};
 use crate::policy::figures::{self, Bar};
 use crate::policy::input::{ExchangeRules, HealthInputs};
 
@@ -87,9 +87,36 @@ pub fn collect(
     }
 }
 
+/// Bring the readings that change between closes up to date from a newer market view: the book,
+/// its age, the missed-candle flag, the clock offset and whether the pair trades. The readings
+/// derived from the closed candles are left as they were at the close.
+pub fn refresh_health(health: &mut HealthInputs, view: &MarketView, now: OffsetDateTime) {
+    let book = view.book.as_ref();
+    health.best_bid = book.map(|b| b.bid);
+    health.best_ask = book.map(|b| b.ask);
+    health.spread = book.map(|b| b.spread);
+    health.book_age = view
+        .last_received
+        .bid_ask
+        .map(|at| Duration::try_from(now - at).unwrap_or(Duration::ZERO));
+    health.candle_missed = Some(view.stale.reasons.contains(&StaleReasonView::CandleMissed));
+    health.clock_offset_ms = view.clock.offset_ms;
+    health.pair_trading = Some(
+        !view
+            .stale
+            .reasons
+            .contains(&StaleReasonView::PairNotTrading),
+    );
+}
+
 /// The subset of the exchange's trading rules the engine reads, from the market view.
 pub fn exchange_rules(close: &CandleClose) -> ExchangeRules {
-    let rules = &close.view.rules;
+    exchange_rules_of(&close.view)
+}
+
+/// [`exchange_rules`] from a market view alone.
+pub fn exchange_rules_of(view: &MarketView) -> ExchangeRules {
+    let rules = &view.rules;
     ExchangeRules {
         min_quantity: rules.min_order_size,
         quantity_increment: rules.quantity_increment,

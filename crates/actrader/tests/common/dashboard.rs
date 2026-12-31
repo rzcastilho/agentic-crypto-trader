@@ -488,6 +488,49 @@ pub async fn start_live(fixture: Fixture, market: Option<MarketView>) -> LiveDas
     }
 }
 
+pub async fn start_live_with_desk(
+    fixture: Fixture,
+    market: Option<MarketView>,
+    desk: Option<actrader::approval::desk::DeskHandle>,
+) -> LiveDashboard {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let record = actrader::store::read_record(
+        &fixture
+            .paths
+            .record_file(&fixture.id.parse().expect("instance id")),
+    )
+    .expect("record");
+    let record = Arc::new(RwLock::new(record));
+    let market: SharedMarket = Arc::new(RwLock::new(market));
+    let activity = actrader::dashboard::activity::ActivityLog::new();
+    let (source, _task) = actrader::dashboard::source::live_with_desk(
+        Arc::clone(&record),
+        Arc::clone(&market),
+        Arc::default(),
+        fixture.records_dir(),
+        Arc::new(FixedClock::new(
+            time::macros::datetime!(2026-12-21 10:00:00 UTC),
+        )),
+        activity.clone(),
+        desk,
+    );
+    let secret = SessionSecret::generate(&FixedSecret);
+    let hex = secret.expose_hex();
+    let app = actrader::dashboard::router(source, Guard::new(addr.port(), secret));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    LiveDashboard {
+        addr,
+        fixture,
+        market,
+        record,
+        secret: hex,
+        activity,
+    }
+}
+
 /// `GET path` without blocking the runtime.
 pub async fn aget(addr: SocketAddr, path: &str) -> Response {
     let path = path.to_owned();

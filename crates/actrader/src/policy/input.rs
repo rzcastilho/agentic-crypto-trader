@@ -162,11 +162,13 @@ impl Action {
     }
 }
 
-/// The evaluation phase. Only the initial one exists in this feature.
+/// The evaluation phase. `ReCheckOnApproval` is the re-evaluation of a parked entry when the
+/// Operator approves it (feature 009); it appears only in `approval` trail entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Initial,
+    ReCheckOnApproval,
 }
 
 /// The subset of the exchange's trading rules the engine reads.

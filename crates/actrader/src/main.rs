@@ -228,10 +228,36 @@ fn record_show(instance: &str, record_id: Option<&str>, json: bool) -> Result<()
         })?;
     let (seq, format, record, execution) =
         (loaded.seq, loaded.format, loaded.record, loaded.execution);
+    // A request made in this cycle, and whether anyone can still decide it.
+    let folded = actrader::approval::fold::fold_trail(&trail, actrader::domain::mode::Mode::Paper)
+        .map_err(|e| {
+            AppError::runtime(
+                format!("cannot read {}: {e}", trail.display()),
+                "nothing was changed",
+                "check the file and that you own the state directory",
+            )
+        })?;
+    let approval = folded
+        .outcomes
+        .iter()
+        .find(|o| &o.request.decision_record_id == record.base.base.record_id.as_uuid());
+    let running = matches!(
+        store()?.peek(&id),
+        Ok((_, actrader::dashboard::source::Liveness::Alive))
+    );
     let text = if json {
-        output::record_show_json(&id.to_string(), seq, format, &record.base)
+        output::record_show_json_with(
+            &id.to_string(),
+            seq,
+            format,
+            &record.base,
+            approval.map(|o| output::record_show_approval_json(o, running)),
+        )
     } else {
         let mut text = output::record_show_text(&id.to_string(), seq, format, &record.base);
+        if let Some(outcome) = approval {
+            text.push_str(&output::record_show_approval_text(outcome, running));
+        }
         text.push_str(&output::record_show_v4_text(&record, &execution));
         text
     };
@@ -322,10 +348,23 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
             paper.as_ref(),
         )
     };
+    // The threshold in force is folded from the trail's `approval` entries (FR-003).
+    let threshold =
+        actrader::approval::fold::fold_trail(&paths.trail_file(&record.id), record.mode)
+            .map(|fold| output::ThresholdLine::of(&fold.threshold, record.pair.quote()))
+            .ok();
     print_stdout(&if json {
-        output::with_ai_json(&text, ai.as_ref())
+        let text = output::with_ai_json(&text, ai.as_ref());
+        match &threshold {
+            Some(line) => output::with_threshold_json(&text, line),
+            None => text,
+        }
     } else {
-        output::with_ai_text(&text, ai.as_ref())
+        let text = output::with_ai_text(&text, ai.as_ref());
+        match &threshold {
+            Some(line) => output::with_threshold_text(&text, line),
+            None => text,
+        }
     });
     Ok(())
 }

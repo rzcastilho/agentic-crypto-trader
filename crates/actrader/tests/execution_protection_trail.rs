@@ -47,6 +47,7 @@ fn entry() -> ExecutableAction {
     });
     let cycle_id = evaluation.cycle_id;
     ExecutableAction::Approved {
+        origin: actrader::execution::executor::EntryOrigin::Automatic,
         action: evaluation.action,
         approval,
         cycle_id,

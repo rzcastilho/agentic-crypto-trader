@@ -24,6 +24,7 @@ fn entry(method: OrderMethod) -> (ExecutableAction, Uuid) {
     let cycle_id = evaluation.cycle_id;
     (
         ExecutableAction::Approved {
+            origin: actrader::execution::executor::EntryOrigin::Automatic,
             action: evaluation.action,
             approval,
             cycle_id,
@@ -206,6 +207,7 @@ async fn an_approval_for_another_cycle_is_refused_and_recorded_without_an_order(
         unreachable!()
     };
     let later = ExecutableAction::Approved {
+        origin: actrader::execution::executor::EntryOrigin::Automatic,
         action,
         approval,
         cycle_id: Uuid::from_u128(0xdead),

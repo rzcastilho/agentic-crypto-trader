@@ -568,6 +568,18 @@ pub fn decision_v5(
     index: u64,
     kind: V2Kind,
 ) -> actrader::audit::record::DecisionRecordV4 {
+    let mut record = decision_v6(ids, instance_id, index, kind);
+    record.base.base.versions.record_format = 5;
+    record
+}
+
+/// A format 6 record for `kind` (the current format): every usage entry names its provider.
+pub fn decision_v6(
+    ids: &dyn IdGenerator,
+    instance_id: InstanceId,
+    index: u64,
+    kind: V2Kind,
+) -> actrader::audit::record::DecisionRecordV4 {
     let mut record = actrader::audit::record::DecisionRecordV4::scheduled(decision_v3(
         ids,
         instance_id,

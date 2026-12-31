@@ -21,6 +21,8 @@ pub enum EntryKind {
     RiskEvent,
     /// A paper-execution event (feature 006); always envelope `v = 1`.
     Execution,
+    /// A threshold change or an Approval Request event (feature 009); always envelope `v = 1`.
+    Approval,
 }
 
 impl EntryKind {
@@ -30,6 +32,7 @@ impl EntryKind {
             Self::Correction => "correction",
             Self::RiskEvent => "risk_event",
             Self::Execution => "execution",
+            Self::Approval => "approval",
         }
     }
 }

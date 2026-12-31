@@ -23,6 +23,7 @@ use std::fmt;
 use serde::Deserialize;
 
 use super::RECORD_FORMAT_VERSION;
+use super::approval_entry::{APPROVAL_ENTRY_VERSION, APPROVAL_ENVELOPE_VERSION, ApprovalEntry};
 use super::envelope::{EntryKind, Envelope};
 use super::record::{
     Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
@@ -89,6 +90,7 @@ pub fn decode_envelope(line: &[u8]) -> Result<Envelope, DecodeError> {
 pub fn decode_entry(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
     match envelope.v {
         _ if envelope.kind == EntryKind::Execution => entry_v4::facts(envelope),
+        _ if envelope.kind == EntryKind::Approval => entry_v6::facts(envelope),
         1 if envelope.kind == EntryKind::RiskEvent => entry_v3::facts(envelope),
         1 => entry_v1::facts(envelope),
         2 => entry_v2::facts(envelope),
@@ -105,6 +107,23 @@ pub fn decode_execution(envelope: &Envelope) -> Result<ExecutionEntry, DecodeErr
         ));
     }
     ExecutionEntry::from_json(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+}
+
+/// The `approval` entry of a `kind = "approval"` envelope (envelope `v = 1`, body `v = 1`). A
+/// body from a newer version is [`DecodeError::Unsupported`], never mistaken for damage.
+pub fn decode_approval(envelope: &Envelope) -> Result<ApprovalEntry, DecodeError> {
+    if envelope.kind != EntryKind::Approval || envelope.v != APPROVAL_ENVELOPE_VERSION {
+        return Err(DecodeError::Unreadable(
+            "the entry is not an approval entry".into(),
+        ));
+    }
+    let probe: VersionProbe = serde_json::from_str(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+    if probe.v > APPROVAL_ENTRY_VERSION {
+        return Err(DecodeError::Unsupported { version: probe.v });
+    }
+    ApprovalEntry::from_json(envelope.entry_bytes())
         .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
 }
 
@@ -149,9 +168,14 @@ pub fn peek_identity(entry_bytes: &str) -> (Option<String>, Option<String>) {
     struct Peek {
         record_id: Option<String>,
         written_at: Option<String>,
+        /// An `approval` entry names its time `at`.
+        at: Option<String>,
     }
     serde_json::from_str::<Peek>(entry_bytes).map_or((None, None), |p| {
-        (p.record_id, p.written_at.and_then(|t| normalise_time(&t)))
+        (
+            p.record_id,
+            p.written_at.or(p.at).and_then(|t| normalise_time(&t)),
+        )
     })
 }
 
@@ -212,9 +236,9 @@ mod entry_v1 {
                     corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
                 })
             }
-            EntryKind::RiskEvent | EntryKind::Execution => Err(DecodeError::Unreadable(
-                "a risk event is not a format 1 entry".into(),
-            )),
+            EntryKind::RiskEvent | EntryKind::Execution | EntryKind::Approval => Err(
+                DecodeError::Unreadable("a risk event is not a format 1 entry".into()),
+            ),
         }
     }
 }
@@ -254,9 +278,9 @@ mod entry_v2 {
                     corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
                 })
             }
-            EntryKind::RiskEvent | EntryKind::Execution => Err(DecodeError::Unreadable(
-                "a risk event is not a format 2 entry".into(),
-            )),
+            EntryKind::RiskEvent | EntryKind::Execution | EntryKind::Approval => Err(
+                DecodeError::Unreadable("a risk event is not a format 2 entry".into()),
+            ),
         }
     }
 }
@@ -304,8 +328,8 @@ mod entry_v3 {
                     corrects: None,
                 })
             }
-            EntryKind::Execution => Err(DecodeError::Unreadable(
-                "an execution entry is not a format 3 entry".into(),
+            EntryKind::Execution | EntryKind::Approval => Err(DecodeError::Unreadable(
+                "an execution or approval entry is not a format 3 entry".into(),
             )),
         }
     }
@@ -369,7 +393,30 @@ mod entry_v4 {
                     corrects: None,
                 })
             }
+            EntryKind::Approval => Err(DecodeError::Unreadable(
+                "an approval entry is read by the format 6 decoder".into(),
+            )),
         }
+    }
+}
+
+/// Decoder for the `approval` entry (contracts/trail-entries-v6.md). Decisions of format 6 share
+/// the format 4 and 5 body (`entry_v4`), so only this entry kind needs its own reader.
+mod entry_v6 {
+    use super::{DecodeError, EntryFacts, EntryKind, Envelope, format_rfc3339};
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        if envelope.kind != EntryKind::Approval {
+            return Err(DecodeError::Unreadable(
+                "the entry is not an approval entry".into(),
+            ));
+        }
+        let e = super::decode_approval(envelope)?;
+        Ok(EntryFacts {
+            record_id: e.record_id.to_string(),
+            written_at: format_rfc3339(e.at),
+            corrects: None,
+        })
     }
 }
 
@@ -387,10 +434,10 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_reported_even_when_it_added_fields() {
-        let text = line(6, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
+        let text = line(7, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
         assert_eq!(
             decode_envelope(text.as_bytes()).unwrap_err(),
-            DecodeError::Unsupported { version: 6 }
+            DecodeError::Unsupported { version: 7 }
         );
     }
 

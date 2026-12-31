@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use super::approval_view::{RequestView, ThresholdView};
 use super::chart;
 use super::html::{Shell, esc, help_term, page};
 use super::risk_panel::{RiskPanelEntry, Scope, Status};
@@ -379,6 +380,296 @@ pub fn halts(halts: &[HaltBanner]) -> String {
     out
 }
 
+/// The Approval Request waiting for the Operator, at the top of the Instance view (feature 009,
+/// FR-008). Always rendered so the script can fill it when a request arrives; hidden while there
+/// is none. Every value is escaped: a rationale that looks like markup, or like an instruction to
+/// approve, is shown as plain text and changes nothing.
+fn approval(state: &InstanceViewState) -> String {
+    let request = state.approval.as_ref();
+    let text = |f: fn(&RequestView) -> String| request.map_or_else(String::new, f);
+    let base = request
+        .map(|r| r.pair.split('/').next().unwrap_or(&r.pair).to_owned())
+        .unwrap_or_default();
+    let label = request.map_or_else(String::new, |r| {
+        format!(
+            "Approve: buy up to {} {} at no more than {}",
+            r.quantity, base, r.entry_bound
+        )
+    });
+    let hidden = if request.is_some() { "" } else { " hidden" };
+    let mut out = format!(
+        "<section id=\"approval\" role=\"alert\" data-request=\"{}\" data-expires-at=\"{}\" \
+         data-instance-now=\"{}\"{hidden}>\n<h2>Approval needed</h2>\n<table>\n",
+        esc(&text(|r| r.request_id.clone())),
+        esc(&text(|r| r.expires_at.clone())),
+        esc(&state.instance_now),
+    );
+    let rows: [(&str, &str, String); 14] = [
+        ("Pair", "approval-pair", text(|r| r.pair.clone())),
+        ("Side", "approval-side", text(|r| r.side.to_owned())),
+        (
+            "Quantity",
+            "approval-quantity",
+            text(|r| r.quantity.clone()),
+        ),
+        (
+            "Order value",
+            "approval-order-value",
+            text(|r| r.order_value.clone()),
+        ),
+        (
+            "Reference price",
+            "approval-reference-price",
+            text(|r| r.reference_price.clone()),
+        ),
+        (
+            "Highest entry price",
+            "approval-entry-bound",
+            text(|r| r.entry_bound.clone()),
+        ),
+        ("Stop", "approval-stop", text(|r| r.stop.clone())),
+        (
+            "Target",
+            "approval-target",
+            text(|r| r.target.clone().unwrap_or_else(|| "none".to_owned())),
+        ),
+        (
+            "Time exit",
+            "approval-time-exit",
+            text(|r| {
+                r.time_exit
+                    .map_or_else(|| "none".to_owned(), |n| format!("{n} candles"))
+            }),
+        ),
+        (
+            "Largest loss",
+            "approval-max-loss",
+            text(|r| r.max_loss_quote.clone()),
+        ),
+        (
+            "Largest loss, % of capital",
+            "approval-max-loss-pct",
+            text(|r| r.max_loss_pct_capital.clone()),
+        ),
+        (
+            "Reward to risk",
+            "approval-reward-to-risk",
+            text(|r| {
+                r.reward_to_risk
+                    .clone()
+                    .unwrap_or_else(|| "none".to_owned())
+            }),
+        ),
+        (
+            "Price now",
+            "approval-current-price",
+            text(|r| {
+                r.current_price
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_owned())
+            }),
+        ),
+        (
+            "Tolerance, %",
+            "approval-tolerance",
+            text(|r| r.tolerance_pct.clone()),
+        ),
+    ];
+    for (label, name, value) in &rows {
+        row(&mut out, label, name, value);
+    }
+    row(
+        &mut out,
+        "Distance from reference, %",
+        "approval-distance",
+        &text(|r| {
+            r.distance_pct
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned())
+        }),
+    );
+    row(
+        &mut out,
+        "Expires",
+        "approval-expires",
+        &text(|r| human_utc(&r.expires_at)),
+    );
+    out.push_str("</table>\n<p>");
+    field(
+        &mut out,
+        "approval-rationale",
+        &text(|r| r.rationale_short.clone()),
+    );
+    let truncated = request.is_some_and(|r| r.rationale_truncated);
+    let _ = write!(
+        out,
+        " <a id=\"approval-record\" href=\"{}\">Decision Record{}</a></p>\n<p>Concerns: ",
+        esc(&text(|r| r.decision_record.clone())),
+        if truncated { " (full rationale)" } else { "" },
+    );
+    let concerns = request.map_or_else(String::new, |r| {
+        if r.concerns.is_empty() {
+            "none".to_owned()
+        } else {
+            r.concerns.join("; ")
+        }
+    });
+    field(&mut out, "approval-concerns", &concerns);
+    // Only a live page can act: a stored one shows the request and has no control.
+    let button = if state.mode_label == "live" {
+        // The reduced quantity may only go down: below the proposed one, in steps of its own
+        // decimals (the quantity increment). No price, stop or target can be typed (FR-015).
+        let proposed = request.map_or_else(String::new, |r| r.quantity.clone());
+        let step = quantity_step(&proposed);
+        format!(
+            "<button type=\"button\" id=\"approve\">{}</button>\n\
+             <p><label for=\"approval-reduced\">Or approve a smaller quantity (<span data-field=\"approval-base\">{base}</span>): </label>\
+             <input type=\"number\" id=\"approval-reduced\" inputmode=\"decimal\" min=\"0\" \
+             max=\"{max}\" step=\"{step}\" autocomplete=\"off\">\n\
+             <button type=\"button\" id=\"approve-reduced\" disabled>Approve a smaller quantity</button></p>\n\
+             <p><label for=\"approval-note\">Note (optional, at most 500 characters): </label>\
+             <input type=\"text\" id=\"approval-note\" maxlength=\"500\" autocomplete=\"off\">\n\
+             <button type=\"button\" id=\"reject\">Reject: buy nothing</button></p>\n",
+            esc(&label),
+            base = esc(&base),
+            max = esc(&proposed),
+            step = esc(&step),
+        )
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        out,
+        "</p>\n<p id=\"approval-label\">{}</p>\n{button}\
+         <p id=\"approval-result\" role=\"status\"></p>\n</section>\n",
+        esc(&label),
+    );
+    out
+}
+
+/// The requests that are no longer waiting, newest first, each with what happened to it and what
+/// the system did (FR-028, FR-030). Always rendered so the script can fill it when one ends.
+fn approval_history(state: &InstanceViewState) -> String {
+    let mut out = String::from(
+        "<section id=\"approval-history-section\"><h2>Approval requests</h2>\n\
+         <ul id=\"approval-history\">\n",
+    );
+    if state.approval_history.is_empty() {
+        out.push_str("<li>No request has been made.</li>\n");
+    }
+    for row in &state.approval_history {
+        let _ = writeln!(
+            out,
+            "<li data-request=\"{}\" data-status=\"{}\">{}: {}{}</li>",
+            esc(&row.request_id),
+            esc(&row.status),
+            esc(row.at.as_deref().unwrap_or("")),
+            esc(&row.detail),
+            row.note
+                .as_deref()
+                .map_or_else(String::new, |note| format!(" \u{2014} note: {}", esc(note))),
+        );
+    }
+    out.push_str("</ul>\n</section>\n");
+    out
+}
+
+/// The `step` of the reduced-quantity input: one unit of the last decimal of the proposed
+/// quantity, which the system formats at the quantity increment (`1.00000` gives `0.00001`).
+fn quantity_step(proposed: &str) -> String {
+    match proposed.split_once('.') {
+        Some((_, decimals)) if !decimals.is_empty() => {
+            format!("0.{}1", "0".repeat(decimals.len() - 1))
+        }
+        _ => "1".to_owned(),
+    }
+}
+
+/// What the threshold is, in the Operator's words: `unlimited`, or `50 USDT`.
+fn threshold_shown(view: &ThresholdView) -> String {
+    if view.value == "unlimited" {
+        view.value.clone()
+    } else {
+        format!("{} {}", view.value, view.quote)
+    }
+}
+
+/// Where the threshold came from: `default`, or `dashboard, <UTC>`.
+fn threshold_source(view: &ThresholdView) -> String {
+    match &view.changed_at {
+        Some(at) => format!("{}, {at}", view.source),
+        None => view.source.to_owned(),
+    }
+}
+
+/// The autonomy threshold with its control (feature 009, FR-003 to FR-005). A stored page shows
+/// the value and its history and has no control. On a live page the control is disabled, with
+/// the reason beside it, while the Instance is stopped, the page is disconnected, or the trading
+/// rules are not loaded. A raise is confirmed in a dialog whose text comes from the server.
+fn threshold(state: &InstanceViewState) -> String {
+    let view = &state.threshold;
+    let live = state.mode_label == "live";
+    let mut out = format!(
+        "<section id=\"threshold\" data-quote=\"{}\" data-allowed-decimals=\"{}\">\n\
+         <h2>Autonomy threshold</h2>\n<p>In force: ",
+        esc(&view.quote),
+        view.allowed_decimals
+            .map_or_else(String::new, |d| d.to_string()),
+    );
+    field(&mut out, "threshold-value", &threshold_shown(view));
+    out.push_str(" (");
+    field(&mut out, "threshold-source", &threshold_source(view));
+    out.push_str(")</p>\n");
+    let _ = writeln!(
+        out,
+        "<p id=\"threshold-help\">Entries with an order value up to this amount are placed \
+         without asking you once they pass the Policy Engine; larger ones wait for your approval. \
+         Raising it asks you to confirm first. The largest single loss is still bounded by this \
+         Instance's risk limits.</p>"
+    );
+    if live {
+        let disabled = if view.enabled { "" } else { " disabled" };
+        let _ = write!(
+            out,
+            "<div id=\"threshold-form\" role=\"group\" aria-label=\"Set the threshold\">\n<label for=\"threshold-input\">New threshold \
+             ({} or the word unlimited)</label>\n<input id=\"threshold-input\" type=\"text\" \
+             inputmode=\"decimal\" autocomplete=\"off\"{disabled}>\n\
+             <button type=\"button\" id=\"threshold-save\"{disabled}>Save</button>\n</div>\n\
+             <p id=\"threshold-disabled\">",
+            esc(&view.quote),
+        );
+        field(
+            &mut out,
+            "threshold-disabled",
+            view.disabled_reason.as_deref().unwrap_or(""),
+        );
+        out.push_str(
+            "</p>\n<div id=\"threshold-confirm\" role=\"alertdialog\" \
+             aria-labelledby=\"threshold-confirm-text\" hidden>\n\
+             <p id=\"threshold-confirm-text\"></p>\n\
+             <button type=\"button\" id=\"threshold-confirm-yes\">Confirm</button>\n\
+             <button type=\"button\" id=\"threshold-confirm-no\">Dismiss</button>\n</div>\n\
+             <p id=\"threshold-result\" role=\"status\"></p>\n",
+        );
+    }
+    out.push_str("<details><summary>Change history</summary>\n<ul id=\"threshold-history\">\n");
+    if view.history.is_empty() {
+        out.push_str("<li>No change yet.</li>\n");
+    }
+    for change in &view.history {
+        let _ = writeln!(
+            out,
+            "<li>{}: {} \u{2192} {} (session {})</li>",
+            esc(&change.at),
+            esc(&change.previous),
+            esc(&change.new),
+            esc(&change.session),
+        );
+    }
+    out.push_str("</ul>\n</details>\n</section>\n");
+    out
+}
+
 /// The AI availability banner (`#ai-unavailable`), beside the halts. Empty and hidden when there
 /// is none, so the script can fill it when one starts.
 fn ai_unavailable(banner: Option<&AiBanner>) -> String {
@@ -471,6 +762,9 @@ pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String 
     body.push_str(&header(state));
     body.push_str(&integrity_warning(&state.integrity));
     body.push_str(&final_state(state));
+    body.push_str(&approval(state));
+    body.push_str(&approval_history(state));
+    body.push_str(&threshold(state));
     body.push_str(&halts(&state.halts));
     body.push_str(&ai_unavailable(state.ai_unavailable.as_ref()));
     body.push_str(&first_cycle(state));

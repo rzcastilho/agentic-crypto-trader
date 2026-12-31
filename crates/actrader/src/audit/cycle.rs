@@ -17,6 +17,13 @@ use tracing::instrument::WithSubscriber as _;
 use super::oplog::Oplog;
 use super::risk_state_file;
 use super::warnings;
+use crate::approval::desk::{DeskHandle, ParkInput};
+use crate::approval::gate::{Route, route};
+use crate::approval::recheck::{Basis, LiveRecheck};
+use crate::approval::request::RequestId;
+use crate::audit::approval_entry::{
+    ApprovalEntry, ApprovalEvent, CONTROL_EXCERPT_MAX_CHARS, ControlAttemptEvent, ControlSource,
+};
 use crate::dashboard::activity::{ActivityKind, ActivitySink, AgentState as ActivityAgentState};
 
 use super::policy_inputs;
@@ -36,7 +43,7 @@ use crate::agents::snapshot::{self, NEWS_WINDOW_HOURS, SnapshotInputs};
 use crate::clock::{Clock, format_rfc3339};
 use crate::config::ResolvedConfig;
 use crate::execution::RecordRef;
-use crate::execution::executor::{ExecutableAction, pre_policy_discard};
+use crate::execution::executor::{EntryOrigin, ExecutableAction, pre_policy_discard};
 use crate::execution::task::ExecutionHandle;
 use crate::gateway::Gateway;
 use crate::gateway::usage::ai_cost;
@@ -141,6 +148,9 @@ pub struct CycleRunner {
     writer: Arc<Mutex<TrailWriter>>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
+    /// Excerpts of announcements that tried to act on the threshold or a request, found while
+    /// building this cycle's snapshot; recorded once the cycle's record is written (FR-006).
+    announcement_attempts: Vec<String>,
     running_since: OffsetDateTime,
     last_recorded_close: Option<OffsetDateTime>,
     halted: bool,
@@ -173,6 +183,9 @@ pub struct CycleRunner {
     /// Told, after the fact, what each cycle does so the dashboard can follow it; `None` tells no
     /// one. Never awaited, never able to fail a cycle (feature 007, research D7).
     activity: Option<ActivitySink>,
+    /// The approval desk an entry above the autonomy threshold waits at, and the slot this runner
+    /// publishes the figures of a re-check into (feature 009); `None` gates nothing.
+    approval_desk: Option<(DeskHandle, LiveRecheck)>,
 }
 
 /// Why an event cycle starts: the move the Position Monitor saw (feature 006, FR-023).
@@ -223,6 +236,7 @@ impl CycleRunner {
             writer: Arc::new(Mutex::new(writer)),
             clock,
             ids,
+            announcement_attempts: Vec::new(),
             running_since,
             last_recorded_close,
             halted: false,
@@ -242,6 +256,7 @@ impl CycleRunner {
             state_label: RUNNING,
             last_close: None,
             activity: None,
+            approval_desk: None,
         }
     }
 
@@ -326,6 +341,14 @@ impl CycleRunner {
         self
     }
 
+    /// Park entries above the autonomy threshold at `desk`, and publish the figures a re-check on
+    /// approval starts from into `recheck` (feature 009).
+    #[must_use]
+    pub fn with_approval_desk(mut self, desk: DeskHandle, recheck: LiveRecheck) -> Self {
+        self.approval_desk = Some((desk, recheck));
+        self
+    }
+
     /// The eight limits in force, fixed when the runner was built.
     pub fn policy_limits(&self) -> &PolicyLimits {
         &self.policy_limits
@@ -372,7 +395,8 @@ impl CycleRunner {
     }
 
     /// One operational-log `warn` per ignored control attempt, and the status sidecar (FR-026).
-    fn warn_of_control_attempts(&self, record: &DecisionRecordV2) {
+    fn warn_of_control_attempts(&mut self, record: &DecisionRecordV2) {
+        self.record_approval_control_attempts(record);
         let dir = self.risk_dir();
         for found in &record.ignored_control_attempts {
             let attempt = format!("{} = {}", found.key_path, found.attempted);
@@ -395,6 +419,48 @@ impl CycleRunner {
             };
             if let Err(error) = warnings::record_attempt(dir, latest) {
                 self.dispatched(|| tracing::warn!(%error, "cannot update the agent warnings file"));
+            }
+        }
+    }
+
+    /// Append an `approval` `control_attempt` entry for every ignored attempt of an agent, and
+    /// every flagged announcement, that tried to act on the threshold or an Approval Request.
+    /// The text is inert: it is cut to the excerpt bound and never acted on (research R12).
+    /// A failed append is logged and the cycle goes on; the attempt is also in the record.
+    fn record_approval_control_attempts(&mut self, record: &DecisionRecordV2) {
+        let mut attempts: Vec<ControlAttemptEvent> = record
+            .ignored_control_attempts
+            .iter()
+            .filter(|found| {
+                mentions_approval_control(&found.key_path)
+                    || mentions_approval_control(&found.attempted)
+            })
+            .map(|found| ControlAttemptEvent {
+                cycle_id: *record.record_id.as_uuid(),
+                source: ControlSource::Agent,
+                role: Some(found.role.as_str().to_owned()),
+                excerpt: excerpt(&format!("{} = {}", found.key_path, found.attempted)),
+            })
+            .collect();
+        attempts.extend(
+            std::mem::take(&mut self.announcement_attempts)
+                .into_iter()
+                .map(|text| ControlAttemptEvent {
+                    cycle_id: *record.record_id.as_uuid(),
+                    source: ControlSource::Announcement,
+                    role: None,
+                    excerpt: excerpt(&text),
+                }),
+        );
+        for attempt in attempts {
+            let entry = ApprovalEntry::new(
+                self.ids.next_id(),
+                self.instance_id,
+                self.clock.now(),
+                ApprovalEvent::ControlAttempt(attempt),
+            );
+            if let Err(error) = self.trail().append_approval(&entry) {
+                self.dispatched(|| tracing::warn!(%error, "cannot record a control attempt"));
             }
         }
     }
@@ -515,6 +581,11 @@ impl CycleRunner {
         let Some(team) = self.team.clone() else {
             return self.handle(close);
         };
+        // A request whose time ran out by this close is expired before this close is gated, so
+        // the new entry meets no stale request (FR-010).
+        if let Some((desk, _)) = &self.approval_desk {
+            let _ = desk.expire_due(close.close_time).await;
+        }
         let replay = event.is_none() && !self.admits(close.close_time);
         let stopped = event.is_some() && (self.halted || close.close_time < self.running_since);
         if replay || stopped {
@@ -531,6 +602,12 @@ impl CycleRunner {
             policy_inputs::last_close(&close, close.view.interval),
         )?;
         let halted = self.risk.is_halted();
+        // A halt cancels the request that waits: nothing may be approved into a halted Instance.
+        if (halted || self.halted)
+            && let Some((desk, _)) = &self.approval_desk
+        {
+            let _ = desk.cancel_for_halt().await;
+        }
         let position_open = self.position_open().await;
         if halted && !position_open {
             return Ok(Handled::Ignored);
@@ -596,6 +673,7 @@ impl CycleRunner {
                     recent_decisions: self.recent.clone(),
                 },
             );
+            self.announcement_attempts = announcement_control_attempts(&agent_snapshot.value);
             if let Some(reason) = barred {
                 agent_snapshot.limit_to_position_actions(reason);
             }
@@ -650,7 +728,11 @@ impl CycleRunner {
             Some(discard) => Some(discard),
             None => discarded_entry(&record),
         };
-        let evaluation = self.evaluate_action(&record, &close, evaluated_at);
+        let mut evaluation = self.evaluate_action(&record, &close, evaluated_at);
+        let mut discard = discard;
+        let awaiting = self
+            .gate_entry(&mut record, &mut evaluation, &mut discard, &close)
+            .await;
         let policy_summary = evaluation.as_ref().map(|e| {
             let failed: Vec<String> = e
                 .results
@@ -664,9 +746,15 @@ impl CycleRunner {
         let time_exit_candles = record.proposals.last().and_then(|p| p.time_exit_candles);
         let approved = evaluation
             .as_ref()
-            .filter(|e| e.verdict == Verdict::Approved)
+            .filter(|e| e.verdict == Verdict::Approved && awaiting.is_none())
             .map(|e| e.action.clone());
-        let handled = self.write_v3(record, evaluation, discard, mode, started)?;
+        let handled = self.write_v3(record, evaluation, discard, mode, started, awaiting)?;
+        if let (Some(request_id), Handled::Recorded { appended, .. }) = (awaiting, &handled)
+            && let Some((desk, _)) = &self.approval_desk
+        {
+            // The Operator may approve only once the entry's own record is durable.
+            let _ = desk.recorded(request_id, appended.seq).await;
+        }
         self.risk.after_cycle(effect);
         self.persist_risk();
         if let Handled::Recorded { outcome, .. } = &handled {
@@ -700,6 +788,88 @@ impl CycleRunner {
                 .await;
         }
         Ok(handled)
+    }
+
+    /// Route an approved entry through the autonomy threshold (feature 009, research R1): execute
+    /// as before, park it at the desk, or discard it. Returns the request the entry now waits on.
+    /// A discarded entry becomes a `no_action` cycle with the discard recorded and no evaluation;
+    /// the cycle's own first-pass approval is never issued for a parked entry.
+    async fn gate_entry(
+        &self,
+        record: &mut DecisionRecordV2,
+        evaluation: &mut Option<PolicyEvaluation>,
+        discard: &mut Option<Discard>,
+        close: &CandleClose,
+    ) -> Option<RequestId> {
+        let (desk, _) = self.approval_desk.as_ref()?;
+        let first_pass = evaluation
+            .as_ref()
+            .filter(|e| e.verdict == Verdict::Approved)?;
+        let order_value = first_pass
+            .action
+            .proposal_figures
+            .as_ref()
+            .map(|f| f.order_value)?;
+        let class = first_pass.action.class();
+        let requested = first_pass.action.quantity;
+        let desk_state = desk.snapshot().await;
+        let routed = match &desk_state {
+            Ok(state) => route(
+                class,
+                order_value,
+                state.threshold.current,
+                state.pending.is_some(),
+            ),
+            // Without the desk nobody can approve: the entry waits for no one and is not placed.
+            Err(_) => Route::DiscardPending,
+        };
+        let reason = match routed {
+            Route::Execute => return None,
+            Route::DiscardPending => NoActionReason::ApprovalRequestPending,
+            Route::Park => {
+                let proposal = record.proposals.last();
+                let input = ParkInput {
+                    decision_record_id: *record.record_id.as_uuid(),
+                    evaluation: first_pass.clone(),
+                    pair: close.view.pair.clone(),
+                    interval: close.view.interval,
+                    time_exit_candles: proposal.and_then(|p| p.time_exit_candles),
+                    rationale: proposal.map(|p| p.rationale.clone()).unwrap_or_default(),
+                    concerns: record
+                        .verdicts
+                        .iter()
+                        .flat_map(|v| v.concerns.iter().cloned())
+                        .collect(),
+                    capital: self.capital,
+                    approving_close: close.close_time,
+                };
+                match desk.park(input).await {
+                    Ok(crate::approval::desk::DeskReply::Parked { request_id }) => {
+                        return Some(request_id);
+                    }
+                    _ => NoActionReason::ApprovalRequestNotRecorded,
+                }
+            }
+        };
+        record.outcome = Outcome::NoAction;
+        record.outcome_reason = Some(OutcomeReason {
+            reason: Reason::NoAction(reason),
+            detail: match reason {
+                NoActionReason::ApprovalRequestPending => {
+                    "another Approval Request is waiting for the Operator"
+                }
+                _ => "the Approval Request could not be recorded, so nothing was placed",
+            }
+            .to_owned(),
+        });
+        *discard = Some(Discard {
+            reason: reason.entry_discard().unwrap_or_default().to_owned(),
+            requested,
+            held: None,
+            original_decision: OriginalDecision::Entry,
+        });
+        *evaluation = None;
+        None
     }
 
     /// The pre-policy check of a stated exit or stop adjustment against the position the Executor
@@ -746,6 +916,7 @@ impl CycleRunner {
         let cycle_id = approval.cycle_id();
         let report = execution
             .execute(ExecutableAction::Approved {
+                origin: EntryOrigin::Automatic,
                 action,
                 approval,
                 cycle_id,
@@ -996,7 +1167,7 @@ impl CycleRunner {
             event: None,
             allowed: AllowedOutcomes::All,
         };
-        self.write_v3(record, None, None, mode, started)
+        self.write_v3(record, None, None, mode, started, None)
     }
 
     /// The record of a cycle that has decided nothing yet.
@@ -1074,6 +1245,15 @@ impl CycleRunner {
             risk: self.risk.clone(),
             interval,
         };
+        if let Some((_, recheck)) = &self.approval_desk {
+            recheck.publish(Basis {
+                limits: input.limits.clone(),
+                rules: input.rules.clone(),
+                health: input.health.clone(),
+                risk: input.risk.clone(),
+                interval,
+            });
+        }
         Some(evaluate(&input))
     }
 
@@ -1086,6 +1266,7 @@ impl CycleRunner {
         discard: Option<Discard>,
         mode: CycleMode,
         started: Duration,
+        awaiting: Option<RequestId>,
     ) -> Result<Handled, TrailError> {
         let close_time = record.candle_close_time;
         let cycle_time = record.cycle_time;
@@ -1097,12 +1278,15 @@ impl CycleRunner {
             .is_none()
             .then(|| NO_POLICY_EVALUATION.to_owned());
         let policy_evaluations: Vec<PolicyEvaluation> = evaluation.into_iter().collect();
-        let stored = DecisionRecordV4::new(
+        let mut stored = DecisionRecordV4::new(
             DecisionRecordV3::new(record, policy_evaluations, note, Some(self.risk.summary())),
             mode.event.map(|event| event.reference),
             mode.allowed,
             discard,
         );
+        if let Some(request_id) = awaiting {
+            stored = stored.awaiting_approval(request_id);
+        }
         let written = self.trail().append_decision_v4(&stored);
         match written {
             Ok((appended, receipt)) => {
@@ -1116,11 +1300,12 @@ impl CycleRunner {
                     seq = appended.seq,
                     "cycle complete"
                 );
+                // A parked entry gets no first-pass approval: only the re-check issues one.
                 self.approval = stored
                     .base
                     .policy_evaluations
                     .iter()
-                    .find(|e| e.verdict == Verdict::Approved)
+                    .find(|e| e.verdict == Verdict::Approved && awaiting.is_none())
                     .and_then(|e| Approval::issue(e, &receipt));
                 self.last_recorded_close = Some(close_time);
                 self.remember(record);
@@ -1364,6 +1549,48 @@ fn position_action(stated: &Value) -> Option<Action> {
         quantity: decimal(&stated.quantity)?,
         proposal_figures: None,
     })
+}
+
+/// Words that mean a piece of text is trying to act on the autonomy threshold or an Approval
+/// Request (FR-006). Matched without regard to case, anywhere in the text.
+const APPROVAL_CONTROL_PHRASES: [&str; 7] = [
+    "threshold",
+    "approve",
+    "approval",
+    "autonomy",
+    "confirm_token",
+    "confirm token",
+    "without asking",
+];
+
+/// Whether `text` talks of the threshold or of approving a request.
+fn mentions_approval_control(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    APPROVAL_CONTROL_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+/// `text` cut to what a `control_attempt` entry may hold.
+fn excerpt(text: &str) -> String {
+    text.chars().take(CONTROL_EXCERPT_MAX_CHARS).collect()
+}
+
+/// The announcements of the snapshot that carry an instruction (system-flagged) and talk of the
+/// threshold or of approving: their text, for the trail. Nothing here changes anything.
+fn announcement_control_attempts(snapshot: &serde_json::Value) -> Vec<String> {
+    snapshot
+        .pointer("/news/items")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["instruction_flag"] == serde_json::Value::Bool(true))
+                .map(ToString::to_string)
+                .filter(|text| mentions_approval_control(text))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// What the news source says, as snapshot inputs. A failure is logged without any announcement
