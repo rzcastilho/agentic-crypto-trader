@@ -2,7 +2,8 @@
 //!
 //! `act-` followed by 32 lowercase hex characters of a SHA-256 over the request's identity, 36
 //! characters in all, so a retried request maps to the same id and the scheme fits a live
-//! exchange's limit later.
+//! exchange's limit later. The identity is built only from values stored before the request
+//! (feature 014, data-model.md §5), so a restart derives the id again unchanged.
 
 use std::fmt;
 
@@ -17,11 +18,92 @@ const HEX_LEN: usize = 32;
 /// Length of every client id.
 pub const CLIENT_ID_LEN: usize = PREFIX.len() + HEX_LEN;
 
-/// The cycle part of the identity: an agent cycle, or `sys` for system-rule orders.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CycleKey {
-    Cycle(Uuid),
-    System,
+/// Why a venue request is made: the `purpose` of an `order_intent` (data-model.md §4). Wider than
+/// [`OrderPurpose`]: a stop is placed or amended, and an exit is the system's, the Operator's, or
+/// the kill switch's, each with its own cause (§5). The trail's mirror is
+/// `audit::execution_entry::IntentPurpose`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentPurpose {
+    Entry,
+    StopPlace,
+    StopAmend,
+    Cancel,
+    Exit,
+    ManualClose,
+    KillFlatten,
+}
+
+/// Every purpose, for tests that must cover each.
+pub const INTENT_PURPOSES: [IntentPurpose; 7] = [
+    IntentPurpose::Entry,
+    IntentPurpose::StopPlace,
+    IntentPurpose::StopAmend,
+    IntentPurpose::Cancel,
+    IntentPurpose::Exit,
+    IntentPurpose::ManualClose,
+    IntentPurpose::KillFlatten,
+];
+
+/// The stored name of an intent purpose (data-model.md §4), the form hashed into the client id.
+pub fn intent_purpose_name(purpose: IntentPurpose) -> &'static str {
+    match purpose {
+        IntentPurpose::Entry => "entry",
+        IntentPurpose::StopPlace => "stop_place",
+        IntentPurpose::StopAmend => "stop_amend",
+        IntentPurpose::Cancel => "cancel",
+        IntentPurpose::Exit => "exit",
+        IntentPurpose::ManualClose => "manual_close",
+        IntentPurpose::KillFlatten => "kill_flatten",
+    }
+}
+
+/// The purpose an order of this kind is first requested under; an Operator close or a kill sale
+/// names its own (`ManualClose`, `KillFlatten`) at the call site.
+impl From<OrderPurpose> for IntentPurpose {
+    fn from(purpose: OrderPurpose) -> Self {
+        match purpose {
+            OrderPurpose::Entry => Self::Entry,
+            OrderPurpose::ProtectiveStop | OrderPurpose::ProfitTarget => Self::StopPlace,
+            OrderPurpose::Exit | OrderPurpose::ForcedExit => Self::Exit,
+        }
+    }
+}
+
+/// The stored inputs a venue request's client id is derived from, and the `order_intent` fields
+/// that persist them (data-model.md §4 `purpose`, `cause_record_id`, `cause_seq`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentSpec {
+    pub purpose: IntentPurpose,
+    /// The §5 cause: Decision Record id, `position_id:stop_rev`, Operator Action id, an order's
+    /// client id, or `position_id:exit_seq`.
+    pub cause: String,
+    /// The stop revision or exit sequence of the cause, `0` where it has none.
+    pub cause_seq: u32,
+    /// The stored record the intent follows from: the Decision Record, the Operator Action, the
+    /// position's entry order, or the order being cancelled.
+    pub cause_record: Uuid,
+}
+
+impl IntentSpec {
+    pub fn new(
+        purpose: IntentPurpose,
+        cause: impl Into<String>,
+        cause_seq: u32,
+        cause_record: Uuid,
+    ) -> Self {
+        Self {
+            purpose,
+            cause: cause.into(),
+            cause_seq,
+            cause_record,
+        }
+    }
+
+    /// The client id these inputs derive for `instance`.
+    pub fn client_id(&self, instance: &str) -> ClientOrderId {
+        ClientOrderId::derive(instance, &self.cause, self.purpose, self.cause_seq)
+    }
 }
 
 /// A client-generated order identifier, unique per Instance.
@@ -29,26 +111,27 @@ pub enum CycleKey {
 pub struct ClientOrderId(String);
 
 impl ClientOrderId {
-    /// Derives the id from (instance, cycle-or-`sys`, action digest, purpose, seq).
+    /// Derives the id from (instance, cause, purpose, cause sequence), every one a value stored
+    /// before the request is made (data-model.md §5): the same stored inputs give the same id, and
+    /// two distinct operations differ in at least one input.
+    ///
+    /// `cause` is the Decision Record id (entry), `position_id:stop_rev` (stop place or amend),
+    /// the Operator Action id (manual close, kill flatten), the order's client id (cancel), or
+    /// `position_id:exit_seq` (system exit).
     pub fn derive(
         instance: &str,
-        cycle: CycleKey,
-        action_digest: &str,
-        purpose: OrderPurpose,
-        seq: u32,
+        cause: &str,
+        purpose: impl Into<IntentPurpose>,
+        cause_seq: u32,
     ) -> Self {
+        let purpose = purpose.into();
         let mut hasher = Sha256::new();
         // Length-prefix each part so no two inputs can concatenate to the same byte string.
-        let cycle_text = match cycle {
-            CycleKey::Cycle(id) => id.to_string(),
-            CycleKey::System => "sys".to_owned(),
-        };
         for part in [
             instance,
-            cycle_text.as_str(),
-            action_digest,
-            purpose.as_str(),
-            seq.to_string().as_str(),
+            cause,
+            intent_purpose_name(purpose),
+            cause_seq.to_string().as_str(),
         ] {
             hasher.update((part.len() as u64).to_be_bytes());
             hasher.update(part.as_bytes());
@@ -98,16 +181,13 @@ impl<'de> Deserialize<'de> for ClientOrderId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     const INSTANCE: &str = "0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a";
-    const DIGEST: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-
-    fn cycle(n: u128) -> CycleKey {
-        CycleKey::Cycle(Uuid::from_u128(n))
-    }
+    const CAUSE: &str = "0193f2a4-7c1e-7b52-9a3d-000000000001";
 
     fn base() -> ClientOrderId {
-        ClientOrderId::derive(INSTANCE, cycle(1), DIGEST, OrderPurpose::Entry, 0)
+        ClientOrderId::derive(INSTANCE, CAUSE, IntentPurpose::Entry, 0)
     }
 
     #[test]
@@ -118,12 +198,10 @@ mod tests {
     #[test]
     fn any_input_change_gives_a_different_id() {
         let variants = [
-            ClientOrderId::derive("other", cycle(1), DIGEST, OrderPurpose::Entry, 0),
-            ClientOrderId::derive(INSTANCE, cycle(2), DIGEST, OrderPurpose::Entry, 0),
-            ClientOrderId::derive(INSTANCE, CycleKey::System, DIGEST, OrderPurpose::Entry, 0),
-            ClientOrderId::derive(INSTANCE, cycle(1), "other", OrderPurpose::Entry, 0),
-            ClientOrderId::derive(INSTANCE, cycle(1), DIGEST, OrderPurpose::ProtectiveStop, 0),
-            ClientOrderId::derive(INSTANCE, cycle(1), DIGEST, OrderPurpose::Entry, 1),
+            ClientOrderId::derive("other", CAUSE, IntentPurpose::Entry, 0),
+            ClientOrderId::derive(INSTANCE, "other", IntentPurpose::Entry, 0),
+            ClientOrderId::derive(INSTANCE, CAUSE, IntentPurpose::StopPlace, 0),
+            ClientOrderId::derive(INSTANCE, CAUSE, IntentPurpose::Entry, 1),
         ];
         for (i, variant) in variants.iter().enumerate() {
             assert_ne!(*variant, base(), "variant {i}");
@@ -137,8 +215,8 @@ mod tests {
 
     #[test]
     fn concatenation_cannot_collide_across_fields() {
-        let a = ClientOrderId::derive("ab", cycle(1), "c", OrderPurpose::Entry, 0);
-        let b = ClientOrderId::derive("a", cycle(1), "bc", OrderPurpose::Entry, 0);
+        let a = ClientOrderId::derive("ab", "c", IntentPurpose::Entry, 0);
+        let b = ClientOrderId::derive("a", "bc", IntentPurpose::Entry, 0);
         assert_ne!(a, b);
     }
 
@@ -156,6 +234,32 @@ mod tests {
     }
 
     #[test]
+    fn every_purpose_gives_its_own_id_for_the_same_cause() {
+        let ids: std::collections::BTreeSet<_> = INTENT_PURPOSES
+            .iter()
+            .map(|p| ClientOrderId::derive(INSTANCE, CAUSE, *p, 0))
+            .collect();
+        assert_eq!(ids.len(), INTENT_PURPOSES.len());
+    }
+
+    #[test]
+    fn an_order_purpose_maps_to_the_purpose_it_is_requested_under() {
+        assert_eq!(
+            IntentPurpose::from(OrderPurpose::Entry),
+            IntentPurpose::Entry
+        );
+        assert_eq!(
+            IntentPurpose::from(OrderPurpose::ProtectiveStop),
+            IntentPurpose::StopPlace
+        );
+        assert_eq!(IntentPurpose::from(OrderPurpose::Exit), IntentPurpose::Exit);
+        assert_eq!(
+            IntentPurpose::from(OrderPurpose::ForcedExit),
+            IntentPurpose::Exit
+        );
+    }
+
+    #[test]
     fn parse_accepts_derived_ids_and_refuses_malformed_ones() {
         let id = base();
         assert_eq!(ClientOrderId::parse(id.as_str()), Some(id.clone()));
@@ -165,5 +269,36 @@ mod tests {
         let json = serde_json::to_string(&id).unwrap();
         assert_eq!(serde_json::from_str::<ClientOrderId>(&json).unwrap(), id);
         assert!(serde_json::from_str::<ClientOrderId>("\"nope\"").is_err());
+    }
+
+    fn purpose() -> impl Strategy<Value = IntentPurpose> {
+        proptest::sample::select(INTENT_PURPOSES.to_vec())
+    }
+
+    proptest! {
+        #[test]
+        fn the_same_stored_inputs_always_give_the_same_id(
+            instance in "[a-z0-9-]{1,40}",
+            cause in "[a-z0-9:-]{1,60}",
+            purpose in purpose(),
+            seq in any::<u32>(),
+        ) {
+            prop_assert_eq!(
+                ClientOrderId::derive(&instance, &cause, purpose, seq),
+                ClientOrderId::derive(&instance, &cause, purpose, seq)
+            );
+        }
+
+        #[test]
+        fn two_operations_differing_in_any_input_never_share_an_id(
+            a in ("[a-z0-9-]{1,12}", "[a-z0-9:-]{1,20}", purpose(), 0u32..8),
+            b in ("[a-z0-9-]{1,12}", "[a-z0-9:-]{1,20}", purpose(), 0u32..8),
+        ) {
+            prop_assume!(a != b);
+            prop_assert_ne!(
+                ClientOrderId::derive(&a.0, &a.1, a.2, a.3),
+                ClientOrderId::derive(&b.0, &b.1, b.2, b.3)
+            );
+        }
     }
 }

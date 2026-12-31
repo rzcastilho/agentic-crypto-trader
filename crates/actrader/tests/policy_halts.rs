@@ -200,7 +200,7 @@ impl Rig {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
                 (envelope.kind != actrader::audit::envelope::EntryKind::RiskEvent).then(|| {
-                    assert_eq!(envelope.v, 5);
+                    assert_eq!(envelope.v, 10);
                     decode_decision_v3(&envelope).unwrap()
                 })
             })
@@ -536,7 +536,9 @@ async fn the_audit_write_halt_is_never_cleared_by_reset_or_resume() {
 
 #[tokio::test]
 async fn a_resume_after_a_drawdown_halt_records_the_operator_action_and_runs_again() {
-    for (choice, peak) in [(PeakChoice::Reset, "reset"), (PeakChoice::Keep, "keep")] {
+    // A kept peak is only accepted once the drawdown is back under the limit (feature 010,
+    // `control_resume_drawdown.rs`); here equity is still 9.1 % under the peak.
+    for (choice, peak) in [(PeakChoice::Reset, "reset")] {
         let (mut rig, lifecycle) = rig().with_risk(drawn_down()).with_lifecycle();
         rig.script_hold();
         rig.close(1).await;
@@ -561,6 +563,20 @@ async fn a_resume_after_a_drawdown_halt_records_the_operator_action_and_runs_aga
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert!(calls[1].starts_with("resumed:"));
     }
+}
+
+#[tokio::test]
+async fn a_keep_peak_resume_beyond_the_limit_is_refused_not_accepted_and_retripped() {
+    let (mut rig, lifecycle) = rig().with_risk(drawn_down()).with_lifecycle();
+    rig.script_hold();
+    rig.close(1).await;
+    rig.runner.resume(PeakChoice::Keep).unwrap();
+    assert_eq!(
+        kinds(&rig.risk_events()),
+        [Kind::HaltTripped, Kind::ResumeRefused]
+    );
+    assert_eq!(rig.runner.risk_state().active_halts.len(), 1);
+    assert_eq!(lifecycle.calls().len(), 1, "no resume was reported");
 }
 
 #[tokio::test]

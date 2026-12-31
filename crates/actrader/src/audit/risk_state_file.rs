@@ -48,7 +48,8 @@ pub fn read(records_dir: &Path) -> io::Result<Option<InstanceRiskState>> {
             ),
         ));
     }
-    // A format 1 file reads with the format 2 fields defaulted; the next write is format 2.
+    // A format 1 or 2 file reads with the later fields defaulted (`ai_spend_30d_armed` true,
+    // `ai_spend_warning` false, then recomputed from the trail); the next write is format 3.
     state.format = FORMAT;
     Ok(Some(state))
 }
@@ -145,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn format_2_round_trips_the_new_position_fields() {
+    fn format_4_round_trips_the_new_position_fields() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = state();
         s.position = Some(OpenPosition {
@@ -156,11 +157,67 @@ mod tests {
             target_price: Some(Decimal::from(110)),
             opened_at: Some(datetime!(2026-06-01 12:05:00 UTC)),
         });
-        assert_eq!(s.format, 2);
+        assert_eq!(s.format, 4);
         write(dir.path(), &s).unwrap();
         let text = std::fs::read_to_string(file(dir.path())).unwrap();
-        assert!(text.contains("\"format\":2"), "{text}");
+        assert!(text.contains("\"format\":4"), "{text}");
         assert_eq!(read(dir.path()).unwrap(), Some(s));
+    }
+
+    #[test]
+    fn format_4_round_trips_the_spend_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = state();
+        s.ai_spend_30d_armed = false;
+        s.ai_spend_warning = true;
+        write(dir.path(), &s).unwrap();
+        let text = std::fs::read_to_string(file(dir.path())).unwrap();
+        assert!(text.contains("\"ai_spend_30d_armed\":false"), "{text}");
+        assert!(text.contains("\"ai_spend_warning\":true"), "{text}");
+        assert_eq!(read(dir.path()).unwrap(), Some(s));
+    }
+
+    #[test]
+    fn format_1_and_2_files_read_with_the_spend_fields_defaulted() {
+        for old in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut json = serde_json::to_value(state()).unwrap();
+            json["format"] = old.into();
+            let object = json.as_object_mut().unwrap();
+            object.remove("ai_spend_30d_armed").unwrap();
+            object.remove("ai_spend_warning").unwrap();
+            std::fs::write(file(dir.path()), serde_json::to_vec(&json).unwrap()).unwrap();
+            let read = read(dir.path()).unwrap().unwrap();
+            assert_eq!(read.format, FORMAT, "from format {old}");
+            assert!(read.ai_spend_30d_armed, "from format {old}");
+            assert!(!read.ai_spend_warning, "from format {old}");
+            assert_eq!(read, state(), "from format {old}");
+        }
+    }
+
+    #[test]
+    fn a_migrated_file_keeps_its_halts_and_is_written_as_format_4() {
+        use crate::policy::risk_state::{Halt, HaltRule, ResumeCondition};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = state();
+        s.active_halts.push(Halt {
+            rule: HaltRule::InstanceDrawdown,
+            measured: "9".into(),
+            limit: "8".into(),
+            since: datetime!(2026-06-01 12:30:00 UTC),
+            resume: ResumeCondition::Operator,
+        });
+        let mut json = serde_json::to_value(&s).unwrap();
+        json["format"] = 2.into();
+        let object = json.as_object_mut().unwrap();
+        object.remove("ai_spend_30d_armed");
+        object.remove("ai_spend_warning");
+        std::fs::write(file(dir.path()), serde_json::to_vec(&json).unwrap()).unwrap();
+        let migrated = read(dir.path()).unwrap().unwrap();
+        assert_eq!(migrated.active_halts, s.active_halts);
+        write(dir.path(), &migrated).unwrap();
+        let text = std::fs::read_to_string(file(dir.path())).unwrap();
+        assert!(text.contains("\"format\":4"), "{text}");
     }
 
     #[test]

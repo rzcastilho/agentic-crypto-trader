@@ -74,9 +74,14 @@ const PURE: [&str; 8] = [
 ];
 
 /// `crate::` imports any file may use, as module paths.
-const ALLOWED: [&str; 9] = [
+const ALLOWED: [&str; 12] = [
     "execution",
+    // The Executor binds an entry that waited for the Operator to its request (feature 009).
+    "approval::request",
     "policy::approval",
+    // The venue log shares the quarantine helper and the owner-only file creation (feature 014).
+    "audit::quarantine",
+    "paths",
     "policy::input",
     "policy::risk_state",
     "exchange::types",

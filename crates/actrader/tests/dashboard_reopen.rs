@@ -372,3 +372,153 @@ fn an_unreadable_record_or_trail_is_refused_naming_the_file() {
     );
     assert_eq!(tripwire.connections(), 0);
 }
+
+/// A stopped Instance whose trail holds four requests: one approved at a smaller size, one
+/// rejected with a note, one that expired, and one nobody decided before the Instance stopped.
+/// Returns the fixture and the four request ids in that order.
+fn stopped_with_requests() -> (Fixture, [String; 4]) {
+    use actrader::approval::request::Status;
+    use actrader::audit::record::{
+        ApprovalEvent, OperatorActionEvent, OperatorActionKind, StatusEvent,
+    };
+    use actrader::audit::trail::TrailWriter;
+    use actrader::clock::ManualClock;
+    use common::approval::{all_six_events, approval_entry, sample_request};
+    use common::trail::V2Kind;
+    use time::macros::datetime;
+
+    let fixture = Fixture::new()
+        .with_paper_account(&paper_file("360", true))
+        .with_trail(&[V2Kind::Declined]);
+    let instance = fixture.id.parse().expect("instance id");
+    let ids = actrader::ids::SequenceIdGenerator::new();
+    let at = |minute: u8| {
+        datetime!(2026-12-20 16:00:00 UTC)
+            .replace_minute(minute)
+            .unwrap()
+    };
+    let request = |n: u128, minute: u8| {
+        sample_request(
+            &ids,
+            instance,
+            uuid::Uuid::from_u128(n),
+            uuid::Uuid::from_u128(n + 100),
+            at(minute),
+        )
+    };
+    let reduced = request(1, 5);
+    let rejected = request(2, 20);
+    let expired = request(3, 35);
+    let undecided = request(4, 50);
+
+    let clock = std::sync::Arc::new(ManualClock::new(at(0)));
+    let mut writer = TrailWriter::open(
+        &fixture.paths.trail_file(&instance),
+        &fixture.paths.checkpoint_file(&instance),
+        clock,
+    )
+    .expect("the fixture trail opens");
+    let mut append = |minute: u8, event: ApprovalEvent| {
+        writer
+            .append_approval(&approval_entry(&ids, instance, at(minute), event))
+            .expect("append");
+    };
+    for event in all_six_events(&reduced).into_iter().skip(1) {
+        // `all_six_events` starts with a threshold change; the rest are this request's events.
+        if !matches!(event, ApprovalEvent::ControlAttempt(_)) {
+            append(6, event);
+        }
+    }
+    append(20, ApprovalEvent::Created(Box::new(rejected.clone())));
+    append(
+        21,
+        ApprovalEvent::OperatorAction(OperatorActionEvent {
+            request_id: rejected.request_id,
+            action: OperatorActionKind::Reject,
+            quantity: None,
+            note: Some("too large for a Friday".to_owned()),
+            session: "1f2e3d4c5b6a7988".to_owned(),
+        }),
+    );
+    for (minute, request, status) in [
+        (21, &rejected, Status::Rejected),
+        (46, &expired, Status::Expired),
+    ] {
+        if status == Status::Expired {
+            append(35, ApprovalEvent::Created(Box::new(request.clone())));
+        }
+        append(
+            minute,
+            ApprovalEvent::Status(StatusEvent {
+                request_id: request.request_id,
+                status,
+                reason: None,
+                failed_rules: vec![],
+                approved_quantity: None,
+            }),
+        );
+    }
+    append(50, ApprovalEvent::Created(Box::new(undecided.clone())));
+    drop(append);
+    drop(writer);
+
+    fixture.write_record("stopped", Some("2026-12-20T17:00:00Z"));
+    let id = |r: &actrader::approval::request::ApprovalRequest| r.request_id.to_string();
+    let ids = [id(&reduced), id(&rejected), id(&expired), id(&undecided)];
+    (fixture, ids)
+}
+
+/// US6.4, FR-028, SC-009: reopened read-only, every request is listed with its outcome, there is
+/// no control, and the figures are the stored ones.
+#[test]
+fn a_stopped_instance_shows_every_request_with_its_outcome_and_no_controls() {
+    let (fixture, [reduced, rejected, expired, undecided]) = stopped_with_requests();
+    let tripwire = Tripwire::new();
+    let hash = hash_dir(fixture.home());
+
+    let serving = serve(fixture.home(), &tripwire, &[&fixture.id]);
+    let page = get(serving.addr, "/");
+    assert_eq!(page.status, 200);
+    let body = &page.body;
+
+    let row = |id: &str| {
+        let start = body
+            .find(&format!("<li data-request=\"{id}\""))
+            .unwrap_or_else(|| panic!("request {id} is not listed:\n{body}"));
+        let end = body[start..].find("</li>").unwrap() + start;
+        body[start..end].to_owned()
+    };
+    let reduced_row = row(&reduced);
+    assert!(
+        reduced_row.contains("data-status=\"approved_reduced\""),
+        "{reduced_row}"
+    );
+    // The stored figure, to the last decimal: approved at 2.
+    assert!(reduced_row.contains('2'), "{reduced_row}");
+    let rejected_row = row(&rejected);
+    assert!(
+        rejected_row.contains("data-status=\"rejected\""),
+        "{rejected_row}"
+    );
+    assert!(
+        rejected_row.contains("too large for a Friday"),
+        "{rejected_row}"
+    );
+    assert!(row(&expired).contains("data-status=\"expired\""));
+    let undecided_row = row(&undecided);
+    assert!(
+        undecided_row.contains("ended without a decision"),
+        "{undecided_row}"
+    );
+
+    // Nothing to press: no control, no form, nothing that posts.
+    for control in ["<button", "<form", "id=\"approve\"", "id=\"reject\""] {
+        assert!(!body.contains(control), "{control} on a stored page");
+    }
+    assert_eq!(get(serving.addr, "/api/state").status, 404);
+
+    let (code, _, stderr) = interrupt(serving);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert_eq!(hash_dir(fixture.home()), hash, "nothing changed on disk");
+    assert_eq!(tripwire.connections(), 0);
+}

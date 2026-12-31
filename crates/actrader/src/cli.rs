@@ -8,6 +8,7 @@ use crate::config::resolve::{
     process_environment_layers, resolve, value_errors,
 };
 use crate::config::{DashboardPort, ResolvedConfig, Source};
+use crate::control::request::KillChoice;
 use crate::domain::interval::Interval;
 use crate::domain::pair::Pair;
 use crate::error::{AppError, ValueError};
@@ -25,6 +26,8 @@ pub struct Cli {
     pub command: Command,
 }
 
+// `start` carries every setting as an option; the value is parsed once and never copied around.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Start a paper Instance in the foreground and serve its dashboard
@@ -35,8 +38,12 @@ pub enum Command {
     Status(StatusArgs),
     /// Stop a running Instance; stopping one that has ended is not an error
     Stop(StopArgs),
-    /// Resume a halted Instance after a drawdown halt, with the Operator's acknowledgement
+    /// Kill a running Instance: no new entries, keeping or selling the position
+    Kill(KillArgs),
+    /// Resume a Killed or drawdown-halted Instance, with the Operator's acknowledgement
     Resume(ResumeArgs),
+    /// Re-run reconciliation on a running Instance; a consistent result clears an unsure halt
+    Reconcile(ReconcileArgs),
     /// Show an Instance's limits, risk state, halts and what the guardrails do not cover
     Risk(RiskArgs),
     /// Check an Instance's audit trail and report the first sign of tampering
@@ -45,11 +52,51 @@ pub enum Command {
     Trades(TradesArgs),
     /// Reopen a stopped Instance's dashboard from its stored records, read-only
     Dashboard(DashboardArgs),
+    /// List, show or delete Configuration Profiles
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
     /// Read the Decision Records of an Instance
     Record {
         #[command(subcommand)]
         command: RecordCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommand {
+    /// List the profiles in the account's profiles directory
+    List(ProfileListArgs),
+    /// Show the settings a profile holds and whether it is valid
+    Show(ProfileShowArgs),
+    /// Delete a profile
+    Delete(ProfileDeleteArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileListArgs {
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileShowArgs {
+    /// Profile name, as shown by `actrader profile list`
+    pub name: String,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileDeleteArgs {
+    /// Profile name, as shown by `actrader profile list`
+    pub name: String,
+    /// Do not ask for confirmation (required without a terminal)
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -140,10 +187,43 @@ pub struct VerifyArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct KillArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+    /// Keep any open position, with its stop and target in place
+    #[arg(long)]
+    pub keep_positions: bool,
+    /// Sell any open position at market and cancel its stop and target
+    #[arg(long)]
+    pub flatten: bool,
+    /// Do not ask for confirmation (required without a terminal)
+    #[arg(long)]
+    pub yes: bool,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl KillArgs {
+    /// The position choice: exactly one of the two flags, else a usage error (exit 2).
+    pub fn choice(&self) -> Result<KillChoice, AppError> {
+        match (self.keep_positions, self.flatten) {
+            (true, false) => Ok(KillChoice::KeepPositions),
+            (false, true) => Ok(KillChoice::Flatten),
+            _ => Err(AppError::invalid(
+                "exactly one of --keep-positions or --flatten is required",
+                "nothing was changed",
+                "add --keep-positions to leave the position open, or --flatten to sell it",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct ResumeArgs {
     /// Instance identifier, as shown by `actrader list`
     pub id: String,
-    /// Confirm that the drawdown halt has been read and understood (required)
+    /// Confirm that the halt or kill has been read and understood (required)
     #[arg(long)]
     pub acknowledge: bool,
     /// Start tracking the drawdown peak from the current equity
@@ -152,6 +232,21 @@ pub struct ResumeArgs {
     /// Keep the old peak; the halt trips again if equity falls below today's level
     #[arg(long)]
     pub keep_peak: bool,
+    /// Do not ask for confirmation (required without a terminal)
+    #[arg(long)]
+    pub yes: bool,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReconcileArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -166,7 +261,7 @@ pub fn parse_id(text: &str) -> Result<InstanceId, AppError> {
         .map_err(|e: ValueError| AppError::invalid(e.problem, "nothing was changed", e.fix))
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct StartArgs {
     /// Trading pair as BASE/QUOTE, e.g. BTC/USDT
     pub pair: String,
@@ -193,9 +288,29 @@ pub struct StartArgs {
     /// Bid move that triggers an event cycle, 1% to 10% (default 3%)
     #[arg(long, value_name = "PCT", allow_hyphen_values = true)]
     pub event_move: Option<String>,
+    /// Strategy profile: trend_following, mean_reversion, breakout or discretionary (default
+    /// trend_following)
+    #[arg(long, value_name = "NAME")]
+    pub strategy_profile: Option<String>,
+    /// Model tier of an agent role as ROLE=TIER (market_analyst, news_analyst, strategist or
+    /// risk_manager; standard or advanced); repeatable
+    #[arg(long, value_name = "ROLE=TIER")]
+    pub tier: Vec<String>,
+    /// Daily AI spend cap in quote-asset units: above 0, at most 2 decimal places, not above the
+    /// allocation, e.g. 3.60 (default: proposed from the interval)
+    #[arg(long, value_name = "DECIMAL", allow_hyphen_values = true)]
+    pub ai_daily_cap: Option<String>,
     /// Name of a profile in the account's `profiles` directory, layered over `config.toml`
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
+    /// Start a new Instance and simulated account even if an earlier one of the same pair,
+    /// interval and mode could be resumed (paper mode only); the earlier records stay readable
+    #[arg(long)]
+    pub fresh: bool,
+    /// What to do when --allocation, --profile or --strategy-profile differ from the earlier
+    /// Instance's settings: resume-previous (the requested values are not applied) or start-fresh
+    #[arg(long, value_enum, value_name = "VALUE")]
+    pub on_difference: Option<crate::recovery::choice::OnDifference>,
 }
 
 /// Map a clap parse failure to the three-part error shape (exit 2). Only option names and fixed
@@ -269,6 +384,9 @@ impl StartArgs {
             limits: self.limit.clone(),
             slippage: self.slippage.clone(),
             event_move: self.event_move.clone(),
+            strategy_profile: self.strategy_profile.clone(),
+            tiers: self.tier.clone(),
+            ai_daily_cap: self.ai_daily_cap.clone(),
         };
         let (layer, layer_errors) = raw.parse(&source);
         errors.extend(layer_errors);
@@ -304,7 +422,12 @@ mod tests {
             limit: Vec::new(),
             slippage: None,
             event_move: None,
+            strategy_profile: None,
+            tier: Vec::new(),
+            ai_daily_cap: None,
             profile: None,
+            fresh: false,
+            on_difference: None,
         }
     }
 
@@ -434,6 +557,83 @@ mod tests {
                 .render()
                 .contains('\u{1b}')
         );
+    }
+
+    #[test]
+    fn the_daily_cap_option_is_stamped_as_command_line() {
+        let mut a = args("BTC/USDT", "1h");
+        a.ai_daily_cap = Some("3.60".into());
+        let c = a.resolve_command_line().unwrap();
+        let cap = c.ai.daily_spend_cap.unwrap();
+        assert_eq!(cap.value.to_string(), "3.60");
+        assert_eq!(cap.source, Source::CommandLine);
+        assert_eq!(cap.source.label(), "command line");
+        let none = args("BTC/USDT", "1h").resolve_command_line().unwrap();
+        assert_eq!(none.ai.daily_spend_cap, None);
+    }
+
+    #[test]
+    fn the_daily_cap_option_parses_a_negative_value_so_it_can_be_refused_by_name() {
+        let cli = Cli::try_parse_from([
+            "actrader",
+            "start",
+            "BTC/USDT",
+            "1h",
+            "--ai-daily-cap",
+            "-1",
+        ])
+        .unwrap();
+        let Command::Start(start) = cli.command else {
+            panic!("expected start")
+        };
+        assert_eq!(start.ai_daily_cap.as_deref(), Some("-1"));
+        let text = start.resolve_command_line().unwrap_err().render();
+        assert!(
+            text.contains("setting: --ai-daily-cap (from command line)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn bad_daily_caps_are_refused_with_the_option_and_the_accepted_form() {
+        for (value, why) in [
+            ("0", "not above zero"),
+            ("-1", "not above zero"),
+            ("1.234", "more than 2 decimal places"),
+            ("three", "not a decimal number"),
+            ("1000.01", "above the allocation 1000"),
+        ] {
+            let mut a = args("BTC/USDT", "1h");
+            a.ai_daily_cap = Some(value.into());
+            let err = a.resolve_command_line().unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{value}");
+            let text = err.render();
+            assert!(text.contains("--ai-daily-cap"), "{text}");
+            assert!(text.contains(why), "{value}: {text}");
+            assert!(
+                text.contains("positive amount with at most 2 decimal places"),
+                "{text}"
+            );
+            assert!(text.contains("done: no Instance was started"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_cap_equal_to_the_command_line_allocation_is_accepted() {
+        let mut a = args("BTC/USDT", "1h");
+        a.allocation = Some("50".into());
+        a.ai_daily_cap = Some("50".into());
+        assert!(a.resolve_command_line().is_ok());
+        a.ai_daily_cap = Some("50.01".into());
+        assert!(a.resolve_command_line().is_err());
+    }
+
+    #[test]
+    fn the_thresholds_have_no_option() {
+        for option in ["--ai-spend-warning-pct", "--ai-spend-halt-pct"] {
+            let text = usage(&["actrader", "start", "BTC/USDT", "1h", option, "3"]).render();
+            assert!(text.contains(option), "{text}");
+        }
     }
 
     #[test]

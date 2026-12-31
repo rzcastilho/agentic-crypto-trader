@@ -62,6 +62,14 @@ impl Interval {
         at - time::Duration::nanoseconds(i64::try_from(into).unwrap_or(0))
     }
 
+    /// The first candle close strictly after `t`. Candles are aligned to the Unix epoch, as the
+    /// exchanges align them.
+    pub fn next_close_after(self, t: OffsetDateTime) -> OffsetDateTime {
+        let span = i64::try_from(self.duration().as_secs()).unwrap_or(i64::MAX);
+        let next = (t.unix_timestamp().div_euclid(span) + 1) * span;
+        OffsetDateTime::from_unix_timestamp(next).unwrap_or(t)
+    }
+
     pub fn duration(self) -> Duration {
         Duration::from_secs(match self {
             Self::M5 => 5 * 60,
@@ -129,6 +137,27 @@ mod tests {
             assert_eq!(s.parse::<Interval>().unwrap(), i);
             assert_eq!(i.to_string(), s);
         }
+    }
+
+    #[test]
+    fn the_next_close_is_the_first_boundary_strictly_after() {
+        use time::macros::datetime;
+        assert_eq!(
+            Interval::M15.next_close_after(datetime!(2026-12-27 10:15:20 UTC)),
+            datetime!(2026-12-27 10:30:00 UTC)
+        );
+        assert_eq!(
+            Interval::M15.next_close_after(datetime!(2026-12-27 10:15:00 UTC)),
+            datetime!(2026-12-27 10:30:00 UTC)
+        );
+        assert_eq!(
+            Interval::H4.next_close_after(datetime!(2026-12-27 08:00:20 UTC)),
+            datetime!(2026-12-27 12:00:00 UTC)
+        );
+        assert_eq!(
+            Interval::D1.next_close_after(datetime!(2026-12-27 23:59:59 UTC)),
+            datetime!(2026-12-28 00:00:00 UTC)
+        );
     }
 
     #[test]

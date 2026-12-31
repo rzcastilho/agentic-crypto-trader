@@ -100,6 +100,18 @@ fn the_script_uses_only_safe_dom_writes_and_makes_no_external_or_mutating_reques
         let call: String = code[at..].chars().take(200).collect();
         let end = call.find(')').map_or(call.len(), |i| i + 1);
         let call = &call[..end];
+        // The guarded routes are the dashboard's only writes: the threshold and the approval of a
+        // request (feature 009), the Operator controls (feature 010) and the settings (feature
+        // 011) and the test notification (feature 013). Each needs the session token and a
+        // same-origin request.
+        if call.starts_with("fetch('/api/threshold'")
+            || call.starts_with("fetch('/api/notifications/test'")
+            || call.starts_with("fetch('/api/settings/'")
+            || call.starts_with("fetch('/api/approval/'")
+            || call.starts_with("fetch('/api/control/'")
+        {
+            continue;
+        }
         assert!(
             !call.to_ascii_lowercase().contains("method"),
             "app.js sends a non-GET fetch: {call}"

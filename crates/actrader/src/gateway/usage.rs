@@ -35,7 +35,8 @@ impl UsageOutcome {
     }
 }
 
-/// Prices per million units for one tier, in USD. A price that is absent is not zero.
+/// Prices per million units for one tier, in the Instance's quote asset. A price that is absent
+/// is not zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TierPrice {
     pub input_per_mtok: Option<Decimal>,
@@ -57,6 +58,10 @@ impl TierPrice {
 }
 
 /// The unit prices in force for each tier.
+///
+/// A table is a per-cycle snapshot: it is built from the settings in force when the cycle starts
+/// and is `Copy`, so a price changed afterwards cannot reach a cycle that is already running. The
+/// change applies from the next cycle's table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PriceTable {
     pub standard: TierPrice,
@@ -64,6 +69,38 @@ pub struct PriceTable {
 }
 
 impl PriceTable {
+    /// The table of the `ai.price.*` settings as they are now. Take it once, at cycle start.
+    pub fn from_ai(ai: &crate::config::ai::AiConfig) -> Self {
+        use crate::config::ai::PriceKind;
+        let price = |tier| TierPrice {
+            input_per_mtok: ai.price(tier, PriceKind::InputPerMtok),
+            output_per_mtok: ai.price(tier, PriceKind::OutputPerMtok),
+        };
+        Self {
+            standard: price(ModelTier::Standard),
+            advanced: price(ModelTier::Advanced),
+        }
+    }
+
+    /// The table of the prices in a settings snapshot, taken once at the start of a cycle.
+    pub fn from_snapshot(snapshot: &crate::config::settings::SettingsInForce) -> Self {
+        use crate::config::ai::PriceKind;
+        let price = |tier| TierPrice {
+            input_per_mtok: snapshot
+                .prices
+                .get(&(tier, PriceKind::InputPerMtok))
+                .and_then(|p| p.value),
+            output_per_mtok: snapshot
+                .prices
+                .get(&(tier, PriceKind::OutputPerMtok))
+                .and_then(|p| p.value),
+        };
+        Self {
+            standard: price(ModelTier::Standard),
+            advanced: price(ModelTier::Advanced),
+        }
+    }
+
     pub fn for_tier(&self, tier: ModelTier) -> TierPrice {
         match tier {
             ModelTier::Standard => self.standard,
@@ -208,6 +245,82 @@ mod tests {
             AT,
             UsageOutcome::Ok,
         )
+    }
+
+    fn ai_with_prices(standard: (&str, &str)) -> crate::config::ai::AiConfig {
+        use crate::config::Source;
+        use crate::config::ai::{AiConfig, AiLayer, PriceKind};
+        let mut ai = AiConfig::default();
+        let layer = AiLayer {
+            prices: [
+                (
+                    (ModelTier::Standard, PriceKind::InputPerMtok),
+                    dec(standard.0),
+                ),
+                (
+                    (ModelTier::Standard, PriceKind::OutputPerMtok),
+                    dec(standard.1),
+                ),
+            ]
+            .into(),
+            ..AiLayer::default()
+        };
+        ai.apply(&layer, &Source::Default);
+        ai
+    }
+
+    #[test]
+    fn a_table_is_built_from_the_settings_and_unset_prices_stay_unknown() {
+        let table = PriceTable::from_ai(&ai_with_prices(("3", "15")));
+        assert_eq!(table.standard, TierPrice::new(dec("3"), dec("15")));
+        assert_eq!(table.advanced, TierPrice::default());
+        assert_eq!(table.for_tier(ModelTier::Advanced).both(), None);
+        assert_eq!(
+            PriceTable::from_ai(&crate::config::ai::AiConfig::default()),
+            PriceTable::default()
+        );
+    }
+
+    #[test]
+    fn a_price_changed_after_the_snapshot_does_not_affect_that_cycles_table() {
+        let mut ai = ai_with_prices(("3", "15"));
+        let this_cycle = PriceTable::from_ai(&ai);
+        // The Operator's change is promoted in the middle of the cycle.
+        ai = ai_with_prices(("4", "20"));
+        assert_eq!(this_cycle.standard, TierPrice::new(dec("3"), dec("15")));
+        let units = Some((10_000, 2_000));
+        let during = ModelUsage::new(
+            AgentRole::Strategist,
+            ModelTier::Standard,
+            "m",
+            units,
+            this_cycle.for_tier(ModelTier::Standard),
+            AT,
+            UsageOutcome::Ok,
+        );
+        assert_eq!(during.cost, "0.06");
+        // The next cycle's table takes the new prices.
+        let next_cycle = PriceTable::from_ai(&ai);
+        assert_eq!(next_cycle.standard, TierPrice::new(dec("4"), dec("20")));
+        let after = ModelUsage::new(
+            AgentRole::Strategist,
+            ModelTier::Standard,
+            "m",
+            units,
+            next_cycle.for_tier(ModelTier::Standard),
+            AT,
+            UsageOutcome::Ok,
+        );
+        assert_eq!(after.cost, "0.08");
+    }
+
+    #[test]
+    fn the_gateway_prices_are_the_same_snapshot() {
+        let ai = ai_with_prices(("3", "15"));
+        assert_eq!(
+            crate::gateway::GatewayConfig::from_ai(&ai).prices,
+            PriceTable::from_ai(&ai)
+        );
     }
 
     #[test]

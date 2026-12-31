@@ -8,7 +8,7 @@
 //! sidecars. This file holds the shell and the generic effect application; the rules that decide
 //! which orders to place or cancel arrive with the stories.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::account::PaperAccount;
-use super::client_id::ClientOrderId;
+use super::client_id::{ClientOrderId, IntentPurpose, IntentSpec};
 use super::executor::{
     DiscardReason, Effect, EntryPlan, ExecContext, ExecutableAction, FreshIds, RefuseReason,
     Rejection, SystemRuleKind, decide,
@@ -32,16 +32,22 @@ use super::monitor::{
     MonitorContext, MonitorEffect, MonitorState, ProtectionFound, on_close, on_supervise, on_tick,
 };
 use super::order::{Fill, FillDraft, Liquidity, Order, OrderPurpose, OrderStatus, Origin, Side};
-use super::paper::{CancelOutcome, FaultPlan, PaperVenue, PlaceOutcome, RuleViolation, conforms};
+use super::paper::{
+    Boundary, CancelOutcome, FaultPlan, InjectedCrash, PaperVenue, PlaceOutcome, RuleViolation,
+    conforms,
+};
 use super::position::{ExitType, Position, PositionSnapshot, PositionView, RecordRef};
+use super::venue_log::{VenueLog, VenueLogError};
 use super::{Costs, ExecutionConfig};
 use crate::audit::execution_entry::{
     AccountOpened, ActionDiscarded, ActionRefused, DecisionOrigin, ExecOrigin, ExecutionEntry,
-    ExecutionEvent, FillEvent, FillRecord, MonitoringStopped, OrderOperation, OrderRecord,
-    OrderRequest, OrderUpdate, PositionChangeWhy, PositionChanged, PositionClosed, PositionOpened,
-    PositionRecord, ProtectionCorrected,
+    ExecutionEvent, FillEvent, FillRecord, IntentOutcome, IntentResolved, MonitoringStopped,
+    OrderIntent, OrderOperation, OrderRecord, OrderRequest, OrderSide, OrderUpdate,
+    PositionChangeWhy, PositionChanged, PositionClosed, PositionOpened, PositionRecord,
+    ProtectionCorrected, ProtectionRestored, ResolvedBy,
 };
 use crate::audit::paper_account_file::{self, PaperAccountFile, TRAIL_UNWRITABLE_UNPROTECTED};
+use crate::audit::record::StrategyChoice;
 use crate::audit::risk_state_file;
 use crate::audit::trail::{TrailError, TrailWriter};
 use crate::clock::Clock;
@@ -51,10 +57,16 @@ use crate::exchange::types::{Candle, TradingRules};
 use crate::ids::{IdGenerator, InstanceId};
 use crate::market::MarketTick;
 use crate::market::driver::CandleClose;
-use crate::policy::risk_state::{InstanceRiskState, OpenPosition};
+use crate::policy::input::Phase;
+use crate::policy::risk_state::{
+    Halt, HaltRule, InstanceRiskState, OpenPosition, ResumeCondition, UnreconciledCause,
+};
 
 /// How often the task checks its own state without a market event (FR-018).
 pub const SUPERVISION_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The placement window until a cycle's snapshot says otherwise: the RP-9 default (feature 011).
+pub const DEFAULT_PLACEMENT_WINDOW: Duration = Duration::from_secs(60);
 
 /// A protection-path append that failed is retried at most this many more times (spec FR-014).
 pub const PROTECTION_APPEND_RETRIES: u32 = 2;
@@ -107,16 +119,105 @@ pub enum ExecutionReport {
     ExitFilled { client_id: String, closed: bool },
     /// The venue rejected the exit; the rejection is recorded and the position is as it was.
     ExitRejected(String),
+    /// Every resting entry order was cancelled (feature 010); a filled part stays held.
+    EntryCancelled { client_ids: Vec<String> },
+    /// The stop and target are back in force for the quantity still held (feature 010).
+    ProtectionRestored,
     /// A record could not be written or the rules are unknown; the Instance is halting or waiting.
     Failed(String),
 }
 
 enum Command {
-    Execute(Box<ExecutableAction>, oneshot::Sender<ExecutionReport>),
+    /// The action, the stored id of the Operator Action that causes it (an Operator close or a
+    /// kill sale, data-model.md §5), and where to answer.
+    Execute(
+        Box<ExecutableAction>,
+        Option<Uuid>,
+        oneshot::Sender<ExecutionReport>,
+    ),
     CycleStarted(Decimal),
     CycleEnded(Decimal),
+    /// The strategy profile cycle `Uuid` ran under (feature 011, FR-026).
+    CycleStrategy(Uuid, StrategyChoice),
+    /// The placement window the running cycle's snapshot holds (feature 011, research R6).
+    CyclePlacementWindow(Duration),
     Snapshot(oneshot::Sender<PositionSnapshot>),
     StopMonitoring(oneshot::Sender<()>),
+    /// The Operator killed (`true`) or resumed (`false`) the Instance: while killed, no entry is
+    /// placed (feature 010, research R1).
+    SetKilled(bool, oneshot::Sender<()>),
+    /// Append one flatten entry (`flatten_attempt`, `residual`) for the desk; `true` when written.
+    RecordFlatten(Box<ExecutionEvent>, oneshot::Sender<bool>),
+    /// Recovery (feature 014): run the candles of the offline period through the Position
+    /// Monitor against the resting orders, at each candle's own close time, and answer with the
+    /// fills they caused.
+    ReplayOffline(Vec<Candle>, oneshot::Sender<ReplayOutcome>),
+    /// Recovery step 1 (feature 014, FR-011): settle every `order_intent` that has no
+    /// `intent_resolved` by looking its client id up in the venue log.
+    ResolveIntents(oneshot::Sender<IntentResolution>),
+}
+
+/// An `order_intent` no `intent_resolved` settles, with what the trail says around it.
+struct OpenIntent {
+    intent: crate::audit::execution_entry::OrderIntent,
+    position: Option<Uuid>,
+    /// For a cancellation: the client id of the order its stored request names.
+    cancelled: Option<String>,
+}
+
+/// What recovery's step 1 did with the intents the stop left open (data-model.md §4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntentResolution {
+    /// Intents settled from the venue log, in the order their `order_intent` entries were written.
+    pub resolved: Vec<crate::audit::record::ResolvedIntent>,
+    /// Client ids of intents that could not be settled (the trail refused the resolution): the
+    /// state is unsure and US3 holds entries for it.
+    pub unsettled: Vec<String>,
+    /// The intents among `resolved` that were sales of a kill's flatten or a manual close, by
+    /// client id: their summary lines say the sale was looked up, not repeated.
+    pub sales: Vec<String>,
+    /// The client id of the market exit placed because the position's protection could not be
+    /// established (RP-3.5); recovery records it as `protection.action = sold`.
+    pub sold: Option<String>,
+}
+
+/// What the offline replay did to the position's protection and to the resting entries (feature
+/// 014, data-model.md §8): the fills it found, the stop it left in force, the entries it cancelled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplayOutcome {
+    pub fills: Vec<ReplayedFill>,
+    /// `None` when no position is open after the replay.
+    pub protection: Option<ReplayProtection>,
+    /// Client ids of the entries the replay cancelled without a fill (window passed, halt).
+    pub cancelled_orphans: Vec<String>,
+    /// As [`IntentResolution::sold`], when the replay's stop work ended in a sale.
+    pub sold: Option<String>,
+}
+
+/// The stop in force after the replay and what had to be done for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayProtection {
+    pub action: ReplayProtectionAction,
+    pub client_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayProtectionAction {
+    /// The stop that rested before the stop is the one in force.
+    Confirmed,
+    /// No stop rested before; one was placed.
+    Placed,
+    /// A stop rested for a smaller quantity; it was replaced for the full remaining quantity.
+    Amended,
+}
+
+/// A fill the offline replay of recovery found (data-model.md §8 `Reconciliation Result`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayedFill {
+    pub client_id: String,
+    pub close_time: OffsetDateTime,
+    pub quantity: Decimal,
+    pub price: Decimal,
 }
 
 /// The cycle runner's and the instance loop's way in.
@@ -134,10 +235,20 @@ impl ExecutionHandle {
     }
 
     pub async fn execute(&self, action: ExecutableAction) -> ExecutionReport {
+        self.execute_caused(action, None).await
+    }
+
+    /// As [`Self::execute`] for an order the Operator causes: `cause` is the stored id of the
+    /// Operator Action, which the order's client id is derived from (data-model.md §5).
+    pub async fn execute_caused(
+        &self,
+        action: ExecutableAction,
+        cause: Option<Uuid>,
+    ) -> ExecutionReport {
         let (reply, answer) = oneshot::channel();
         if self
             .commands
-            .send(Command::Execute(Box::new(action), reply))
+            .send(Command::Execute(Box::new(action), cause, reply))
             .is_err()
         {
             return ExecutionReport::TaskStopped;
@@ -150,23 +261,93 @@ impl ExecutionHandle {
         let _ = self.commands.send(Command::CycleStarted(bid));
     }
 
+    /// The cycle `cycle_id` ran under `choice`: the orders and trades it leads to carry it.
+    /// Sent before the cycle's action, so the task has it when the action is executed.
+    pub fn cycle_strategy(&self, cycle_id: Uuid, choice: StrategyChoice) {
+        let _ = self.commands.send(Command::CycleStrategy(cycle_id, choice));
+    }
+
+    /// The placement window in force for the cycle now running, read from its settings snapshot
+    /// (never from a pending change). Sent before the cycle's action: an entry placed from then on
+    /// keeps this window, whatever is promoted while it is in flight (feature 011, research R6).
+    pub fn cycle_placement_window(&self, window: Duration) {
+        let _ = self.commands.send(Command::CyclePlacementWindow(window));
+    }
+
     /// The cycle ended; `bid` is the best bid then.
     pub fn cycle_ended(&self, bid: Decimal) {
         let _ = self.commands.send(Command::CycleEnded(bid));
     }
 
     /// Flat when the task has stopped.
+    /// Recovery step 2: replay the candles of the offline period against the resting orders at
+    /// their own close times; returns the fills found.
+    pub async fn replay_offline(&self, candles: Vec<Candle>) -> Vec<ReplayedFill> {
+        self.replay_offline_outcome(candles).await.fills
+    }
+
+    /// [`Self::replay_offline`] with what became of the protection and the resting entries.
+    pub async fn replay_offline_outcome(&self, candles: Vec<Candle>) -> ReplayOutcome {
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::ReplayOffline(candles, reply))
+            .is_err()
+        {
+            return ReplayOutcome::default();
+        }
+        answer.await.unwrap_or_default()
+    }
+
+    /// Recovery step 1: settle the intents the stop left open by `client_id` lookup in the venue
+    /// log, before anything else is done to the venue. Nothing is ever sent again.
+    pub async fn resolve_open_intents(&self) -> IntentResolution {
+        let (reply, answer) = oneshot::channel();
+        if self.commands.send(Command::ResolveIntents(reply)).is_err() {
+            return IntentResolution::default();
+        }
+        answer.await.unwrap_or_default()
+    }
+
     pub async fn snapshot(&self) -> PositionSnapshot {
         let (reply, answer) = oneshot::channel();
         let flat = || PositionSnapshot {
             position: None,
             pending_entry: false,
+            entry_orders: Vec::new(),
             cash_free: Decimal::ZERO,
         };
         if self.commands.send(Command::Snapshot(reply)).is_err() {
             return flat();
         }
         answer.await.unwrap_or_else(|_| flat())
+    }
+
+    /// Kill (`true`) or resume (`false`): while killed the Executor refuses every entry with
+    /// [`RefuseReason::Killed`] before any order request is built. Returns once applied.
+    pub async fn set_killed(&self, killed: bool) {
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::SetKilled(killed, reply))
+            .is_ok()
+        {
+            let _ = answer.await;
+        }
+    }
+
+    /// Record a `flatten_attempt` or `residual` entry of the kill in force (feature 010). `false`
+    /// when the entry could not be written or the task has stopped.
+    pub async fn record_flatten(&self, event: ExecutionEvent) -> bool {
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::RecordFlatten(Box::new(event), reply))
+            .is_err()
+        {
+            return false;
+        }
+        answer.await.unwrap_or(false)
     }
 
     /// `actrader stop`: monitoring ends; a position stays with its stop and target (spec
@@ -307,6 +488,8 @@ pub enum EffectError {
     RulesUnavailable,
     /// The order is not one the venue holds, or the fill does not fit it.
     NotApplicable(String),
+    /// An entry's Decision Record is not on the trail yet, so no intent is written (FR-006).
+    DecisionNotStored,
 }
 
 /// What `place_order` did.
@@ -339,7 +522,9 @@ pub struct Core {
     records_dir: Option<PathBuf>,
     rules: Option<TradingRules>,
     account: PaperAccount,
-    venue: PaperVenue,
+    venue: VenueLog,
+    /// Why the venue log could not be opened, raised as an unsure halt at start.
+    venue_open_error: Option<VenueLogError>,
     position: Option<Position>,
     /// Orders whose outcome could not be recorded: looked up before anything else is done to them.
     unknown: BTreeSet<ClientOrderId>,
@@ -354,10 +539,36 @@ pub struct Core {
     /// Event cycles the monitor asked for; the run loop hands them to the cycle runner.
     triggers: Vec<CycleTrigger>,
     last_event_cycle_at: Option<OffsetDateTime>,
+    /// The close time of the offline candle being replayed (recovery, feature 014).
+    replay_at: Option<OffsetDateTime>,
+    /// The fills the replay in progress has caused.
+    replayed: Vec<ReplayedFill>,
+    /// The client id of the market exit a forced exit placed since recovery last looked (RP-3.5).
+    forced_sale: Option<String>,
     monitored: bool,
     unprotected_reason: Option<String>,
     trail_seq: u64,
     halted: bool,
+    /// The Operator killed the Instance: entries are refused (feature 010).
+    killed: bool,
+    /// The profile of the latest cycle that reached the Executor (feature 011).
+    cycle_strategy: Option<(Uuid, StrategyChoice)>,
+    /// The profile of the latest entry placed; a position opened by it is stamped with it.
+    entry_strategy: Option<StrategyChoice>,
+    /// The profile each position was entered under, kept until the task stops.
+    position_strategies: HashMap<Uuid, StrategyChoice>,
+    /// The placement window of the latest cycle snapshot: what the next entry captures.
+    placement_window: Duration,
+    /// The window each resting entry captured when it was placed (research R6).
+    entry_windows: std::collections::BTreeMap<ClientOrderId, Duration>,
+    /// When the open position must have its protective stop confirmed, from the window its entry
+    /// captured; cleared once the stop stands.
+    protection_deadline: Option<(Uuid, OffsetDateTime)>,
+    /// The Operator Action causing the action being executed, when there is one.
+    control_cause: Option<Uuid>,
+    /// Evaluations of the Operator or kill phases whose approval was used: one approval covers
+    /// one order command (research R3).
+    used_control_approvals: BTreeSet<String>,
     /// The pair stopped trading while a position was open; the Instance is halted for it.
     suspended: bool,
     /// `account_opened` is on the trail. It is written before the first execution entry, not at
@@ -384,6 +595,16 @@ impl Core {
             .ok()
             .and_then(|t| t.path().parent().map(PathBuf::from));
         let account = PaperAccount::new(cfg.pair.quote(), cfg.pair.base(), cfg.allocation);
+        // The simulated venue is durable: its log sits beside the trail and is folded on open.
+        let (venue, venue_open_error) = match &records_dir {
+            Some(dir) => {
+                match VenueLog::open(&dir.join("venue.jsonl"), faults.clone(), clock.now()) {
+                    Ok(venue) => (venue, None),
+                    Err(error) => (VenueLog::in_memory(faults), Some(error)),
+                }
+            }
+            None => (VenueLog::in_memory(faults), None),
+        };
         let event_move = cfg.event_move;
         let cfg_interval_secs =
             i64::try_from(cfg.interval.duration().as_secs()).unwrap_or(i64::MAX);
@@ -398,7 +619,8 @@ impl Core {
             records_dir,
             rules: None,
             account,
-            venue: PaperVenue::new(faults),
+            venue,
+            venue_open_error,
             position: None,
             unknown: BTreeSet::new(),
             interval: time::Duration::seconds(cfg_interval_secs),
@@ -408,11 +630,23 @@ impl Core {
             monitor: MonitorState::new(event_move),
             plans: std::collections::BTreeMap::new(),
             triggers: Vec::new(),
+            replay_at: None,
+            replayed: Vec::new(),
+            forced_sale: None,
             last_event_cycle_at: None,
             monitored: true,
             unprotected_reason: None,
             trail_seq: 0,
             halted: false,
+            killed: false,
+            cycle_strategy: None,
+            entry_strategy: None,
+            position_strategies: HashMap::new(),
+            placement_window: DEFAULT_PLACEMENT_WINDOW,
+            entry_windows: std::collections::BTreeMap::new(),
+            protection_deadline: None,
+            control_cause: None,
+            used_control_approvals: BTreeSet::new(),
             suspended: false,
             account_recorded: false,
             activity: None,
@@ -428,7 +662,7 @@ impl Core {
     }
 
     pub fn venue(&self) -> &PaperVenue {
-        &self.venue
+        self.venue.venue()
     }
 
     pub fn is_halted(&self) -> bool {
@@ -456,6 +690,14 @@ impl Core {
     /// Resumes from the sidecar (rebuilt from the trail when missing) or opens a fresh account.
     /// Nothing is appended here: `account_opened` follows with the first execution entry.
     pub fn start(&mut self) {
+        if let Some(error) = self.venue_open_error.take() {
+            tracing::error!(%error, "the venue log cannot be used; the state is unsure");
+            let cause = match error {
+                VenueLogError::IntegrityFailed { .. } => UnreconciledCause::IntegrityFailed,
+                _ => UnreconciledCause::StateUnreadable,
+            };
+            self.raise_unreconciled(cause);
+        }
         let (loaded, recorded) = match (&self.records_dir, self.trail.lock()) {
             (Some(dir), Ok(trail)) => {
                 let trail_path = trail.path().to_path_buf();
@@ -510,8 +752,26 @@ impl Core {
         }
         self.account = account;
         self.position = position;
+        // An Instance from before the venue log has none yet: its resting orders are seeded as
+        // `accepted` lines marked `migrated: true`, then reconciled like any other (T038).
+        let legacy = self.venue.is_empty();
+        let now = self.now();
         for order in orders {
-            self.venue.restore(order);
+            if legacy {
+                if let Err(error) = self.venue.append_migrated(order.clone(), now) {
+                    tracing::error!(%error, "the venue log cannot be seeded; the state is unsure");
+                    self.venue.restore(order);
+                    self.raise_unreconciled(UnreconciledCause::StateUnreadable);
+                }
+            } else if let Some(held) = self.venue.order_mut(&order.client_id) {
+                // The venue log is the record of what the venue holds: the snapshot can be older
+                // than the log's last line (a crash between the two), so it only supplies what the
+                // log does not carry.
+                held.reservation = order.reservation;
+                held.last_seen_volume = order.last_seen_volume;
+            } else {
+                self.venue.restore(order);
+            }
         }
         self.last_event_cycle_at = file.last_event_cycle_at;
         self.monitored = file.monitored;
@@ -577,7 +837,7 @@ impl Core {
         let stale = self
             .rules
             .as_ref()
-            .is_none_or(|rules| rules.stale(self.clock.now()));
+            .is_none_or(|rules| rules.stale(self.now()));
         if stale {
             self.refresh_rules(adapter).await;
         }
@@ -585,13 +845,247 @@ impl Core {
 
     // -- messages ---------------------------------------------------------------------------
 
+    /// The time this effect happens at: the close of the candle being replayed during recovery
+    /// (the simulated time, FR-011), otherwise the clock.
+    fn now(&self) -> OffsetDateTime {
+        self.replay_at.unwrap_or_else(|| self.clock.now())
+    }
+
+    /// Runs `candles` through the Position Monitor in order, each at its own close time, and
+    /// returns the fills they caused (recovery step 2, research R8).
+    fn replay_offline(&mut self, candles: Vec<Candle>) -> ReplayOutcome {
+        let live_before = |venue: &PaperVenue, purpose: OrderPurpose| -> Vec<String> {
+            venue
+                .open_orders()
+                .filter(|o| o.purpose == purpose)
+                .map(|o| o.client_id.to_string())
+                .collect()
+        };
+        let stops_before = live_before(&self.venue, OrderPurpose::ProtectiveStop);
+        let entries_before = live_before(&self.venue, OrderPurpose::Entry);
+        self.replayed.clear();
+        for candle in candles {
+            self.replay_at = Some(candle.close_time);
+            self.observe(&Observation::Closed { candle });
+        }
+        self.replay_at = None;
+        let fills = std::mem::take(&mut self.replayed);
+        let entries_after = live_before(&self.venue, OrderPurpose::Entry);
+        let cancelled_orphans = entries_before
+            .into_iter()
+            .filter(|id| {
+                !entries_after.contains(id) && !fills.iter().any(|fill| &fill.client_id == id)
+            })
+            .collect();
+        let protection = self
+            .position
+            .as_ref()
+            .filter(|p| p.is_open())
+            .and_then(|_| live_before(&self.venue, OrderPurpose::ProtectiveStop).pop())
+            .map(|client_id| ReplayProtection {
+                action: match (stops_before.contains(&client_id), stops_before.is_empty()) {
+                    (true, _) => ReplayProtectionAction::Confirmed,
+                    (false, true) => ReplayProtectionAction::Placed,
+                    (false, false) => ReplayProtectionAction::Amended,
+                },
+                client_id,
+            });
+        ReplayOutcome {
+            fills,
+            protection,
+            cancelled_orphans,
+            sold: self.forced_sale.take(),
+        }
+    }
+
+    /// The `order_intent` entries of the trail that no `intent_resolved` settles, oldest first.
+    fn open_intents(&self) -> Vec<OpenIntent> {
+        let Some(path) = self.trail.lock().ok().map(|t| t.path().to_path_buf()) else {
+            return Vec::new();
+        };
+        let Ok(file) = std::fs::File::open(path) else {
+            return Vec::new();
+        };
+        let mut open: Vec<OpenIntent> = Vec::new();
+        for line in std::io::BufRead::lines(std::io::BufReader::new(file)).map_while(Result::ok) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if value.get("kind").and_then(|k| k.as_str()) != Some("execution") {
+                continue;
+            }
+            let Some(entry) = value.get("entry") else {
+                continue;
+            };
+            // The envelope's own fields are not the event's.
+            let mut body = entry.clone();
+            if let Some(fields) = body.as_object_mut() {
+                for key in [
+                    "v",
+                    "record_id",
+                    "instance_id",
+                    "written_at",
+                    "position_id",
+                    "cycle_id",
+                    "origin",
+                    "strategy",
+                ] {
+                    fields.remove(key);
+                }
+            }
+            match serde_json::from_value::<ExecutionEvent>(body) {
+                Ok(ExecutionEvent::OrderIntent(intent)) => {
+                    let position = entry
+                        .get("position_id")
+                        .and_then(|p| p.as_str())
+                        .and_then(|p| p.parse().ok());
+                    open.push(OpenIntent {
+                        intent,
+                        position,
+                        cancelled: None,
+                    });
+                }
+                Ok(ExecutionEvent::OrderRequest(request))
+                    if request.operation == OrderOperation::Cancel =>
+                {
+                    // The request follows its intent; it names the order being cancelled.
+                    if let Some(last) = open.last_mut() {
+                        last.cancelled
+                            .get_or_insert_with(|| request.order.client_id.clone());
+                    }
+                }
+                Ok(ExecutionEvent::IntentResolved(resolved)) => {
+                    open.retain(|open| open.intent.intent_id != resolved.intent_id);
+                }
+                _ => {}
+            }
+        }
+        open
+    }
+
+    /// Recovery step 1 (FR-011, data-model.md §4): every open intent is settled by looking its
+    /// client id up in the venue log. Found: the outcome is the venue's, and an order whose
+    /// status the trail never recorded is recorded now. Absent: `not_placed`, never retried and
+    /// never sent. A cancellation's own client id is never on the venue; it is settled by the
+    /// order it was to cancel. Then the position's protection is checked: a stop the venue holds
+    /// is adopted, a missing one is placed once.
+    fn resolve_open_intents(&mut self) -> IntentResolution {
+        let mut resolution = IntentResolution::default();
+        for OpenIntent {
+            intent,
+            position: position_id,
+            cancelled,
+        } in self.open_intents()
+        {
+            let Some(client_id) = ClientOrderId::parse(&intent.client_id) else {
+                resolution.unsettled.push(intent.client_id.clone());
+                continue;
+            };
+            let found = if intent.purpose == crate::audit::execution_entry::IntentPurpose::Cancel {
+                // Its own client id is never on the venue: the order it was to cancel is. A
+                // cancellation with no request stored never reached the venue.
+                cancelled
+                    .as_deref()
+                    .and_then(ClientOrderId::parse)
+                    .and_then(|target| self.venue.lookup(&target).cloned())
+                    .filter(|order| !order.status.is_live())
+            } else {
+                self.venue.lookup(&client_id).cloned()
+            };
+            let outcome = match found.as_ref().map(|order| order.status) {
+                None => IntentOutcome::NotPlaced,
+                Some(OrderStatus::Filled) => IntentOutcome::Filled,
+                Some(OrderStatus::Cancelled) => IntentOutcome::Cancelled,
+                Some(OrderStatus::Rejected) => IntentOutcome::Rejected,
+                Some(_) => IntentOutcome::Placed,
+            };
+            if let Some(order) = &found {
+                // The venue answered and the trail never heard: record what it holds.
+                self.unknown.insert(order.client_id.clone());
+                if self.resolve_unknown(&order.client_id).is_err() {
+                    resolution.unsettled.push(intent.client_id.clone());
+                    break;
+                }
+            }
+            let event = ExecutionEvent::IntentResolved(IntentResolved {
+                intent_id: intent.intent_id,
+                client_id: intent.client_id.clone(),
+                outcome,
+                venue_order: found.as_ref().map(|order| order.order_id.to_string()),
+                resolved_by: ResolvedBy::Recovery,
+                at: self.now(),
+            });
+            if self.append(event, position_id, None, None, 0).is_err() {
+                resolution.unsettled.push(intent.client_id.clone());
+                break;
+            }
+            if matches!(
+                intent.purpose,
+                crate::audit::execution_entry::IntentPurpose::ManualClose
+                    | crate::audit::execution_entry::IntentPurpose::KillFlatten
+            ) {
+                resolution.sales.push(intent.client_id.clone());
+            }
+            resolution
+                .resolved
+                .push(crate::audit::record::ResolvedIntent {
+                    intent_id: intent.intent_id,
+                    client_id: intent.client_id,
+                    outcome,
+                });
+        }
+        // A stop request the process died before making leaves no intent behind: the position's
+        // protection is checked whatever was open.
+        self.settle_protection();
+        resolution.sold = self.forced_sale.take();
+        self.write_sidecar();
+        resolution
+    }
+
+    /// An open position has exactly one stop: one the venue already holds is adopted (never a
+    /// second one beside it), none is placed.
+    fn settle_protection(&mut self) {
+        if !self.position.as_ref().is_some_and(Position::is_open) {
+            return;
+        }
+        let held = |venue: &VenueLog, purpose| {
+            venue
+                .venue()
+                .open_orders()
+                .find(|order| order.purpose == purpose)
+                .map(|order| order.order_id)
+        };
+        let stop = held(&self.venue, OrderPurpose::ProtectiveStop);
+        let target = held(&self.venue, OrderPurpose::ProfitTarget);
+        if let Some(position) = self.position.as_mut() {
+            if stop.is_some() {
+                position.stop_order_id = stop;
+            }
+            if target.is_some() {
+                position.target_order_id = target;
+            }
+        }
+        if stop.is_none() {
+            self.place_protection();
+        }
+    }
+
     async fn command<E: ExchangeAdapter>(&mut self, command: Command, adapter: &E) {
         match command {
-            Command::Execute(action, reply) => {
+            Command::ResolveIntents(reply) => {
+                let _ = reply.send(self.resolve_open_intents());
+            }
+            Command::Execute(action, cause, reply) => {
+                self.control_cause = cause;
                 let report = self.execute(*action, adapter).await;
+                self.control_cause = None;
                 let _ = reply.send(report);
             }
             Command::CycleStarted(bid) => self.monitor.on_cycle_started(bid),
+            Command::CycleStrategy(cycle_id, choice) => {
+                self.cycle_strategy = Some((cycle_id, choice));
+            }
+            Command::CyclePlacementWindow(window) => self.placement_window = window,
             Command::CycleEnded(bid) => {
                 self.last_bid.get_or_insert(bid);
                 let open = self.position.as_ref().is_some_and(|p| p.is_open());
@@ -604,14 +1098,27 @@ impl Core {
             Command::Snapshot(reply) => {
                 let _ = reply.send(self.snapshot());
             }
+            Command::ReplayOffline(candles, reply) => {
+                let fills = self.replay_offline(candles);
+                let _ = reply.send(fills);
+            }
             Command::StopMonitoring(reply) => {
                 self.stop_monitoring();
                 let _ = reply.send(());
+            }
+            Command::SetKilled(killed, reply) => {
+                self.killed = killed;
+                let _ = reply.send(());
+            }
+            Command::RecordFlatten(event, reply) => {
+                let written = self.append(*event, None, None, None, 0).is_ok();
+                let _ = reply.send(written);
             }
         }
     }
 
     fn on_tick(&mut self, tick: MarketTick) {
+        self.enforce_placement_window();
         let observation = match tick {
             MarketTick::Book(book) => {
                 self.last_bid = Some(book.bid);
@@ -652,8 +1159,9 @@ impl Core {
         let context = MonitorContext {
             rules: &rules,
             costs,
-            now: self.clock.now(),
+            now: self.now(),
             position: position.as_ref(),
+            halted: self.loss_halt_active(),
         };
         let effects = match observation {
             Observation::Closed { candle } => {
@@ -672,7 +1180,11 @@ impl Core {
                     self.venue.set_last_seen_volume(&client_id, Some(cursor));
                 }
                 MonitorEffect::CloseEntryWindow { client_id } => {
-                    self.close_entry_window(&client_id);
+                    self.close_entry_window(&client_id, "entry window closed");
+                }
+                MonitorEffect::CancelEntryForHalt { client_id } => {
+                    tracing::warn!(%client_id, "a loss halt is in force; cancelling the entry remainder");
+                    self.close_entry_window(&client_id, "loss halt");
                 }
                 MonitorEffect::CorrectProtection { found } => {
                     self.replace_protection(Some(found));
@@ -704,7 +1216,7 @@ impl Core {
             self.monitor.cycle_running = false;
             return;
         }
-        let at = self.clock.now();
+        let at = self.now();
         self.last_event_cycle_at = Some(at);
         self.write_sidecar();
         self.triggers
@@ -746,11 +1258,16 @@ impl Core {
             return;
         };
         for effect in effects {
-            let Effect::TimeExit { order, fill } = effect else {
+            let Effect::TimeExit {
+                order,
+                fill,
+                intent,
+            } = effect
+            else {
                 continue;
             };
             let client_id = order.client_id.clone();
-            match self.place_order(*order, true) {
+            match self.place_order(*order, intent, true) {
                 Ok(PlaceResult::Placed) => {}
                 Ok(PlaceResult::Rejected(_) | PlaceResult::Duplicate(_)) => {
                     // The next attempt gets a fresh client id.
@@ -782,8 +1299,9 @@ impl Core {
             let context = MonitorContext {
                 rules: &rules,
                 costs,
-                now: self.clock.now(),
+                now: self.now(),
                 position: position.as_ref(),
+                halted: self.loss_halt_active(),
             };
             let effects = on_supervise(&mut self.monitor, &self.venue, position.as_ref(), &context);
             for effect in effects {
@@ -796,6 +1314,7 @@ impl Core {
                 }
             }
         }
+        self.enforce_placement_window();
         self.write_sidecar();
     }
 
@@ -831,11 +1350,46 @@ impl Core {
         PositionSnapshot {
             position,
             pending_entry: self.venue.open_orders().any(|o| o.side == Side::Buy),
+            entry_orders: self
+                .venue
+                .open_orders()
+                .filter(|o| o.purpose == OrderPurpose::Entry)
+                .map(|o| o.order_id)
+                .collect(),
             cash_free: self.account.cash_free,
         }
     }
 
     // -- recording --------------------------------------------------------------------------
+
+    /// The profile an order or trade entry carries: the one its position was entered under, else
+    /// the one of its own cycle, else the one of the latest entry; `trend_following@1` when none
+    /// was told (FR-026).
+    fn strategy_of(&mut self, entry: &ExecutionEntry) -> StrategyChoice {
+        let own = entry.cycle_id.and_then(|cycle| {
+            self.cycle_strategy
+                .filter(|(id, _)| *id == cycle)
+                .map(|(_, choice)| choice)
+        });
+        let placing = matches!(
+            &entry.event,
+            ExecutionEvent::OrderRequest(OrderRequest {
+                operation: OrderOperation::Place,
+                ..
+            })
+        );
+        if placing && own.is_some() {
+            self.entry_strategy = own;
+        }
+        let known = entry
+            .position_id
+            .and_then(|id| self.position_strategies.get(&id).copied());
+        let choice = known.or(own).or(self.entry_strategy).unwrap_or_default();
+        if let Some(id) = entry.position_id {
+            self.position_strategies.entry(id).or_insert(choice);
+        }
+        choice
+    }
 
     fn next_id(&self) -> InstanceId {
         self.ids.next_id()
@@ -858,11 +1412,19 @@ impl Core {
         if !self.account_recorded && !opens_account {
             self.record_account_opened(retries)?;
         }
-        let mut entry =
-            ExecutionEntry::new(self.next_id(), self.instance_id, self.clock.now(), event);
+        let mut entry = ExecutionEntry::new(self.next_id(), self.instance_id, self.now(), event);
         entry.position_id = position_id;
         entry.cycle_id = cycle_id;
         entry.origin = origin;
+        if matches!(
+            &entry.event,
+            ExecutionEvent::OrderRequest(OrderRequest {
+                operation: OrderOperation::Place,
+                ..
+            }) | ExecutionEvent::PositionClosed(_)
+        ) {
+            entry.strategy = Some(self.strategy_of(&entry));
+        }
         let mut attempts_left = retries;
         loop {
             let result = match self.trail.lock() {
@@ -1005,7 +1567,7 @@ impl Core {
             client_id: order.client_id.to_string(),
             status: convert(&order.status)?,
             reason: Some("resolved by lookup after an unrecorded outcome".to_owned()),
-            at: self.clock.now(),
+            at: self.now(),
         });
         self.append(
             event,
@@ -1018,11 +1580,145 @@ impl Core {
         Ok(())
     }
 
-    /// Records, places, and records the outcome of one order. `protection` marks the protection
-    /// path, where a failed append is retried before the halt (spec FR-014).
+    /// A scripted crash lands here when `FaultPlan::crash_at` names this boundary and purpose: the
+    /// task dies as the process would, leaving the trail and the venue log as that boundary
+    /// defines them (research R6, FR-026). The payload is an [`InjectedCrash`].
+    fn crash_point(&mut self, boundary: Boundary, purpose: OrderPurpose) {
+        if self.venue.faults_mut().take_crash(boundary, purpose) {
+            std::panic::resume_unwind(Box::new(InjectedCrash { boundary, purpose }));
+        }
+    }
+
+    /// The state cannot be trusted: entries are held until the Operator re-runs reconciliation
+    /// (data-model.md §13). Existing protection stays in force.
+    fn raise_unreconciled(&mut self, cause: UnreconciledCause) {
+        let rule = HaltRule::Unreconciled { cause };
+        let now = self.now();
+        self.sync_risk(|risk| {
+            if !risk.active_halts.iter().any(|halt| halt.rule == rule) {
+                risk.active_halts.push(Halt {
+                    rule,
+                    measured: String::new(),
+                    limit: String::new(),
+                    since: now,
+                    resume: ResumeCondition::Operator,
+                });
+            }
+        });
+    }
+
+    /// A venue log write that failed: the venue never answered, nothing was applied, and the
+    /// state is unsure (FR-009, data-model.md §13 `store_unwritable`).
+    fn venue_log_failed(&mut self, error: &VenueLogError) -> EffectError {
+        tracing::error!(%error, "the venue log cannot be written; halting");
+        self.halted = true;
+        self.raise_unreconciled(UnreconciledCause::StoreUnwritable);
+        (self.halt)(&format!(
+            "the simulated venue's record could not be written: {error}. No order was sent and \
+             nothing was changed. No automatic resume: stop this Instance, fix the cause, and \
+             start a new Instance."
+        ));
+        EffectError::Halted
+    }
+
+    /// The `InstanceId` a stored record id is written under; a record whose id is not a v7 UUID
+    /// (never one this program issued) is stood in for by a fresh one.
+    fn instance_id_of(&self, id: Uuid) -> InstanceId {
+        id.to_string().parse().unwrap_or_else(|_| self.next_id())
+    }
+
+    /// Whether the Decision Record an entry follows from is on the trail (FR-006).
+    fn decision_stored(&self, origin: &Origin) -> bool {
+        let Origin::Decision { record_seq, .. } = origin else {
+            return true;
+        };
+        self.trail
+            .lock()
+            .is_ok_and(|trail| trail.head().count >= *record_seq)
+    }
+
+    /// Appends and fsyncs the `order_intent` that must precede every venue request. When it
+    /// cannot be written nothing is sent and the Instance is unsure (`store_unwritable`).
+    #[allow(clippy::too_many_arguments)]
+    fn record_intent(
+        &mut self,
+        spec: &IntentSpec,
+        client_id: &ClientOrderId,
+        order: &Order,
+        position_id: Option<Uuid>,
+        retries: u32,
+    ) -> Result<InstanceId, EffectError> {
+        let intent_id = self.next_id();
+        let event = ExecutionEvent::OrderIntent(OrderIntent {
+            intent_id,
+            client_id: client_id.to_string(),
+            purpose: convert(&spec.purpose)?,
+            side: convert::<_, OrderSide>(&order.side)?,
+            quantity: order.remaining(),
+            price: order.limit_price.or(order.stop_price),
+            cause_record_id: self.instance_id_of(spec.cause_record),
+            cause_seq: spec.cause_seq,
+            at: self.now(),
+        });
+        let appended = self.append(
+            event,
+            position_id,
+            Self::origin_cycle(&order.origin),
+            Some(Self::record_origin(&order.origin)),
+            retries,
+        );
+        if let Err(error) = appended {
+            self.raise_unreconciled(UnreconciledCause::StoreUnwritable);
+            return Err(error);
+        }
+        Ok(intent_id)
+    }
+
+    /// Appends the `intent_resolved` that settles an intent after the venue answered.
+    fn resolve_intent(
+        &mut self,
+        intent_id: InstanceId,
+        client_id: &ClientOrderId,
+        outcome: IntentOutcome,
+        order: &Order,
+        retries: u32,
+    ) -> Result<(), EffectError> {
+        let event = ExecutionEvent::IntentResolved(IntentResolved {
+            intent_id,
+            client_id: client_id.to_string(),
+            outcome,
+            venue_order: Some(order.order_id.to_string()),
+            resolved_by: ResolvedBy::Executor,
+            at: self.now(),
+        });
+        self.append(
+            event,
+            self.position.as_ref().map(|p| p.position_id),
+            Self::origin_cycle(&order.origin),
+            Some(Self::record_origin(&order.origin)),
+            retries,
+        )
+    }
+
+    /// How many exit orders the position has had, rejected ones included: the next one's
+    /// `exit_seq`. Counted on the venue, which a restart rebuilds from its log, so the same
+    /// operation derives the same client id again (data-model.md §5).
+    fn exit_sequence(&self) -> u32 {
+        let exits = self
+            .venue
+            .orders()
+            .filter(|order| matches!(order.purpose, OrderPurpose::Exit | OrderPurpose::ForcedExit))
+            .count();
+        u32::try_from(exits).unwrap_or(u32::MAX)
+    }
+
+    /// Records the intent, places the order, and records the outcome: intent → venue (venue-log
+    /// write) → outcome (research R6), the only way an order reaches the venue. `protection` marks
+    /// the protection path, where a failed append is retried before the halt (spec FR-014).
     pub fn place_order(
         &mut self,
         order: Order,
+        intent: IntentSpec,
         protection: bool,
     ) -> Result<PlaceResult, EffectError> {
         let rules = self.rules.clone().ok_or(EffectError::RulesUnavailable)?;
@@ -1034,7 +1730,20 @@ impl Core {
         let origin = Self::record_origin(&order.origin);
         let cycle = Self::origin_cycle(&order.origin);
         let position_id = self.position.as_ref().map(|p| p.position_id);
+        let purpose = order.purpose;
+        self.crash_point(Boundary::BeforeIntent, purpose);
         self.resolve_unknown(&order.client_id)?;
+        if purpose == OrderPurpose::Entry
+            && self.venue.faults_mut().checks_decisions()
+            && !self.decision_stored(&order.origin)
+        {
+            return Err(EffectError::DecisionNotStored);
+        }
+
+        // B1: the intent is durable before anything reaches the venue.
+        let intent_id =
+            self.record_intent(&intent, &order.client_id, &order, position_id, retries)?;
+        self.crash_point(Boundary::AfterIntent, purpose);
 
         let request = ExecutionEvent::OrderRequest(OrderRequest {
             order: order_record(&order)?,
@@ -1047,23 +1756,52 @@ impl Core {
         if reserved && let Err(error) = self.account.reserve(&order) {
             // Never reached for a checked entry; recorded as a rejection so the trail explains it.
             let _ = self.record_update(&order, OrderStatus::Rejected, Some(error.to_string()));
+            let _ = self.resolve_intent(
+                intent_id,
+                &order.client_id,
+                IntentOutcome::Rejected,
+                &order,
+                0,
+            );
             return Ok(PlaceResult::Rejected(RuleViolation::Fault(
                 error.to_string(),
             )));
         }
-        let now = self.clock.now();
-        let outcome = self.venue.place(order.clone(), &rules, now);
-        let (status, reason, result) = match &outcome {
-            PlaceOutcome::Accepted => (OrderStatus::Open, None, PlaceResult::Placed),
-            PlaceOutcome::Duplicate(existing) => (
-                *existing,
+        let now = self.now();
+        // B2: the venue-log line is on disk before the venue answers.
+        let outcome = match self.venue.place(order.clone(), &rules, now) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if reserved {
+                    self.account.release(&mut order);
+                }
+                return Err(self.venue_log_failed(&error));
+            }
+        };
+        self.crash_point(Boundary::AfterVenue, purpose);
+        let (status, reason, result, resolved) = match &outcome {
+            PlaceOutcome::Accepted => (
+                OrderStatus::Open,
+                None,
+                PlaceResult::Placed,
+                IntentOutcome::Placed,
+            ),
+            PlaceOutcome::Existing(existing) => (
+                existing.status,
                 Some("duplicate client id; nothing changed".to_owned()),
-                PlaceResult::Duplicate(*existing),
+                PlaceResult::Duplicate(existing.status),
+                match existing.status {
+                    OrderStatus::Filled => IntentOutcome::Filled,
+                    OrderStatus::Cancelled => IntentOutcome::Cancelled,
+                    OrderStatus::Rejected => IntentOutcome::Rejected,
+                    _ => IntentOutcome::Placed,
+                },
             ),
             PlaceOutcome::Rejected(violation) => (
                 OrderStatus::Rejected,
                 Some(violation.describe()),
                 PlaceResult::Rejected(violation.clone()),
+                IntentOutcome::Rejected,
             ),
         };
         if reserved && !matches!(outcome, PlaceOutcome::Accepted) {
@@ -1078,7 +1816,19 @@ impl Core {
         {
             stored.reservation = order.reservation;
         }
+        // The entry keeps the window of the snapshot it was decided under (research R6).
+        if order.purpose == OrderPurpose::Entry && matches!(outcome, PlaceOutcome::Accepted) {
+            self.entry_windows
+                .insert(order.client_id.clone(), self.placement_window);
+        }
+        if let Err(error) =
+            self.resolve_intent(intent_id, &order.client_id, resolved, &order, retries)
+        {
+            self.unknown.insert(order.client_id.clone());
+            return Err(error);
+        }
         self.write_sidecar();
+        self.crash_point(Boundary::AfterOutcome, purpose);
         Ok(result)
     }
 
@@ -1092,7 +1842,7 @@ impl Core {
             client_id: order.client_id.to_string(),
             status: convert(&status)?,
             reason,
-            at: self.clock.now(),
+            at: self.now(),
         });
         self.append(
             event,
@@ -1103,7 +1853,8 @@ impl Core {
         )
     }
 
-    /// Records, cancels, and records the outcome; releases an entry's reservation.
+    /// Records the intent, cancels, and records the outcome; releases an entry's reservation.
+    /// The intent's client id is the cancellation's own, derived from the order's (data-model.md §5).
     pub fn cancel_order(
         &mut self,
         client_id: &ClientOrderId,
@@ -1122,6 +1873,19 @@ impl Core {
         if !order.status.is_live() {
             return Ok(CancelOutcome::AlreadyTerminal(order.status));
         }
+        let purpose = order.purpose;
+        self.crash_point(Boundary::BeforeIntent, purpose);
+        let position_id = self.position.as_ref().map(|p| p.position_id);
+        let spec = IntentSpec::new(
+            IntentPurpose::Cancel,
+            client_id.to_string(),
+            0,
+            order.order_id,
+        );
+        let cancel_id = spec.client_id(&self.instance_id.to_string());
+        let intent_id = self.record_intent(&spec, &cancel_id, &order, position_id, retries)?;
+        self.crash_point(Boundary::AfterIntent, purpose);
+
         let mut request_order = order.clone();
         request_order.status = OrderStatus::PendingSubmission;
         let request = ExecutionEvent::OrderRequest(OrderRequest {
@@ -1130,12 +1894,16 @@ impl Core {
         });
         self.append(
             request,
-            self.position.as_ref().map(|p| p.position_id),
+            position_id,
             Self::origin_cycle(&order.origin),
             Some(Self::record_origin(&order.origin)),
             retries,
         )?;
-        let outcome = self.venue.cancel(client_id, self.clock.now());
+        let outcome = match self.venue.cancel(client_id, reason, self.now()) {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(self.venue_log_failed(&error)),
+        };
+        self.crash_point(Boundary::AfterVenue, purpose);
         if let Err(error) =
             self.record_update(&order, OrderStatus::Cancelled, Some(reason.to_owned()))
         {
@@ -1152,7 +1920,15 @@ impl Core {
                 self.account.uncommit(order.remaining());
             }
         }
+        self.resolve_intent(
+            intent_id,
+            &cancel_id,
+            IntentOutcome::Cancelled,
+            &order,
+            retries,
+        )?;
         self.write_sidecar();
+        self.crash_point(Boundary::AfterOutcome, purpose);
         Ok(outcome)
     }
 
@@ -1190,9 +1966,17 @@ impl Core {
             Liquidity::Taker => rates.taker,
         };
         let fee = draft.quantity * draft.price * rate;
-        let now = self.clock.now();
+        let now = self.now();
         let fill_id = *self.next_id().as_uuid();
         let fill = Fill::from_draft(fill_id, &order, draft, fee, &self.account.quote_asset, now);
+        if self.replay_at.is_some() {
+            self.replayed.push(ReplayedFill {
+                client_id: client_id.to_string(),
+                close_time: now,
+                quantity: draft.quantity,
+                price: draft.price,
+            });
+        }
 
         let position_id = self
             .position
@@ -1211,11 +1995,14 @@ impl Core {
         )?;
 
         let before = order.status;
-        let after = self
+        let after = match self
             .venue
-            .apply_fill(client_id, fill.quantity, now)
-            .map_err(|e| EffectError::NotApplicable(e.to_string()))?
-            .status;
+            .apply_fill(client_id, fill.quantity, fill.price, fill.fee, now)
+        {
+            Ok(order) => order.status,
+            Err(error @ VenueLogError::Io(_)) => return Err(self.venue_log_failed(&error)),
+            Err(error) => return Err(EffectError::NotApplicable(error.to_string())),
+        };
         let account_result = match order.side {
             Side::Buy => {
                 let mut stored = self
@@ -1298,6 +2085,12 @@ impl Core {
         }
     }
 
+    /// A policy halt (daily loss or drawdown) is in force; the audit-path halt is not one, since
+    /// it cannot record what it would do (feature 010, FR-020).
+    fn loss_halt_active(&self) -> bool {
+        self.risk.lock().is_ok_and(|risk| risk.is_halted())
+    }
+
     fn halts_active(&self) -> bool {
         self.halted || self.risk.lock().is_ok_and(|risk| risk.is_halted())
     }
@@ -1318,8 +2111,11 @@ impl Core {
             rules,
             costs,
             interval: self.interval,
-            now: self.clock.now(),
+            now: self.now(),
             ids: self.fresh_ids(),
+            killed: self.killed,
+            sequence: self.exit_sequence(),
+            cause: self.control_cause,
         };
         decide(action, &context)
     }
@@ -1340,6 +2136,15 @@ impl Core {
         if self.rules.is_none() {
             return ExecutionReport::Failed("the trading rules are not known".to_owned());
         }
+        // An Operator or kill approval covers one order command: a second use is not bound.
+        let control_evaluation = Self::control_evaluation(&action);
+        if let Some(evaluation) = &control_evaluation
+            && self.used_control_approvals.contains(evaluation)
+        {
+            let rejection = Rejection::Refused(RefuseReason::NotBound);
+            self.record_rejection(&action, &rejection);
+            return ExecutionReport::Refused(RefuseReason::NotBound);
+        }
         let mut outcome = self.decide_now(&action);
         if matches!(
             outcome,
@@ -1352,7 +2157,12 @@ impl Core {
             outcome = self.decide_now(&action);
         }
         match outcome {
-            Ok(effects) => self.apply_effects(effects),
+            Ok(effects) => {
+                if let Some(evaluation) = control_evaluation {
+                    self.used_control_approvals.insert(evaluation);
+                }
+                self.apply_effects(effects)
+            }
             Err(Rejection::Unsupported) => {
                 tracing::debug!(?action, "no execution rule for this action yet");
                 ExecutionReport::Unsupported
@@ -1378,6 +2188,15 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// The evaluation id of an approved action of the Operator or kill-switch phases.
+    fn control_evaluation(action: &ExecutableAction) -> Option<String> {
+        let ExecutableAction::Approved { approval, .. } = action else {
+            return None;
+        };
+        matches!(approval.phase(), Phase::OperatorAction | Phase::KillSwitch)
+            .then(|| approval.evaluation_id().to_owned())
     }
 
     /// Appends the `action_refused` or `action_discarded` entry of an action that changed nothing.
@@ -1417,9 +2236,10 @@ impl Core {
                     order,
                     immediate_fill,
                     plan,
+                    intent,
                 } => {
                     let client_id = order.client_id.clone();
-                    match self.place_order(*order, false) {
+                    match self.place_order(*order, intent, false) {
                         Ok(PlaceResult::Placed) => {}
                         Ok(PlaceResult::Duplicate(status)) => {
                             return ExecutionReport::Duplicate(status);
@@ -1450,7 +2270,28 @@ impl Core {
                     order,
                     fill,
                     decision_ref,
-                } => report = self.agent_exit(*order, &fill, decision_ref),
+                    intent,
+                }
+                | Effect::ManualExit {
+                    order,
+                    fill,
+                    decision_ref,
+                    intent,
+                }
+                | Effect::KillSell {
+                    order,
+                    fill,
+                    decision_ref,
+                    intent,
+                } => report = self.agent_exit(*order, intent, &fill, decision_ref),
+                Effect::CancelEntryRemainder { decision_ref } => {
+                    report = self.cancel_entries(decision_ref);
+                }
+                Effect::ReplaceProtection {
+                    stop_price,
+                    target_price,
+                    decision_ref,
+                } => report = self.restore_protection(stop_price, target_price, decision_ref),
                 Effect::PlaceProtection { .. }
                 | Effect::ForcedExit { .. }
                 | Effect::TimeExit { .. } => {
@@ -1459,6 +2300,61 @@ impl Core {
             }
         }
         report
+    }
+
+    /// Cancels every resting entry order. A part that already filled stays held, with the stop and
+    /// target sized to it (feature 010, FR-024).
+    fn cancel_entries(&mut self, decision_ref: RecordRef) -> ExecutionReport {
+        let entries: Vec<ClientOrderId> = self
+            .venue
+            .open_orders()
+            .filter(|order| order.purpose == OrderPurpose::Entry)
+            .map(|order| order.client_id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for client_id in entries {
+            match self.cancel_order(&client_id, "entry cancelled", false) {
+                Ok(_) => cancelled.push(client_id.to_string()),
+                Err(error) => return ExecutionReport::Failed(format!("{error:?}")),
+            }
+        }
+        if let Some(position) = self.position.as_mut() {
+            position.add_decision_ref(decision_ref);
+        }
+        self.write_sidecar();
+        ExecutionReport::EntryCancelled {
+            client_ids: cancelled,
+        }
+    }
+
+    /// Puts the stop and target back in force at the prices they had, for what is still held.
+    fn restore_protection(
+        &mut self,
+        stop_price: Decimal,
+        target_price: Option<Decimal>,
+        decision_ref: RecordRef,
+    ) -> ExecutionReport {
+        let Some(position) = self.position.as_mut().filter(|p| p.is_open()) else {
+            return ExecutionReport::Failed("no open position".to_owned());
+        };
+        position.stop_price = stop_price;
+        position.target_price = target_price;
+        position.add_decision_ref(decision_ref);
+        self.replace_protection(None);
+        if let Some(position) = self.position.clone().filter(Position::is_open)
+            && let Some(stop_order) = position.stop_order_id
+        {
+            let restored = ExecutionEvent::ProtectionRestored(ProtectionRestored {
+                stop_order,
+                target_order: position.target_order_id,
+                quantity: position.quantity,
+            });
+            if self.append(restored, None, None, None, 0).is_err() {
+                return ExecutionReport::Failed("protection_restored not recorded".to_owned());
+            }
+        }
+        self.write_sidecar();
+        ExecutionReport::ProtectionRestored
     }
 
     /// An approved tighter stop: the position records it, then the resting stop and target are
@@ -1480,11 +2376,12 @@ impl Core {
     fn agent_exit(
         &mut self,
         order: Order,
+        intent: IntentSpec,
         fill: &FillDraft,
         decision_ref: RecordRef,
     ) -> ExecutionReport {
         let client_id = order.client_id.clone();
-        match self.place_order(order, true) {
+        match self.place_order(order, intent, true) {
             Ok(PlaceResult::Placed) => {}
             Ok(PlaceResult::Duplicate(status)) => return ExecutionReport::Duplicate(status),
             Ok(PlaceResult::Rejected(violation)) => {
@@ -1529,6 +2426,7 @@ impl Core {
                 decision_ref: Some(plan.decision_ref.clone()),
             })
         };
+        let opens = opening.is_some();
         let fill = self.apply_fill(client_id, draft, opening)?;
         if protected {
             self.record_position_changed(PositionChangeWhy::EntryFill);
@@ -1536,7 +2434,53 @@ impl Core {
         } else {
             self.place_protection();
         }
+        if opens {
+            self.arm_protection_deadline(client_id);
+        }
         Ok(fill)
+    }
+
+    /// The window a first entry fill starts: the one its entry captured when it was placed, never
+    /// the current snapshot's. A stop confirmed in the same step leaves no deadline (research R6).
+    fn arm_protection_deadline(&mut self, client_id: &ClientOrderId) {
+        let window = self
+            .entry_windows
+            .remove(client_id)
+            .unwrap_or(self.placement_window);
+        self.protection_deadline = self
+            .position
+            .as_ref()
+            .filter(|p| p.is_open() && p.stop_order_id.is_none())
+            .and_then(|p| {
+                let window = time::Duration::try_from(window).ok()?;
+                Some((p.position_id, self.now() + window))
+            });
+    }
+
+    #[cfg(test)]
+    fn command_placement_window(&mut self, window: Duration) {
+        self.placement_window = window;
+    }
+
+    /// An open position whose protective stop is still not confirmed when its window ends is
+    /// sold at market and the Instance halts, as when the stop is rejected twice (FR-017,
+    /// Constitution II). Skipped when halted: the forced exit needs its record first (FR-014).
+    fn enforce_placement_window(&mut self) {
+        let Some((position_id, deadline)) = self.protection_deadline else {
+            return;
+        };
+        let unconfirmed = self.position.as_ref().is_some_and(|p| {
+            p.is_open() && p.position_id == position_id && p.stop_order_id.is_none()
+        });
+        if !unconfirmed {
+            self.protection_deadline = None;
+            return;
+        }
+        if self.halted || self.now() < deadline {
+            return;
+        }
+        self.protection_deadline = None;
+        self.forced_exit("the protective stop was not confirmed within the placement window");
     }
 
     /// Decides a system rule against the state as it is now.
@@ -1563,8 +2507,11 @@ impl Core {
             rules,
             costs,
             interval: self.interval,
-            now: self.clock.now(),
+            now: self.now(),
             ids: self.fresh_ids(),
+            killed: self.killed,
+            sequence: self.exit_sequence(),
+            cause: None,
         };
         decide(&rule, &context)
     }
@@ -1585,11 +2532,17 @@ impl Core {
                 return;
             };
             for effect in effects {
-                let Effect::PlaceProtection { stop, target } = effect else {
+                let Effect::PlaceProtection {
+                    stop,
+                    target,
+                    stop_intent,
+                    target_intent,
+                } = effect
+                else {
                     continue;
                 };
                 let stop_id = stop.order_id;
-                match self.place_order(*stop, true) {
+                match self.place_order(*stop, stop_intent, true) {
                     Ok(PlaceResult::Placed) => {
                         if let Some(position) = self.position.as_mut() {
                             position.stop_order_id = Some(stop_id);
@@ -1611,10 +2564,10 @@ impl Core {
                         return;
                     }
                 }
-                if let Some(target) = target {
+                if let (Some(target), Some(target_intent)) = (target, target_intent) {
                     let target_id = target.order_id;
                     let target_client_id = target.client_id.clone();
-                    match self.place_order(*target, true) {
+                    match self.place_order(*target, target_intent, true) {
                         Ok(PlaceResult::Placed) => {
                             if let Some(position) = self.position.as_mut() {
                                 position.target_order_id = Some(target_id);
@@ -1718,22 +2671,22 @@ impl Core {
     }
 
     /// The entry window ended: fills in the closing candle are already applied, so what is left of
-    /// the order is cancelled and its cash released; the position keeps what filled (FR-015).
-    fn close_entry_window(&mut self, client_id: &ClientOrderId) {
+    /// the order is cancelled and its cash released; the position keeps what filled (FR-015). A
+    /// loss halt ends it the same way, with `reason` saying so (feature 010, FR-020).
+    fn close_entry_window(&mut self, client_id: &ClientOrderId, reason: &str) {
         let Some(order) = self.venue.lookup(client_id).cloned() else {
             return;
         };
         if !order.status.is_live() {
             self.plans.remove(client_id);
+            self.entry_windows.remove(client_id);
             return;
         }
-        if self
-            .cancel_order(client_id, "entry window closed", false)
-            .is_err()
-        {
+        if self.cancel_order(client_id, reason, false).is_err() {
             return;
         }
         let plan = self.plans.remove(client_id);
+        self.entry_windows.remove(client_id);
         let held = self
             .position
             .clone()
@@ -1803,14 +2756,23 @@ impl Core {
         };
         if let Ok(effects) = self.decide_system(rule, &position) {
             for effect in effects {
-                let Effect::ForcedExit { order, fill } = effect else {
+                let Effect::ForcedExit {
+                    order,
+                    fill,
+                    intent,
+                } = effect
+                else {
                     continue;
                 };
                 let client_id = order.client_id.clone();
-                if !matches!(self.place_order(*order, true), Ok(PlaceResult::Placed)) {
+                if !matches!(
+                    self.place_order(*order, intent, true),
+                    Ok(PlaceResult::Placed)
+                ) {
                     tracing::error!("the forced exit was not placed");
                     break;
                 }
+                self.forced_sale = Some(client_id.to_string());
                 if self.apply_fill(&client_id, &fill, None).is_ok() {
                     self.settle_after_exit(ExitType::Forced);
                 }
@@ -1853,7 +2815,7 @@ impl Core {
         {
             tracing::error!(%error, "the remainder could not move to dust");
         }
-        let now = self.clock.now();
+        let now = self.now();
         let Some(closed) = self.position.as_mut() else {
             return;
         };
@@ -1957,11 +2919,20 @@ fn position_record(position: &Position) -> Result<PositionRecord, EffectError> {
 
 #[cfg(test)]
 mod tests {
+    /// The intent a test order is placed under: its own purpose, caused by its own id.
+    fn spec(order: &Order) -> IntentSpec {
+        IntentSpec::new(
+            IntentPurpose::from(order.purpose),
+            order.client_id.to_string(),
+            0,
+            order.order_id,
+        )
+    }
+
     use super::*;
     use crate::clock::ManualClock;
     use crate::exchange::fake::FakeExchange;
     use crate::exchange::types::{FeeSchedule, FeeSource};
-    use crate::execution::client_id::CycleKey;
     use crate::execution::order::{FillTrigger, NewOrder, OrderKind, OrderPurpose};
     use crate::ids::SequenceIdGenerator;
     use crate::policy::input::OrderMethod;
@@ -2050,7 +3021,7 @@ mod tests {
             core
         }
 
-        fn events(&self) -> Vec<String> {
+        fn all_events(&self) -> Vec<String> {
             let text = std::fs::read_to_string(self.records.join("trail.jsonl")).unwrap();
             text.lines()
                 .filter(|line| line.contains("\"kind\":\"execution\""))
@@ -2069,6 +3040,14 @@ mod tests {
                 })
                 .collect()
         }
+
+        /// The events of the order flow before feature 014: the intent pair is left out.
+        fn events(&self) -> Vec<String> {
+            self.all_events()
+                .into_iter()
+                .filter(|name| name != "order_intent" && name != "intent_resolved")
+                .collect()
+        }
     }
 
     fn entry_order(
@@ -2078,13 +3057,7 @@ mod tests {
         quantity: &str,
         reservation: &str,
     ) -> Order {
-        let client_id = ClientOrderId::derive(
-            "test",
-            CycleKey::Cycle(Uuid::from_u128(1)),
-            "digest",
-            OrderPurpose::Entry,
-            seed,
-        );
+        let client_id = ClientOrderId::derive("test", "digest", OrderPurpose::Entry, seed);
         let _ = core;
         Order::new(
             NewOrder {
@@ -2100,7 +3073,8 @@ mod tests {
                 quantity: dec(quantity),
                 origin: Origin::Decision {
                     cycle_id: Uuid::from_u128(1),
-                    record_seq: 3,
+                    // Seq 0: no Decision Record is needed on the trail for the flow tests.
+                    record_seq: 0,
                     record_hash: None,
                     evaluation_id: None,
                 },
@@ -2157,7 +3131,9 @@ mod tests {
         let mut first = rig.core();
         first.start();
         let order = entry_order(&first, 0, "100", "1", "101");
-        first.place_order(order, false).unwrap();
+        first
+            .place_order(order.clone(), spec(&order), false)
+            .unwrap();
         let reserved = first.account().cash_reserved;
         drop(first);
 
@@ -2179,7 +3155,10 @@ mod tests {
         let mut core = rig.core();
         core.start();
         let order = entry_order(&core, 0, "100", "1", "101");
-        assert_eq!(core.place_order(order, false), Ok(PlaceResult::Placed));
+        assert_eq!(
+            core.place_order(order.clone(), spec(&order), false),
+            Ok(PlaceResult::Placed)
+        );
         assert_eq!(
             rig.events(),
             vec!["account_opened", "order_request", "order_update"]
@@ -2195,9 +3174,12 @@ mod tests {
         let mut core = rig.core();
         core.start();
         let order = entry_order(&core, 0, "100", "1", "101");
-        core.place_order(order.clone(), false).unwrap();
+        core.place_order(order.clone(), spec(&order), false)
+            .unwrap();
         let cash = core.account().clone();
-        let again = core.place_order(order, false).unwrap();
+        let again = core
+            .place_order(order.clone(), spec(&order), false)
+            .unwrap();
         assert_eq!(again, PlaceResult::Duplicate(OrderStatus::Open));
         assert_eq!(core.account(), &cash);
         assert_eq!(core.venue().open_orders().count(), 1);
@@ -2209,7 +3191,9 @@ mod tests {
         let mut core = rig.core();
         core.start();
         let order = entry_order(&core, 0, "100.005", "1", "101");
-        let result = core.place_order(order, false).unwrap();
+        let result = core
+            .place_order(order.clone(), spec(&order), false)
+            .unwrap();
         assert!(matches!(
             result,
             PlaceResult::Rejected(RuleViolation::PriceIncrement)
@@ -2225,7 +3209,10 @@ mod tests {
         core.start();
         rig.failing.store(true, Ordering::SeqCst);
         let order = entry_order(&core, 0, "100", "1", "101");
-        assert_eq!(core.place_order(order, false), Err(EffectError::Halted));
+        assert_eq!(
+            core.place_order(order.clone(), spec(&order), false),
+            Err(EffectError::Halted)
+        );
         assert_eq!(core.venue().orders().count(), 0, "nothing was applied");
         assert_eq!(core.account().cash_reserved, Decimal::ZERO);
         assert!(core.is_halted());
@@ -2239,7 +3226,10 @@ mod tests {
         core.start();
         rig.failing.store(true, Ordering::SeqCst);
         let order = entry_order(&core, 0, "100", "1", "0");
-        assert_eq!(core.place_order(order, true), Err(EffectError::Halted));
+        assert_eq!(
+            core.place_order(order.clone(), spec(&order), true),
+            Err(EffectError::Halted)
+        );
         assert_eq!(
             rig.halts.lock().unwrap().as_slice(),
             [TRAIL_UNWRITABLE_UNPROTECTED]
@@ -2262,7 +3252,8 @@ mod tests {
         core.start();
         let order = entry_order(&core, 0, "100", "1", "101");
         let client_id = order.client_id.clone();
-        core.place_order(order, false).unwrap();
+        core.place_order(order.clone(), spec(&order), false)
+            .unwrap();
         let fill = core
             .apply_fill(&client_id, &maker_fill("100", "1"), Some(opening()))
             .unwrap();
@@ -2297,7 +3288,8 @@ mod tests {
         core.start();
         let order = entry_order(&core, 0, "100", "1", "101");
         let client_id = order.client_id.clone();
-        core.place_order(order, false).unwrap();
+        core.place_order(order.clone(), spec(&order), false)
+            .unwrap();
         let before = rig.events().len();
         let result = core.apply_fill(&client_id, &maker_fill("100", "1.5"), Some(opening()));
         assert!(matches!(result, Err(EffectError::NotApplicable(_))));
@@ -2312,7 +3304,8 @@ mod tests {
         core.start();
         let order = entry_order(&core, 0, "100", "1", "101");
         let client_id = order.client_id.clone();
-        core.place_order(order, false).unwrap();
+        core.place_order(order.clone(), spec(&order), false)
+            .unwrap();
         assert_eq!(
             core.cancel_order(&client_id, "window closed", false),
             Ok(CancelOutcome::Cancelled)
@@ -2335,7 +3328,7 @@ mod tests {
         let client_id = order.client_id.clone();
         // The venue took the order but its outcome never reached the trail.
         core.unknown.insert(client_id.clone());
-        core.venue.place(order, &rules(), T0);
+        let _ = core.venue.place(order, &rules(), T0);
         core.cancel_order(&client_id, "resolve", false).unwrap();
         let events = rig.events();
         assert_eq!(
@@ -2402,7 +3395,8 @@ mod tests {
         core.start();
         let order = entry_order(&core, 0, "100", "2", "202");
         let client_id = order.client_id.clone();
-        core.place_order(order, false).unwrap();
+        core.place_order(order.clone(), spec(&order), false)
+            .unwrap();
         core.apply_fill(&client_id, &maker_fill("100", "2"), Some(opening()))
             .unwrap();
         core.place_protection();
@@ -2410,13 +3404,7 @@ mod tests {
         let exit = Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(2000),
-                client_id: ClientOrderId::derive(
-                    "test",
-                    CycleKey::System,
-                    "digest",
-                    OrderPurpose::Exit,
-                    0,
-                ),
+                client_id: ClientOrderId::derive("test", "digest", OrderPurpose::Exit, 0),
                 purpose: OrderPurpose::Exit,
                 kind: OrderKind::Limit,
                 entry_method: None,
@@ -2436,7 +3424,10 @@ mod tests {
             T0,
         );
         let exit_id = exit.client_id.clone();
-        assert_eq!(core.place_order(exit, false), Ok(PlaceResult::Placed));
+        assert_eq!(
+            core.place_order(exit.clone(), spec(&exit), false),
+            Ok(PlaceResult::Placed)
+        );
         (core, exit_id)
     }
 
@@ -2494,7 +3485,10 @@ mod tests {
         let rig = Rig::new();
         let (mut core, _) = protected_position(&rig);
         let stop = core.protective_orders()[0].clone();
-        assert_eq!(core.venue.cancel(&stop, T0), CancelOutcome::Cancelled);
+        assert_eq!(
+            core.venue.cancel(&stop, "test", T0).unwrap(),
+            CancelOutcome::Cancelled
+        );
         core.supervise();
         let orders = core.protective_orders();
         assert_eq!(orders.len(), 2, "a stop and a target again");
@@ -2523,5 +3517,99 @@ mod tests {
         let before = rig.events().len();
         core.supervise();
         assert_eq!(rig.events().len(), before);
+    }
+
+    // -- placement window per entry (feature 011, research R6) ---------------------------------
+
+    /// An open position of 2 at 100 with its stop not yet confirmed, opened by the entry placed
+    /// under `window`; the window is then changed to 10 s.
+    fn unconfirmed_position(rig: &Rig, window: Duration) -> (Core, ClientOrderId) {
+        let mut core = rig.core();
+        core.start();
+        core.last_bid = Some(dec("100"));
+        core.last_ask = Some(dec("100.1"));
+        core.command_placement_window(window);
+        let order = entry_order(&core, 0, "100", "2", "202");
+        let client_id = order.client_id.clone();
+        core.place_order(order.clone(), spec(&order), false)
+            .unwrap();
+        core.command_placement_window(Duration::from_secs(10));
+        core.apply_fill(&client_id, &maker_fill("100", "2"), Some(opening()))
+            .unwrap();
+        core.arm_protection_deadline(&client_id);
+        (core, client_id)
+    }
+
+    #[test]
+    fn an_entry_keeps_the_window_it_was_placed_under_and_the_next_one_takes_the_new_value() {
+        let rig = Rig::new();
+        let mut core = rig.core();
+        core.start();
+        core.command_placement_window(Duration::from_secs(30));
+        let first = entry_order(&core, 0, "100", "1", "101");
+        let first_id = first.client_id.clone();
+        core.place_order(first.clone(), spec(&first), false)
+            .unwrap();
+        core.command_placement_window(Duration::from_secs(10));
+        let second = entry_order(&core, 1, "99", "1", "100");
+        let second_id = second.client_id.clone();
+        core.place_order(second.clone(), spec(&second), false)
+            .unwrap();
+        assert_eq!(core.entry_windows[&first_id], Duration::from_secs(30));
+        assert_eq!(core.entry_windows[&second_id], Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_stop_not_confirmed_waits_the_captured_window_not_the_promoted_one() {
+        let rig = Rig::new();
+        let (mut core, _) = unconfirmed_position(&rig, Duration::from_secs(30));
+        assert_eq!(
+            core.protection_deadline.map(|(_, at)| at),
+            Some(T0 + time::Duration::seconds(30)),
+            "30 s from the fill, though 10 s is in force now"
+        );
+        rig.clock.advance(Duration::from_secs(29));
+        core.enforce_placement_window();
+        assert!(
+            core.position().unwrap().is_open(),
+            "still inside the window"
+        );
+        assert!(rig.halts.lock().unwrap().is_empty());
+
+        rig.clock.advance(Duration::from_secs(1));
+        core.enforce_placement_window();
+        assert!(!core.position().unwrap().is_open(), "sold at market");
+        assert!(rig.events().contains(&"position_closed".to_owned()));
+        let halts = rig.halts.lock().unwrap().clone();
+        assert_eq!(halts.len(), 1);
+        assert!(
+            halts[0].contains("placement window"),
+            "reason: {}",
+            halts[0]
+        );
+        assert!(core.account().invariants_hold());
+    }
+
+    #[test]
+    fn a_confirmed_stop_leaves_no_deadline() {
+        let rig = Rig::new();
+        let (mut core, _) = unconfirmed_position(&rig, Duration::from_secs(30));
+        core.place_protection();
+        assert_eq!(core.protective_orders().len(), 2);
+        rig.clock.advance(Duration::from_secs(300));
+        core.enforce_placement_window();
+        assert!(core.protection_deadline.is_none());
+        assert!(core.position().unwrap().is_open());
+        assert!(rig.halts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_halted_task_does_not_sell_on_the_deadline() {
+        let rig = Rig::new();
+        let (mut core, _) = unconfirmed_position(&rig, Duration::from_secs(30));
+        core.halted = true;
+        rig.clock.advance(Duration::from_secs(60));
+        core.enforce_placement_window();
+        assert!(core.position().unwrap().is_open(), "no unrecorded order");
     }
 }

@@ -5,6 +5,7 @@ pub mod execution;
 pub mod file;
 pub mod limits;
 pub mod resolve;
+pub mod settings;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,7 +14,9 @@ use std::str::FromStr;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
+use crate::agents::strategy_profiles::StrategyProfile;
 use crate::domain::interval::Interval;
 use crate::domain::mode::{Exchange, Mode};
 use crate::domain::pair::Pair;
@@ -39,6 +42,28 @@ pub enum Source {
         var: String,
     },
     CommandLine,
+    /// Changed by the Operator on the dashboard settings page, in force from `at`.
+    Operator {
+        #[serde(with = "rfc3339_utc")]
+        at: OffsetDateTime,
+    },
+}
+
+/// `OffsetDateTime` as UTC RFC 3339 `Z` text, the form every trail and record uses.
+mod rfc3339_utc {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+
+    use crate::clock::{format_rfc3339, parse_rfc3339};
+
+    pub fn serialize<S: Serializer>(at: &OffsetDateTime, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format_rfc3339(*at))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<OffsetDateTime, D::Error> {
+        let text = String::deserialize(d)?;
+        parse_rfc3339(&text).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Source {
@@ -52,6 +77,14 @@ impl Source {
             Self::Profile { name, path } => format!("profile {name} ({})", path.display()),
             Self::Environment { var } => format!("environment ({var})"),
             Self::CommandLine => "command line".to_owned(),
+            Self::Operator { at } => format!(
+                "Operator, dashboard ({:04}-{:02}-{:02} {:02}:{:02} UTC)",
+                at.year(),
+                u8::from(at.month()),
+                at.day(),
+                at.hour(),
+                at.minute()
+            ),
         }
     }
 }
@@ -204,7 +237,7 @@ impl From<DashboardPort> for u16 {
     }
 }
 
-/// Name of `profiles/<name>.toml`: `[a-z0-9_-]{1,64}`. Whether the file exists is checked at
+/// Name of `profiles/<name>.toml`: `[A-Za-z0-9_-]{1,40}`, case-sensitive. Whether the file exists is checked at
 /// resolution time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -220,13 +253,13 @@ impl FromStr for ProfileName {
     type Err = ValueError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let ok = (1..=64).contains(&s.len())
+        let ok = (1..=40).contains(&s.len())
             && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
         if !ok {
             return Err(ValueError::new(
                 format!("profile name \"{s}\" is not valid"),
-                "use 1 to 64 lower-case letters, digits, `-` or `_`",
+                "1 to 40 letters, digits, hyphen or underscore",
             ));
         }
         Ok(Self(s.to_owned()))
@@ -267,6 +300,8 @@ pub struct SettingsLayer {
     pub slippage: Option<Decimal>,
     /// Fraction of one (`0.03` for `3%`), feature 006.
     pub event_move: Option<Decimal>,
+    /// The Strategist's profile (feature 011).
+    pub strategy_profile: Option<StrategyProfile>,
 }
 
 /// One row of the `settings` view (`key`, `label`, `value`, `source`).
@@ -296,9 +331,24 @@ pub struct ResolvedConfig {
     pub slippage: Sourced<Decimal>,
     /// Bid move that triggers an event cycle, as a fraction of one (`0.03` is 3%), feature 006.
     pub event_move: Sourced<Decimal>,
+    /// The Strategist's profile (feature 011); `trend_following` unless a layer says otherwise.
+    pub strategy_profile: Sourced<StrategyProfile>,
 }
 
 impl ResolvedConfig {
+    /// Set the strategy profile to the one `name` (`breakout` or `breakout@1`) names, keeping its
+    /// source. `false`, and nothing changed, when no profile has that name.
+    pub fn set_strategy_profile_named(&mut self, name: &str) -> bool {
+        let name = name.split('@').next().unwrap_or(name);
+        match StrategyProfile::parse(name) {
+            Some(profile) => {
+                self.strategy_profile.value = profile;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Built-in defaults plus the two command-line positionals.
     pub fn with_defaults(pair: Pair, interval: Interval) -> Self {
         let limits = LimitKey::ALL.map(|key| {
@@ -319,6 +369,7 @@ impl ResolvedConfig {
             ai: ai::AiConfig::default(),
             slippage: Sourced::default_value(ExecKey::Slippage.default_fraction()),
             event_move: Sourced::default_value(ExecKey::EventMove.default_fraction()),
+            strategy_profile: Sourced::default_value(StrategyProfile::default()),
         }
     }
 
@@ -381,7 +432,18 @@ impl ResolvedConfig {
                 &limit.source,
             )
         }));
-        rows.extend(self.ai.settings());
+        rows.push(row(
+            "strategy_profile",
+            "strategy profile",
+            self.strategy_profile.value.id(),
+            &self.strategy_profile.source,
+        ));
+        rows.extend(self.ai.settings().into_iter().map(|mut r| {
+            if let Some(role) = r.key.strip_prefix("ai.tier.") {
+                r.label = format!("tier {role}");
+            }
+            r
+        }));
         rows.push(row(
             ExecKey::Slippage.key(),
             ExecKey::Slippage.key(),
@@ -527,22 +589,41 @@ mod tests {
     }
 
     #[test]
-    fn profile_name_is_lowercase_alnum_dash_underscore_up_to_64() {
-        for s in ["a", "fast", "my-profile_2", &"a".repeat(64)] {
+    fn profile_name_is_alnum_dash_underscore_up_to_40_and_case_sensitive() {
+        for s in ["a", "fast", "Fast", "My-Profile_2", &"A".repeat(40)] {
             assert_eq!(s.parse::<ProfileName>().unwrap().as_str(), s);
         }
         for s in [
             "",
-            "Fast",
             "a b",
+            "bad/name",
             "../x",
             "a/b",
             "a.toml",
-            &"a".repeat(65),
+            &"a".repeat(41),
             "é",
         ] {
             assert!(s.parse::<ProfileName>().is_err(), "accepted {s:?}");
         }
+    }
+
+    #[test]
+    fn profile_name_refusal_states_the_accepted_form() {
+        let e = "bad/name".parse::<ProfileName>().unwrap_err();
+        assert_eq!(e.fix, "1 to 40 letters, digits, hyphen or underscore");
+    }
+
+    #[test]
+    fn operator_source_labels_the_dashboard_and_a_utc_minute() {
+        let at = time::macros::datetime!(2026-12-30 10:15:03 UTC);
+        let source = Source::Operator { at };
+        assert_eq!(source.label(), "Operator, dashboard (2026-12-30 10:15 UTC)");
+        let json = serde_json::to_string(&source).unwrap();
+        assert!(
+            json.contains("\"kind\":\"operator\"") && json.contains("2026-12-30T10:15:03Z"),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Source>(&json).unwrap(), source);
     }
 
     #[test]
@@ -581,9 +662,10 @@ mod tests {
         );
         let limit_keys: Vec<_> = LimitKey::ALL.iter().map(|k| k.key()).collect();
         assert_eq!(&keys[6..19], limit_keys.as_slice());
-        assert!(keys[19..30].iter().all(|k| k.starts_with("ai.")));
-        assert_eq!(&keys[30..], ["slippage", "event_move"]);
-        assert_eq!(rows.len(), 19 + 11 + 2);
+        assert_eq!(keys[19], "strategy_profile");
+        assert!(keys[20..31].iter().all(|k| k.starts_with("ai.")));
+        assert_eq!(&keys[31..], ["slippage", "event_move"]);
+        assert_eq!(rows.len(), 19 + 1 + 11 + 2);
     }
 
     #[test]

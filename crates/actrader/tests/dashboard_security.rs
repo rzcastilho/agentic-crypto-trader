@@ -328,3 +328,190 @@ async fn a_hostile_run_logs_method_and_route_template_only() {
         assert!(!text.contains(leaked), "the log leaks {leaked}:\n{text}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The state-changing routes of the approval gate (feature 009, contracts/dashboard-approval-http.md,
+// research R10): behind the 007 guard, strict bodies, and a read-only answer from a stopped
+// Instance. The effects of the routes belong to later stories; here: who is let in, and what an
+// ill-formed or hostile request changes (nothing).
+// ---------------------------------------------------------------------------------------------
+
+use common::approval::DashboardClient;
+use serde_json::{Value, json};
+
+fn gate_routes() -> [(&'static str, Value); 3] {
+    [
+        ("/api/threshold", json!({"value": "50"})),
+        (
+            "/api/approval/018bcfe5-6801-7000-8000-000000000000/approve",
+            json!({}),
+        ),
+        (
+            "/api/approval/018bcfe5-6801-7000-8000-000000000000/reject",
+            json!({"note": "no"}),
+        ),
+    ]
+}
+
+fn json_body(response: &common::Response) -> Value {
+    serde_json::from_str(&response.body)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}", response.body))
+}
+
+fn assert_uniform_error(body: &Value, code: &str) {
+    assert_eq!(body["error"], code, "{body}");
+    for key in ["what", "did", "next"] {
+        assert!(
+            body[key].as_str().is_some_and(|t| !t.is_empty()),
+            "{key} in {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_guard_refuses_a_gate_route_without_the_token_or_from_a_foreign_origin() {
+    let target = live_target().await;
+    let client = DashboardClient::new(target.addr, target.secret.clone());
+    let before = common::dashboard::hash_dir(&target.fixture_home);
+    let port = target.addr.port();
+    for (path, body) in gate_routes() {
+        let legit = client.headers();
+        let without = |name: &str| -> Vec<(String, String)> {
+            legit
+                .iter()
+                .filter(|(n, _)| !n.eq_ignore_ascii_case(name))
+                .cloned()
+                .collect()
+        };
+        let swapped = |name: &str, value: String| -> Vec<(String, String)> {
+            let mut headers = without(name);
+            headers.push((name.to_owned(), value));
+            headers
+        };
+        let cases = [
+            ("no session token", without("x-actrader-session")),
+            (
+                "a wrong session token",
+                swapped("x-actrader-session", "0".repeat(64)),
+            ),
+            ("no Origin", without("Origin")),
+            (
+                "a foreign Origin",
+                swapped("Origin", "http://evil.example".to_owned()),
+            ),
+            (
+                "a foreign port as Origin",
+                swapped(
+                    "Origin",
+                    format!("http://127.0.0.1:{}", port.wrapping_add(1)),
+                ),
+            ),
+            ("a foreign Host", swapped("Host", "evil.com".to_owned())),
+        ];
+        for (what, headers) in cases {
+            let response = client.post_with(path, &body, headers).await;
+            assert!(
+                matches!(response.status, 403 | 421),
+                "{path} / {what}: {}",
+                response.status
+            );
+            assert_refused(&target, what, &response, &[403, 421]);
+            assert!(
+                !response.body.contains("not_implemented")
+                    && !response.body.contains("instance_not_running"),
+                "{path} / {what}: the handler ran: {}",
+                response.body
+            );
+        }
+    }
+    assert_eq!(
+        common::dashboard::hash_dir(&target.fixture_home),
+        before,
+        "a refused request changes nothing on disk"
+    );
+}
+
+#[tokio::test]
+async fn a_body_with_an_unknown_field_is_refused_with_that_field_named() {
+    let target = live_target().await;
+    let client = DashboardClient::new(target.addr, target.secret.clone());
+    for (path, field, body) in [
+        (
+            "/api/threshold",
+            "stop",
+            json!({"value": "50", "stop": "1"}),
+        ),
+        (
+            "/api/approval/018bcfe5-6801-7000-8000-000000000000/approve",
+            "price",
+            json!({"price": "21"}),
+        ),
+        (
+            "/api/approval/018bcfe5-6801-7000-8000-000000000000/approve",
+            "tolerance",
+            json!({"quantity": "4", "tolerance": "0.5"}),
+        ),
+        (
+            "/api/approval/018bcfe5-6801-7000-8000-000000000000/approve",
+            "target",
+            json!({"target": "30"}),
+        ),
+        (
+            "/api/approval/018bcfe5-6801-7000-8000-000000000000/reject",
+            "reference_price",
+            json!({"reference_price": "21"}),
+        ),
+    ] {
+        let response = client.post(path, &body).await;
+        assert_eq!(response.status, 400, "{path}: {}", response.body);
+        let body = json_body(&response);
+        assert_uniform_error(&body, "unknown_field");
+        assert_eq!(body["field"], field, "{body}");
+    }
+    // Not a field problem: still a refusal, with its own code.
+    let response = client.post("/api/threshold", &json!({"value": 50})).await;
+    assert_eq!(response.status, 400);
+    assert_uniform_error(&json_body(&response), "invalid_body");
+    let response = client.post("/api/threshold", &json!({})).await;
+    assert_eq!(response.status, 400);
+    assert_uniform_error(&json_body(&response), "invalid_body");
+}
+
+#[tokio::test]
+async fn a_dashboard_without_a_running_desk_answers_instance_not_running() {
+    let target = live_target().await;
+    let client = DashboardClient::new(target.addr, target.secret.clone());
+    for (path, body) in gate_routes() {
+        let response = client.post(path, &body).await;
+        assert_eq!(response.status, 409, "{path}: {}", response.body);
+        assert_uniform_error(&json_body(&response), "instance_not_running");
+    }
+    // An id that is not an identifier is unknown, not a server error.
+    let response = client
+        .post("/api/approval/not-an-id/approve", &json!({}))
+        .await;
+    assert_eq!(response.status, 404);
+    assert_uniform_error(&json_body(&response), "unknown_request");
+    // Only these three routes change anything: GET on them is not a read.
+    let response = client.get("/api/threshold").await;
+    assert_eq!(response.status, 405);
+}
+
+#[tokio::test]
+async fn a_read_only_dashboard_answers_every_gate_route_read_only() {
+    let target = stored_target().await;
+    let client = DashboardClient::new(target.addr, target.secret.clone());
+    let before = common::dashboard::hash_dir(&target.fixture_home);
+    for (path, body) in gate_routes() {
+        let response = client.post(path, &body).await;
+        assert_eq!(response.status, 409, "{path}: {}", response.body);
+        assert_uniform_error(&json_body(&response), "read_only");
+        assert_refused(&target, path, &response, &[409]);
+    }
+    // Read-only wins over a malformed body: there is nothing to act on either way.
+    let response = client
+        .post("/api/threshold", &json!({"value": "1", "stop": "2"}))
+        .await;
+    assert_eq!(response.status, 409);
+    assert_eq!(common::dashboard::hash_dir(&target.fixture_home), before);
+}

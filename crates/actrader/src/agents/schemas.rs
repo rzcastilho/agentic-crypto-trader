@@ -50,6 +50,7 @@ pub const SUBMIT_STRATEGY_DECISION: &str = r##"{"type":"object","additionalPrope
  "requested_quantity":{"type":"string","description":"only ever shrinks the system-sized quantity"}}},
 "action":{"type":"object","additionalProperties":false,"description":"position_action only","required":["kind"],
  "properties":{"kind":{"enum":["hold","adjust_stop","partial_exit","full_exit"]},"new_stop":{"type":"string"},"quantity":{"type":"string"}}},
+"chosen_style":{"enum":["trend_following","mean_reversion","breakout"],"description":"discretionary profile only: required there, never otherwise"},
 "invalidation":{"type":"string","minLength":1,"maxLength":1000},
 "reasoning":{"type":"string"}},
 "$defs":{"evidence":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["key","value"],"properties":{"key":{"type":"string"},"value":{"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}}}}}}"##;
@@ -87,6 +88,7 @@ mod tests {
         PositionActionInput, RiskOutput, StrategistOutput, TradeProposalInput,
     };
     use crate::agents::roles::{Confidence, EntryMethod, PositionActionKind, VerdictKind, View};
+    use crate::agents::strategy_profiles::Style;
     use crate::audit::record::Side;
 
     fn keys(value: &Value) -> BTreeSet<String> {
@@ -158,6 +160,7 @@ mod tests {
                 new_stop: None,
                 quantity: None,
             }),
+            chosen_style: Some(Style::Breakout),
             invalidation: String::new(),
             reasoning: String::new(),
         };

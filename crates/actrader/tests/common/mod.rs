@@ -11,17 +11,28 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+pub mod account;
+pub mod approval;
+pub mod control;
 pub mod dashboard;
 pub mod execution;
 pub mod fake_announcements;
 pub mod fake_anthropic;
 pub mod fake_binance;
 pub mod fake_claude;
+pub mod gated;
 pub mod policy;
+pub mod recovery;
+pub mod settings;
+pub mod spend;
 pub mod trail;
 
 /// The dummy credential spawned Instances run with (research B19).
 pub const DUMMY_AI_KEY: &str = "sk-ant-test-dummy-credential";
+
+/// The default account configuration of a test home: both tiers priced.
+pub const DEFAULT_PRICES: &str = "[ai.price.standard]\ninput_per_mtok = \"1\"\noutput_per_mtok = \"4\"\n\
+     [ai.price.advanced]\ninput_per_mtok = \"5\"\noutput_per_mtok = \"25\"\n";
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_actrader");
 
@@ -41,8 +52,14 @@ pub struct Home {
 
 impl Home {
     pub fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp home");
+        // Every tier is priced, as an Anthropic start requires (feature 012, FR-004); a test that
+        // needs another configuration writes its own file over this one.
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::write(config_dir.join("config.toml"), DEFAULT_PRICES).expect("default prices");
         Self {
-            dir: tempfile::tempdir().expect("temp home"),
+            dir,
             rest_url: fake_binance::shared().url.clone(),
             stream_url: "ws://127.0.0.1:1".to_owned(),
             ai_url: fake_anthropic::shared().url.clone(),
@@ -97,7 +114,8 @@ impl Home {
             None => cmd.env_remove("ACTRADER_AI_API_KEY"),
         };
         cmd.env_remove("ACTRADER_SLIPPAGE")
-            .env_remove("ACTRADER_EVENT_MOVE");
+            .env_remove("ACTRADER_EVENT_MOVE")
+            .env_remove("ACTRADER_NOTIFICATION_DESTINATION");
         for (name, value) in &self.extra_env {
             cmd.env(name, value);
         }
@@ -200,7 +218,11 @@ impl Started {
             }
         }
         let startup = spawned.began.elapsed();
-        let first = summary.lines().next().expect("summary line");
+        // A resumed Instance prints its recovery summary first (feature 014).
+        let first = summary
+            .lines()
+            .find(|l| l.starts_with("Instance "))
+            .expect("summary line");
         let id = first
             .strip_prefix("Instance ")
             .and_then(|r| r.split(' ').next())

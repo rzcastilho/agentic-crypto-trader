@@ -94,6 +94,9 @@ pub struct MonitorContext<'a> {
     pub now: OffsetDateTime,
     /// The open position, when there is one.
     pub position: Option<&'a Position>,
+    /// A loss halt is in force: no resting entry may fill, what rests is cancelled (feature 010,
+    /// FR-020).
+    pub halted: bool,
 }
 
 /// What the task applies, in order.
@@ -126,6 +129,9 @@ pub enum MonitorEffect {
     TimeExit,
     /// The entry window has closed: cancel what is left of the entry, keep what filled (FR-015).
     CloseEntryWindow { client_id: ClientOrderId },
+    /// A loss halt is in force: cancel what is left of the entry and keep what filled, the stop
+    /// already sized to it (feature 010, FR-020).
+    CancelEntryForHalt { client_id: ClientOrderId },
     /// The stop or target is missing or the wrong size or form: replace it (FR-018).
     CorrectProtection { found: ProtectionFound },
     /// The best bid has moved more than the configured fraction from the price recorded when the
@@ -217,7 +223,18 @@ pub fn on_tick(
                 }),
         );
     }
-    if evaluate {
+    if ctx.halted {
+        // Nothing fills into a halted Instance, whatever the data says: the remainder is
+        // cancelled and the part that filled stays managed.
+        effects.extend(
+            venue
+                .open_orders()
+                .filter(|order| order.purpose == OrderPurpose::Entry)
+                .map(|order| MonitorEffect::CancelEntryForHalt {
+                    client_id: order.client_id.clone(),
+                }),
+        );
+    } else if evaluate {
         for order in venue
             .open_orders()
             .filter(|order| order.purpose == OrderPurpose::Entry)
@@ -346,7 +363,6 @@ pub fn on_supervise(
 mod tests {
     use super::*;
     use crate::exchange::types::{Candle, FeeSchedule, FeeSource};
-    use crate::execution::client_id::CycleKey;
     use crate::execution::order::{FillDraft, NewOrder, Order, OrderKind, OrderStatus, Origin};
     use crate::policy::input::OrderMethod;
     use time::macros::datetime;
@@ -391,7 +407,7 @@ mod tests {
 
     fn venue_with(purpose: OrderPurpose, seed: u32) -> (PaperVenue, ClientOrderId) {
         let client_id =
-            ClientOrderId::derive("i", CycleKey::Cycle(Uuid::from_u128(1)), "d", purpose, seed);
+            ClientOrderId::derive("i", &format!("d:{}", purpose.as_str()), purpose, seed);
         let order = Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(1),
@@ -431,6 +447,7 @@ mod tests {
             },
             now: T0,
             position: None,
+            halted: false,
         }
     }
 
@@ -514,6 +531,32 @@ mod tests {
             on_tick(&mut state, &venue, &closed, &ctx(&rules))
                 .iter()
                 .any(|e| matches!(e, MonitorEffect::ApplyFill { .. }))
+        );
+    }
+
+    #[test]
+    fn a_loss_halt_cancels_the_resting_entry_instead_of_filling_it() {
+        let rules = rules();
+        let (venue, client_id) = venue_with(OrderPurpose::Entry, 1);
+        let mut state = MonitorState::new(dec("0.01"));
+        let halted = MonitorContext {
+            halted: true,
+            ..ctx(&rules)
+        };
+
+        // A candle through the limit would fill it; under a halt it is cancelled, never filled.
+        let effects = on_tick(
+            &mut state,
+            &venue,
+            &Observation::Forming {
+                candle: candle("90", "1000", false),
+            },
+            &halted,
+        );
+
+        assert_eq!(
+            effects,
+            vec![MonitorEffect::CancelEntryForHalt { client_id }]
         );
     }
 
@@ -645,7 +688,12 @@ mod tests {
             let order = Order::new(
                 NewOrder {
                     order_id: Uuid::from_u128(u128::from(seed) + 100),
-                    client_id: ClientOrderId::derive("i", CycleKey::System, "p", purpose, seed),
+                    client_id: ClientOrderId::derive(
+                        "i",
+                        &format!("p:{}", purpose.as_str()),
+                        purpose,
+                        seed,
+                    ),
                     purpose,
                     kind,
                     entry_method: None,
@@ -718,7 +766,7 @@ mod tests {
 
     /// A pending partial-exit sell of `quantity`, as the exit story will place it.
     fn with_pending_exit(venue: &mut PaperVenue, quantity: &str) -> ClientOrderId {
-        let client_id = ClientOrderId::derive("i", CycleKey::System, "exit", OrderPurpose::Exit, 7);
+        let client_id = ClientOrderId::derive("i", "exit", OrderPurpose::Exit, 7);
         let order = Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(300),

@@ -122,7 +122,13 @@ pub fn approved_with(
     change: impl FnOnce(&mut PolicyEvaluation),
 ) -> (PolicyEvaluation, Approval) {
     let ids = SequenceIdGenerator::new();
-    let base = decision_v2(&ids, ids.next_id(), 0, V2Kind::EntryProposed);
+    let mut base = decision_v2(&ids, ids.next_id(), 0, V2Kind::EntryProposed);
+    // A caller that names its own cycle gets a Decision Record of that id, so two such entries do
+    // not share a record id (and, since 014, a client id).
+    let named = input.build().cycle_id;
+    if named != PolicyInput::new().build().cycle_id {
+        base.record_id = named.to_string().parse().expect("a record id");
+    }
     let built = input.clone().cycle(*base.record_id.as_uuid()).build();
     let mut evaluation = evaluate(&built);
     change(&mut evaluation);
@@ -254,11 +260,32 @@ impl ExecRig {
 
     /// As [`Self::start`], with an observer told of fills and position changes (feature 007).
     pub fn start_observed(activity: Option<actrader::dashboard::activity::ActivitySink>) -> Self {
-        Self::start_inner(|writer| writer, FaultPlan::none(), activity)
+        Self::start_inner(
+            |writer| writer,
+            FaultPlan::none().without_decision_check(),
+            activity,
+        )
     }
 
     fn start_full(adjust: impl FnOnce(Writer) -> Writer, faults: FaultPlan) -> Self {
-        Self::start_inner(adjust, faults, None)
+        // These tests' entries carry synthetic record sequence numbers, with no Decision Record on
+        // the trail; the strict constructors below keep the check (feature 014, FR-006).
+        Self::start_inner(adjust, faults.without_decision_check(), None)
+    }
+
+    /// As [`Self::start`], with the Executor requiring an entry's Decision Record to be stored.
+    pub fn start_strict() -> Self {
+        Self::start_inner(|writer| writer, FaultPlan::none(), None)
+    }
+
+    /// As [`Self::start_strict`], with the trail writer passed through `adjust`.
+    pub fn start_strict_with(adjust: impl FnOnce(Writer) -> Writer) -> Self {
+        Self::start_inner(adjust, FaultPlan::none(), None)
+    }
+
+    /// As [`Self::start_strict`], with scripted venue faults.
+    pub fn start_strict_with_faults(faults: FaultPlan) -> Self {
+        Self::start_inner(|writer| writer, faults, None)
     }
 
     fn start_inner(
@@ -268,6 +295,21 @@ impl ExecRig {
     ) -> Self {
         let harness = Harness::new();
         let dir = tempfile::tempdir().expect("temp dir");
+        let pair: actrader::domain::pair::Pair = "BTC/USDT".parse().expect("a pair");
+        harness.exchange.add_pair(&pair, true);
+        harness.exchange.set_rules(test_rules());
+        Self::spawn_over(harness, dir, adjust, faults, activity)
+    }
+
+    /// Opens the trail in `dir` and runs a task over it. The venue log beside the trail is
+    /// whatever `dir` already holds, so a second call over the same directory is a restart.
+    fn spawn_over(
+        harness: Harness,
+        dir: tempfile::TempDir,
+        adjust: impl FnOnce(Writer) -> Writer,
+        faults: FaultPlan,
+        activity: Option<actrader::dashboard::activity::ActivitySink>,
+    ) -> Self {
         let writer = adjust(
             Writer::open(
                 &dir.path().join("trail.jsonl"),
@@ -278,8 +320,6 @@ impl ExecRig {
         );
         let trail: SharedTrail = Arc::new(Mutex::new(writer));
         let pair: actrader::domain::pair::Pair = "BTC/USDT".parse().expect("a pair");
-        harness.exchange.add_pair(&pair, true);
-        harness.exchange.set_rules(test_rules());
         let (ticks, ticks_in) = mpsc::channel(64);
         let (closes, closes_in) = mpsc::unbounded_channel();
         let (cycle_out, cycle_in) = mpsc::unbounded_channel();
@@ -322,6 +362,36 @@ impl ExecRig {
             risk,
             dir,
         }
+    }
+
+    /// The process dies and starts again over the same records (feature 014): the old task is
+    /// aborted and its trail lock released, then a new task opens the same trail and venue log
+    /// with `faults`. The decision check is off, as in [`Self::start`].
+    pub async fn restart(self, faults: FaultPlan) -> Self {
+        self.restart_with(faults, |writer| writer).await
+    }
+
+    /// As [`Self::restart`], with the reopened trail writer passed through `adjust`.
+    pub async fn restart_with(
+        self,
+        faults: FaultPlan,
+        adjust: impl FnOnce(Writer) -> Writer,
+    ) -> Self {
+        let Self {
+            harness,
+            handle,
+            task,
+            ticks,
+            closes,
+            cycle_in,
+            trail,
+            dir,
+            ..
+        } = self;
+        task.abort();
+        let _ = task.await;
+        drop((handle, ticks, closes, cycle_in, trail));
+        Self::spawn_over(harness, dir, adjust, faults.without_decision_check(), None)
     }
 
     /// Sends ticks in order and lets the task, which runs under paused time, process them.
@@ -434,6 +504,7 @@ impl TradedSession {
 pub fn entry_action() -> actrader::execution::executor::ExecutableAction {
     let (action, approval, cycle_id) = approved_entry();
     actrader::execution::executor::ExecutableAction::Approved {
+        origin: actrader::execution::executor::EntryOrigin::Automatic,
         action,
         approval,
         cycle_id,

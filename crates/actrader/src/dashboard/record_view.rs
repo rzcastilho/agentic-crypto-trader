@@ -167,6 +167,35 @@ pub enum ResultSection {
     },
 }
 
+/// One re-check on approval: the rules it ran and how each came out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReCheckRow {
+    pub evaluation_id: String,
+    pub passed: bool,
+    /// `(rule, passed, measured)` for every rule, failed ones first.
+    pub rules: Vec<(String, bool, String)>,
+}
+
+/// The Approval Request this cycle's entry waited on (feature 009, FR-027).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalSection {
+    pub request_id: String,
+    pub status: String,
+    pub threshold: String,
+    pub quantity: String,
+    pub order_value: String,
+    pub reference_price: String,
+    pub max_loss: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub resolved_at: Option<String>,
+    pub action: Option<String>,
+    pub approved_quantity: Option<String>,
+    pub note: Option<String>,
+    pub cancellation: Option<String>,
+    pub re_checks: Vec<ReCheckRow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionRecordView {
     pub record_id: String,
@@ -180,6 +209,8 @@ pub struct DecisionRecordView {
     pub objections: Option<Objections>,
     pub policy: Vec<PolicyRow>,
     pub policy_note: Option<String>,
+    /// Present only when this cycle's entry went above the autonomy threshold.
+    pub approval: Option<ApprovalSection>,
     pub orders_fills: OrdersFills,
     pub result: ResultSection,
 }
@@ -193,6 +224,10 @@ pub struct Context<'a> {
     pub live_unrealized: Option<&'a str>,
     /// `Some("<rule>")` when the page was opened with `highlight=exit&rule=<rule>`.
     pub highlight_exit: Option<&'a str>,
+    /// What became of the Approval Request made in this cycle, if one was.
+    pub approval: Option<&'a crate::approval::fold::ApprovalOutcome>,
+    /// Whether the Instance is running, for the display-only "ended without decision".
+    pub running: bool,
 }
 
 fn word(value: &impl serde::Serialize) -> String {
@@ -488,6 +523,66 @@ fn result_section(
 }
 
 /// The narrative of `loaded`.
+fn approval_section(
+    outcome: &crate::approval::fold::ApprovalOutcome,
+    running: bool,
+) -> ApprovalSection {
+    let request = &outcome.request;
+    let threshold = match request.threshold_at_creation {
+        crate::approval::threshold::AutonomyThreshold::Unlimited => "unlimited".to_owned(),
+        crate::approval::threshold::AutonomyThreshold::Limit(limit) => limit.to_string(),
+    };
+    let when = crate::clock::format_rfc3339;
+    ApprovalSection {
+        request_id: request.request_id.to_string(),
+        status: if outcome.display_status(running) == crate::approval::fold::ENDED_WITHOUT_DECISION
+        {
+            super::approval_view::ENDED_WITHOUT_DECISION_TEXT.to_owned()
+        } else {
+            outcome.status.as_str().replace('_', " ")
+        },
+        threshold,
+        quantity: request.quantity.to_string(),
+        order_value: request.order_value.to_string(),
+        reference_price: request.reference_price.to_string(),
+        max_loss: request.max_loss_quote.to_string(),
+        created_at: when(request.created_at),
+        expires_at: when(request.expires_at),
+        resolved_at: outcome.resolved_at.map(when),
+        action: outcome.action.as_ref().map(word),
+        approved_quantity: outcome.approved_quantity.map(|q| q.normalize().to_string()),
+        note: outcome.note.clone(),
+        cancellation: outcome.reason.as_ref().map(word),
+        re_checks: outcome
+            .re_checks
+            .iter()
+            .map(|e| {
+                let mut rules: Vec<(String, bool, String)> = e
+                    .results
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.rule.as_str().to_owned(),
+                            r.result == ResultKind::Pass,
+                            r.measured
+                                .iter()
+                                .map(|(k, v)| format!("{k} = {v}"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        )
+                    })
+                    .collect();
+                rules.sort_by_key(|(_, passed, _)| *passed);
+                ReCheckRow {
+                    evaluation_id: e.evaluation_id.clone(),
+                    passed: e.verdict == Verdict::Approved,
+                    rules,
+                }
+            })
+            .collect(),
+    }
+}
+
 pub fn build(loaded: &LoadedRecord, ctx: &Context<'_>) -> DecisionRecordView {
     let record = &loaded.record;
     let base = &record.base.base;
@@ -565,6 +660,7 @@ pub fn build(loaded: &LoadedRecord, ctx: &Context<'_>) -> DecisionRecordView {
         objections,
         policy,
         policy_note,
+        approval: ctx.approval.map(|o| approval_section(o, ctx.running)),
         orders_fills: orders_fills(position, loaded, ctx.highlight_exit.is_some()),
         result: result_section(position, ctx, base.outcome),
     }
@@ -725,6 +821,67 @@ fn policy_markup(out: &mut String, view: &DecisionRecordView) {
                 esc(&row.measured),
                 if row.passed { "PASS" } else { "FAILED" },
                 esc(&row.explanation),
+            );
+        }
+        out.push_str("</tbody>\n</table>\n");
+    }
+    out.push_str("</section>\n");
+}
+
+/// The Approval section, after the Policy Engine results and before the orders (FR-027); absent
+/// when the cycle's entry never waited for the Operator.
+fn approval_markup(out: &mut String, view: &DecisionRecordView) {
+    let Some(a) = &view.approval else { return };
+    out.push_str("<section id=\"approval-request\">\n<h2>Operator approval</h2>\n<table>\n");
+    let mut row = |label: &str, name: &str, value: &str| {
+        let _ = write!(out, "<tr><th scope=\"row\">{label}</th><td>");
+        field(out, name, value);
+        out.push_str("</td></tr>\n");
+    };
+    row("Request", "approval-request-id", &a.request_id);
+    row("Status", "approval-status", &a.status);
+    row("Threshold when asked", "approval-threshold", &a.threshold);
+    row("Quantity", "approval-quantity", &a.quantity);
+    row("Order value", "approval-order-value", &a.order_value);
+    row(
+        "Reference price",
+        "approval-reference-price",
+        &a.reference_price,
+    );
+    row("Largest loss", "approval-max-loss", &a.max_loss);
+    row("Asked at", "approval-created", &a.created_at);
+    row("Expires", "approval-expires", &a.expires_at);
+    if let Some(at) = &a.resolved_at {
+        row("Resolved at", "approval-resolved", at);
+    }
+    if let Some(action) = &a.action {
+        row("Operator action", "approval-action", action);
+    }
+    if let Some(quantity) = &a.approved_quantity {
+        row("Approved quantity", "approval-approved-quantity", quantity);
+    }
+    if let Some(note) = &a.note {
+        row("Note", "approval-note", note);
+    }
+    if let Some(reason) = &a.cancellation {
+        row("Cancelled because", "approval-cancellation", reason);
+    }
+    out.push_str("</table>\n");
+    for check in &a.re_checks {
+        let _ = writeln!(
+            out,
+            "<h3>Re-check {} \u{2014} {}</h3>",
+            esc(&check.evaluation_id),
+            if check.passed { "passed" } else { "failed" }
+        );
+        out.push_str("<table class=\"re-check\">\n<thead><tr><th>Rule</th><th>Result</th><th>Measured</th></tr></thead>\n<tbody>\n");
+        for (rule, passed, measured) in &check.rules {
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(rule),
+                if *passed { "pass" } else { "failed" },
+                esc(measured)
             );
         }
         out.push_str("</tbody>\n</table>\n");
@@ -940,6 +1097,7 @@ pub fn article(view: &DecisionRecordView) -> String {
     }
     out.push_str("</section>\n");
     policy_markup(&mut out, view);
+    approval_markup(&mut out, view);
     orders_markup(&mut out, view);
     result_markup(&mut out, &view.result);
     out.push_str("</article>\n");

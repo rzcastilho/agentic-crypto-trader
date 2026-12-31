@@ -223,7 +223,11 @@ pub struct Gateway {
     provider: Arc<dyn ModelProvider>,
     clock: Arc<dyn Clock>,
     config: GatewayConfig,
+    /// The unit prices of the cycle now running: replaced at each cycle start from the settings
+    /// snapshot, so a price changed mid-run applies from the next cycle (feature 012, R2).
+    prices: std::sync::Mutex<PriceTable>,
     availability: watch::Sender<Option<AiAvailability>>,
+    outcomes: availability::RequestOutcomes,
 }
 
 /// Held while a request is in flight. Dropped with it still armed, after the cycle deadline, the
@@ -256,12 +260,30 @@ impl Gateway {
         clock: Arc<dyn Clock>,
         config: GatewayConfig,
     ) -> Self {
+        let prices = std::sync::Mutex::new(config.prices);
         Self {
             provider,
+            outcomes: Arc::new(crate::outcomes::OutcomeRecorder::new(Arc::clone(&clock))),
             clock,
             config,
+            prices,
             availability: watch::Sender::new(None),
         }
+    }
+
+    /// Use `prices` for every request from now on: the table of the cycle that is starting.
+    pub fn set_prices(&self, prices: PriceTable) {
+        *self.prices.lock().unwrap_or_else(|e| e.into_inner()) = prices;
+    }
+
+    /// The unit prices in force for the cycle now running.
+    pub fn prices(&self) -> PriceTable {
+        *self.prices.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The recent request outcomes, read-only, for the health panel (feature 013).
+    pub fn request_outcomes(&self) -> availability::RequestOutcomes {
+        Arc::clone(&self.outcomes)
     }
 
     /// Whether the provider answered the latest request; `None` until one fails.
@@ -327,8 +349,23 @@ impl Gateway {
         tool_schema: &'static str,
         content: ContentParts,
     ) -> Invocation {
-        let started_at = self.clock.now();
         let tier = self.config.tier_of(role);
+        self.invoke_as(role, tier, attempt, deadline, tool_schema, content)
+            .await
+    }
+
+    /// [`Gateway::invoke`] on `tier`: the tier the cycle's settings snapshot gave `role`, not the
+    /// one the gateway was built with (feature 011, FR-028). The model and the price follow it.
+    pub async fn invoke_as(
+        &self,
+        role: AgentRole,
+        tier: ModelTier,
+        attempt: u8,
+        deadline: OffsetDateTime,
+        tool_schema: &'static str,
+        content: ContentParts,
+    ) -> Invocation {
+        let started_at = self.clock.now();
         let model = self.config.model_of(tier).to_owned();
         let finish = |result, usage, transport_retry| Invocation {
             result,
@@ -357,7 +394,7 @@ impl Gateway {
         if self.provider.holds_secret_in(&request.system)
             || self.provider.holds_secret_in(&request.content)
         {
-            let price = self.config.prices.for_tier(tier);
+            let price = self.prices().for_tier(tier);
             let at = self.clock.now();
             let kind = UsageOutcome::RefusedSecret;
             usage.push(
@@ -394,7 +431,9 @@ impl Gateway {
                 u64::try_from(self.clock.monotonic().saturating_sub(began).as_millis())
                     .unwrap_or(u64::MAX);
             let at = self.clock.now();
-            let price = self.config.prices.for_tier(tier);
+            let price = self.prices().for_tier(tier);
+            self.outcomes
+                .record(outcome.is_ok(), Duration::from_millis(elapsed_ms));
             match outcome {
                 Ok(response) => {
                     let kind = match response.reply {

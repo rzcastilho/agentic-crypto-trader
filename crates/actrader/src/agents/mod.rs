@@ -6,6 +6,7 @@ pub mod protocol;
 pub mod roles;
 pub mod schemas;
 pub mod snapshot;
+pub mod strategy_profiles;
 
 use roles::AgentRole;
 
@@ -15,7 +16,7 @@ pub fn instructions_version(role: AgentRole) -> &'static str {
     match role {
         AgentRole::MarketAnalyst => "market_analyst@1.0.3",
         AgentRole::NewsAnalyst => "news_analyst@1.0.1",
-        AgentRole::Strategist => "strategist@1.0.2",
+        AgentRole::Strategist => "strategist@1.1.0",
         AgentRole::RiskManager => "risk_manager@1.0.0",
     }
 }

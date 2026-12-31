@@ -4,6 +4,10 @@
 //! `sync_data`; only then is the entry durable and the checkpoint replaced - trail first,
 //! checkpoint second. Nothing here edits or deletes an entry (FR-006). After any failure the
 //! writer refuses further appends: an append-only file cannot repair a partial line in place.
+//! Opening a trail whose last line is torn (a crash in the middle of an append) is the one
+//! exception: the fragment is set aside in a quarantine file, the trail is cut back to its last
+//! complete line, and a `recovery/partial_record_discarded` entry says so (feature 014, research
+//! R7). A complete line that does not chain is never treated that way.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -18,15 +22,20 @@ use time::OffsetDateTime;
 use super::RECORD_FORMAT_V1;
 use super::checkpoint::Checkpoint;
 use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
+use super::quarantine::{self, QuarantineError, Quarantined};
 use super::record::{
-    Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
-    EXECUTION_ENVELOPE_VERSION, ExecutionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3, RecordError,
-    RiskEventEntry,
+    APPROVAL_ENVELOPE_VERSION, AiSpendEventEntry, AiSpendSkipEntry, ApprovalEntry, Correction,
+    DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
+    EXECUTION_ENVELOPE_VERSION, ExecutionEntry, OPERATOR_ACTION_ENVELOPE_VERSION_V4,
+    OperatorActionEntry, PartialRecordDiscarded, RECORD_FORMAT_V2, RECORD_FORMAT_V3,
+    RECORD_FORMAT_V6, RECORD_FORMAT_V7, RECORD_FORMAT_V8, RECORD_FORMAT_V9, RECORD_FORMAT_V10,
+    RECOVERY_ENVELOPE_VERSION, RecordError, RecoveryActionEntry, RecoveryEntry, RecoveryEvent,
+    RiskEventEntry, SPEND_ENTRY_VERSION, envelope_version_for,
 };
 use super::verify::record_id_at;
 use crate::clock::Clock;
 use crate::error::AppError;
-use crate::ids::{IdGenerator, InstanceId};
+use crate::ids::{IdGenerator, InstanceId, UuidV7Generator};
 use crate::policy::approval::AppendReceipt;
 
 /// Chunk size when reading the tail of an existing trail.
@@ -128,7 +137,9 @@ pub enum TrailError {
     Locked { path: PathBuf },
     /// The trail or checkpoint could not be read or written.
     Io { path: PathBuf, source: io::Error },
-    /// The existing trail cannot be continued: its last entry is incomplete or does not verify.
+    /// The existing trail cannot be continued: a complete entry does not chain or does not
+    /// verify. This is the `integrity_failed` cause of an unsure halt (feature 014, FR-021); a
+    /// torn final line is not this, it is quarantined on open.
     Unreadable { path: PathBuf, reason: String },
     /// The entry itself is not acceptable (a rule of data-model.md §3).
     Rejected(RecordError),
@@ -286,25 +297,80 @@ pub struct TrailWriter {
     failed: bool,
     /// While set, replacing the checkpoint fails as if its directory were unwritable (tests only).
     checkpoint_fault: Option<Arc<AtomicBool>>,
+    /// The torn final record set aside when this writer opened the trail, if there was one.
+    quarantined: Option<Quarantined>,
 }
 
 impl TrailWriter {
     /// Open the trail at `path` for appending: create it if missing (0600), take the exclusive
     /// lock, and load the chain head from the last entry so the chain continues across restarts.
+    ///
+    /// Every complete line is chain-verified first; one that does not chain refuses the open
+    /// ([`TrailError::Unreadable`]) and leaves the file untouched. A torn final line is set aside
+    /// (see [`quarantine`]) and a `recovery/partial_record_discarded` entry records it. The
+    /// entry's ids come from the trail's place in the store (`records/<instance id>/`) and a
+    /// fresh UUID v7; use [`Self::open_with_ids`] when the caller has its own.
     pub fn open(
         path: &Path,
         checkpoint_path: &Path,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, TrailError> {
+        Self::open_with_ids(path, checkpoint_path, clock, &UuidV7Generator, None)
+    }
+
+    /// [`Self::open`] with the generator and the Instance the `partial_record_discarded` entry is
+    /// written under. `instance_id` defaults to the name of the trail's directory.
+    pub fn open_with_ids(
+        path: &Path,
+        checkpoint_path: &Path,
+        clock: Arc<dyn Clock>,
+        ids: &dyn IdGenerator,
+        instance_id: Option<InstanceId>,
+    ) -> Result<Self, TrailError> {
         let sink = FileSink::open(path)?;
-        let head = read_head(&sink.file, path)?;
-        Ok(Self::with_sink(
-            Box::new(sink),
+        let quarantined = quarantine::quarantine_torn_tail(
             path,
-            checkpoint_path,
-            clock,
-            head,
-        ))
+            quarantine::Store::Trail,
+            clock.now(),
+            &mut quarantine::trail_line_check(),
+        )
+        .map_err(|e| match e {
+            QuarantineError::IntegrityFailed { path, line, reason } => TrailError::Unreadable {
+                path,
+                reason: format!(
+                    "entry {line} does not chain ({reason}); keep the files and run `actrader verify`"
+                ),
+            },
+            QuarantineError::Io { path, source } => TrailError::io(&path, source),
+        })?;
+        let head = read_head(&sink.file, path)?;
+        let mut writer = Self::with_sink(Box::new(sink), path, checkpoint_path, clock, head);
+        if let Some(discarded) = quarantined {
+            let instance_id = instance_id
+                .or_else(|| {
+                    path.parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.parse().ok())
+                })
+                .unwrap_or_else(|| ids.next_id());
+            let entry = RecoveryEntry::new(
+                ids.next_id(),
+                instance_id,
+                writer.clock.now(),
+                RecoveryEvent::PartialRecordDiscarded(PartialRecordDiscarded::from_quarantined(
+                    &discarded,
+                )),
+            );
+            writer.append_recovery(&entry)?;
+            writer.quarantined = Some(discarded);
+        }
+        Ok(writer)
+    }
+
+    /// The torn final record this writer set aside when it opened the trail, if there was one.
+    pub fn quarantined(&self) -> Option<&Quarantined> {
+        self.quarantined.as_ref()
     }
 
     /// A writer over any sink, starting from `head`. Tests use this with a failing sink.
@@ -323,6 +389,7 @@ impl TrailWriter {
             head,
             failed: false,
             checkpoint_fault: None,
+            quarantined: None,
         }
     }
 
@@ -423,6 +490,102 @@ impl TrailWriter {
         self.head.last_close = Some(close);
         let receipt = AppendReceipt::from_append(appended.seq);
         Ok((appended, receipt))
+    }
+
+    /// Append one Decision Record of format 6 to 10 (feature 009 onward): format 5 plus the approval fields.
+    /// A record built as an older format is refused. The receipt comes back only once the entry is
+    /// durable and the checkpoint is replaced; a parked entry exists only with it (FR-024).
+    pub fn append_decision_v6(
+        &mut self,
+        record: &DecisionRecordV4,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        if !matches!(
+            record.base.base.versions.record_format,
+            RECORD_FORMAT_V6
+                | RECORD_FORMAT_V7
+                | RECORD_FORMAT_V8
+                | RECORD_FORMAT_V9
+                | RECORD_FORMAT_V10
+        ) {
+            return Err(TrailError::Rejected(RecordError {
+                field: "versions.record_format",
+                message: "must be 6, 7, 8, 9 or 10".into(),
+            }));
+        }
+        self.append_decision_v4(record)
+    }
+
+    /// Append one `approval` entry (`v = 1`). Durable (and checkpointed) on return; the receipt is
+    /// the proof that the event is recorded, and nothing it describes happens without it
+    /// (FR-018, FR-024). On error nothing more is accepted.
+    pub fn append_approval(
+        &mut self,
+        entry: &ApprovalEntry,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        let appended = self.append_entry(APPROVAL_ENVELOPE_VERSION, EntryKind::Approval, json)?;
+        let receipt = AppendReceipt::from_append(appended.seq);
+        Ok((appended, receipt))
+    }
+
+    /// Append one `operator_action` entry (`v = 1`). Durable (and checkpointed) on return; the
+    /// Operator's control acts only after this succeeds (record-before-act, FR-010). On error
+    /// nothing more is accepted.
+    pub fn append_operator_action(
+        &mut self,
+        entry: &OperatorActionEntry,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        let appended = self.append_entry(
+            envelope_version_for(entry.v),
+            EntryKind::OperatorAction,
+            json,
+        )?;
+        let receipt = AppendReceipt::from_append(appended.seq);
+        Ok((appended, receipt))
+    }
+
+    /// Append one `operator_action` entry of body version 4 (envelope `v = 10`, feature 014): a
+    /// recovery action. Durable (and checkpointed) on return, before the Operator's choice acts.
+    pub fn append_recovery_action(
+        &mut self,
+        entry: &RecoveryActionEntry,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        let appended = self.append_entry(
+            OPERATOR_ACTION_ENVELOPE_VERSION_V4,
+            EntryKind::OperatorAction,
+            json,
+        )?;
+        let receipt = AppendReceipt::from_append(appended.seq);
+        Ok((appended, receipt))
+    }
+
+    /// Append one `recovery` entry (envelope `v = 10`, feature 014). Durable (and checkpointed)
+    /// on return; on error nothing more is accepted.
+    pub fn append_recovery(&mut self, entry: &RecoveryEntry) -> Result<Appended, TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        self.append_entry(RECOVERY_ENVELOPE_VERSION, EntryKind::Recovery, json)
+    }
+
+    /// Append one `ai_spend_event` entry (envelope `v = 9`, feature 012). Durable (and
+    /// checkpointed) on return; on error nothing more is accepted.
+    pub fn append_ai_spend_event(
+        &mut self,
+        entry: &AiSpendEventEntry,
+    ) -> Result<Appended, TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        self.append_entry(SPEND_ENTRY_VERSION, EntryKind::AiSpendEvent, json)
+    }
+
+    /// Append one `ai_spend_skip` entry (envelope `v = 9`, feature 012): a cycle the daily cap
+    /// skipped. Durable (and checkpointed) on return.
+    pub fn append_ai_spend_skip(
+        &mut self,
+        entry: &AiSpendSkipEntry,
+    ) -> Result<Appended, TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        self.append_entry(SPEND_ENTRY_VERSION, EntryKind::AiSpendSkip, json)
     }
 
     /// Append one `execution` entry (`v = 1`). Durable (and checkpointed) on return; on error
@@ -632,7 +795,14 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         EntryKind::Decision => serde_json::from_str::<DecisionRecord>(envelope.entry_bytes())
             .ok()
             .map(|r| r.candle_close_time),
-        EntryKind::Correction | EntryKind::RiskEvent | EntryKind::Execution => None,
+        EntryKind::Correction
+        | EntryKind::RiskEvent
+        | EntryKind::Execution
+        | EntryKind::Approval
+        | EntryKind::OperatorAction
+        | EntryKind::AiSpendEvent
+        | EntryKind::AiSpendSkip
+        | EntryKind::Recovery => None,
     };
     Ok(ChainHead {
         count: envelope.seq,
@@ -646,7 +816,7 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
 mod tests {
     use super::*;
     use crate::audit::record::{
-        Feed, Freshness, MarketSnapshot, Outcome, Trigger, Versions, WarmUp,
+        Feed, Freshness, MarketSnapshot, Outcome, Superseded, Trigger, Versions, WarmUp,
     };
     use crate::clock::ManualClock;
     use crate::ids::{IdGenerator, SequenceIdGenerator};
@@ -862,17 +1032,73 @@ mod tests {
     }
 
     #[test]
-    fn reopening_refuses_a_trail_with_a_partial_last_line() {
+    fn reopening_a_trail_with_a_partial_last_line_quarantines_it_and_continues() {
+        let f = Fixture::new();
+        let mut w = f.open().unwrap();
+        let first = w.append_decision(&record(&f.ids, 5)).unwrap();
+        drop(w);
+        let torn = b"{\"v\":1,\"seq\":2";
+        let mut file = OpenOptions::new().append(true).open(&f.trail).unwrap();
+        file.write_all(torn).unwrap();
+        drop(file);
+
+        let mut w = f.open().unwrap();
+        let q = w
+            .quarantined()
+            .expect("the torn tail was set aside")
+            .clone();
+        assert_eq!(std::fs::read(&q.quarantine_file).unwrap(), torn);
+        assert_eq!(q.byte_len, torn.len() as u64);
+        assert_eq!(
+            std::fs::metadata(&q.quarantine_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // The discard is recorded, chained to the last complete entry.
+        assert_eq!(w.head().count, 2);
+        let text = std::fs::read_to_string(&f.trail).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let recovery = Envelope::parse(lines[1]).unwrap();
+        assert_eq!(recovery.kind, EntryKind::Recovery);
+        assert_eq!(recovery.v, 10);
+        assert_eq!(recovery.prev, first.hash);
+        assert!(recovery.entry_bytes().contains("partial_record_discarded"));
+        // And the next append chains to it.
+        let entry = RecoveryEntry::new(
+            f.ids.next_id(),
+            f.ids.next_id(),
+            f.clock.now(),
+            RecoveryEvent::Superseded(Superseded {
+                by: f.ids.next_id(),
+            }),
+        );
+        let next = w.append_recovery(&entry).unwrap();
+        assert_eq!(next.seq, 3);
+        assert_eq!(w.head().last_hash, next.hash);
+    }
+
+    #[test]
+    fn reopening_never_quarantines_a_complete_line_that_does_not_chain() {
         let f = Fixture::new();
         let mut w = f.open().unwrap();
         w.append_decision(&record(&f.ids, 5)).unwrap();
+        w.append_decision(&record(&f.ids, 10)).unwrap();
         drop(w);
-        let mut file = OpenOptions::new().append(true).open(&f.trail).unwrap();
-        file.write_all(b"{\"v\":1,\"seq\":2").unwrap();
-        drop(file);
+        let text = std::fs::read_to_string(&f.trail).unwrap();
+        let mut bytes = text.replacen("no_action", "skipped_", 1).into_bytes();
+        bytes.extend_from_slice(b"{\"v\":1,\"seq\":3");
+        std::fs::write(&f.trail, &bytes).unwrap();
         let err = f.open().err().expect("must refuse");
         assert!(matches!(err, TrailError::Unreadable { .. }), "{err}");
-        assert!(err.to_string().contains("partly written"));
+        assert_eq!(std::fs::read(&f.trail).unwrap(), bytes, "not truncated");
+        let siblings = std::fs::read_dir(f.trail.parent().unwrap())
+            .unwrap()
+            .count();
+        assert!(siblings <= 2, "no quarantine file was created");
     }
 
     #[test]

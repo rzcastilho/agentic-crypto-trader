@@ -20,6 +20,12 @@ fn write_account(home: &Home, text: &str) -> PathBuf {
     let dir = config_dir(home);
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
+    // An Anthropic start needs every tier priced (012): add prices unless the test sets them.
+    let text = if text.contains("ai.price") {
+        text.to_owned()
+    } else {
+        format!("{text}\n{}", common::DEFAULT_PRICES)
+    };
     fs::write(&path, text).unwrap();
     path
 }
@@ -158,7 +164,7 @@ fn bounds_are_inclusive_where_the_contract_says() {
     drop(s);
     let s = home.start(&[
         "BTC/USDT",
-        "1h",
+        "15m",
         "--slippage",
         "4.99%",
         "--event-move",
@@ -285,7 +291,7 @@ fn layers_apply_command_line_over_env_over_profile_over_account_over_default() {
     drop(s);
 
     // Profile over account; event_move still from the account.
-    let s = home.start(&["BTC/USDT", "1h", "--profile", "bold"]);
+    let s = home.start(&["BTC/USDT", "15m", "--profile", "bold"]);
     let status = status_json(&home, &s.id);
     let slippage = setting(&status, "slippage");
     assert_eq!(slippage["value"], "0.3%");
@@ -301,7 +307,7 @@ fn layers_apply_command_line_over_env_over_profile_over_account_over_default() {
     let env_home = Home::new().with_env("ACTRADER_SLIPPAGE", "0.4%");
     write_account(&env_home, "slippage = \"0.2%\"\nevent_move = \"2%\"\n");
     write_profile(&env_home, "bold", "slippage = \"0.3%\"\n");
-    let s = env_home.start(&["BTC/USDT", "1h", "--profile", "bold"]);
+    let s = env_home.start(&["BTC/USDT", "5m", "--profile", "bold"]);
     let status = status_json(&env_home, &s.id);
     assert_eq!(setting(&status, "slippage")["value"], "0.4%");
     assert_eq!(
@@ -311,7 +317,7 @@ fn layers_apply_command_line_over_env_over_profile_over_account_over_default() {
     drop(s);
 
     // Command line over environment.
-    let s = env_home.start(&["BTC/USDT", "1h", "--profile", "bold", "--slippage", "0.5%"]);
+    let s = env_home.start(&["BTC/USDT", "30m", "--profile", "bold", "--slippage", "0.5%"]);
     let status = status_json(&env_home, &s.id);
     assert_eq!(setting(&status, "slippage")["value"], "0.5%");
     assert_eq!(

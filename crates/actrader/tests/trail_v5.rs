@@ -100,6 +100,7 @@ fn format_5_requires_a_non_empty_provider_and_older_formats_forbid_it() {
     // Format 4 with a name, and without one.
     let mut old = rig.v5(0);
     old.base.base.versions.record_format = 4;
+    old.strategy_choice = None;
     assert_eq!(old.to_json().unwrap_err().field, "usage.provider");
     for usage in &mut old.base.base.usage {
         usage.provider = None;
@@ -127,6 +128,7 @@ fn older_entries_followed_by_format_5_read_and_verify() {
     let mut writer = rig.writer();
     let mut v4 = decision_v5(&rig.ids, built.instance_id, 4, V2Kind::Declined);
     v4.base.base.versions.record_format = 4;
+    v4.strategy_choice = None;
     for usage in &mut v4.base.base.usage {
         usage.provider = None;
     }
@@ -162,6 +164,7 @@ fn a_format_4_decision_is_refused_after_a_format_5_one() {
     writer.append_decision_v4(&rig.v5(0)).unwrap();
     let mut old = rig.v5(1);
     old.base.base.versions.record_format = 4;
+    old.strategy_choice = None;
     for usage in &mut old.base.base.usage {
         usage.provider = None;
     }
@@ -185,15 +188,15 @@ fn an_envelope_that_disagrees_with_its_body_is_unreadable() {
 }
 
 #[test]
-fn format_6_is_an_unsupported_version() {
+fn format_7_is_an_unsupported_version() {
     let rig = Rig::new();
     rig.writer().append_decision_v4(&rig.v5(0)).unwrap();
-    modify_line(&rig.trail, 0, |l| l.replacen("\"v\":5", "\"v\":6", 1));
+    modify_line(&rig.trail, 0, |l| l.replacen("\"v\":5", "\"v\":11", 1));
     let report = verify(&rig.instance, &rig.trail, &rig.checkpoint, None);
     assert_eq!(report.result, VerifyResult::Fail, "{report:#?}");
     let failure = report.failure.unwrap();
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
-    assert_eq!(failure.format_version, Some(6));
+    assert_eq!(failure.format_version, Some(11));
 }
 
 #[test]

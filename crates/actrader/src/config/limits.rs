@@ -357,6 +357,364 @@ pub fn check_approval_expiry_vs_interval(
     ))
 }
 
+/// The ten per-Instance keys shown on the settings page and kept in a page-saved profile
+/// (data-model.md §1), in display order.
+pub const INSTANCE_KEYS: [LimitKey; 10] = [
+    LimitKey::RiskPerTrade,
+    LimitKey::PositionValueCap,
+    LimitKey::MinRewardToRisk,
+    LimitKey::LiquidityFraction,
+    LimitKey::EntriesPerDay,
+    LimitKey::InstanceDailyLoss,
+    LimitKey::InstanceDrawdown,
+    LimitKey::SpreadLimit,
+    LimitKey::PlacementWindow,
+    LimitKey::ApprovalExpiry,
+];
+
+/// Bounds and default of one limit for one Instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceBounds {
+    pub tightest: Decimal,
+    pub default: Decimal,
+    pub loosest: Decimal,
+}
+
+impl InstanceBounds {
+    fn low(&self) -> Decimal {
+        self.tightest.min(self.loosest)
+    }
+
+    fn high(&self) -> Decimal {
+        self.tightest.max(self.loosest)
+    }
+}
+
+/// The table row, with the approval-expiry bound narrowed to the interval (FR-005).
+pub fn bounds_for(key: LimitKey, interval: Interval) -> InstanceBounds {
+    let spec = key.spec();
+    if key == LimitKey::ApprovalExpiry {
+        return InstanceBounds {
+            tightest: spec.tightest,
+            default: effective_approval_expiry_default(interval),
+            loosest: interval_minutes(interval).min(spec.loosest),
+        };
+    }
+    InstanceBounds {
+        tightest: spec.tightest,
+        default: spec.default,
+        loosest: spec.loosest,
+    }
+}
+
+/// Why a settings form field was not read as a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FormError {
+    #[error("enter a number")]
+    NotANumber,
+    #[error("enter a whole number")]
+    NotWhole,
+    #[error("use at most {max} decimal places")]
+    TooPrecise { max: u32 },
+}
+
+/// Largest number of decimal places a form value of this key may carry.
+fn form_scale(key: LimitKey) -> u32 {
+    match key.spec().unit {
+        Unit::Percent | Unit::Ratio => 2,
+        Unit::Seconds | Unit::Minutes | Unit::Count => 0,
+    }
+}
+
+/// Read a settings form field: the number alone, no unit suffix, sign, exponent or padding
+/// (FR-007). Bounds are not checked here.
+pub fn parse_form(key: LimitKey, text: &str) -> Result<LimitValue, FormError> {
+    let max = form_scale(key);
+    if max == 0
+        && text.contains('.')
+        && plain_number(text.split('.').next().unwrap_or(""), false).is_some()
+    {
+        return Err(FormError::NotWhole);
+    }
+    let value = plain_number(text, max > 0).ok_or(FormError::NotANumber)?;
+    if value.scale() > max {
+        return Err(FormError::TooPrecise { max });
+    }
+    Ok(value)
+}
+
+/// A value outside the bounds, naming the bound it crossed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundRefusal {
+    pub key: LimitKey,
+    pub value: Decimal,
+    /// The violated edge: the loosest bound when too loose, the tightest when too tight.
+    pub bound: Decimal,
+}
+
+/// Inclusive bounds check against the Instance's interval-adjusted bounds.
+pub fn check_bounds_at(
+    key: LimitKey,
+    value: LimitValue,
+    interval: Interval,
+) -> Result<(), BoundRefusal> {
+    let bounds = bounds_for(key, interval);
+    if (bounds.low()..=bounds.high()).contains(&value) {
+        return Ok(());
+    }
+    let bound = if value > bounds.high() {
+        bounds.high()
+    } else {
+        bounds.low()
+    };
+    Err(BoundRefusal { key, value, bound })
+}
+
+/// How a change moves a limit relative to the value in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Loosen,
+    Tighten,
+    Unchanged,
+}
+
+/// Loosening is moving toward the loosest bound, whichever way that points (R3, R4).
+pub fn direction(key: LimitKey, in_force: LimitValue, new: LimitValue) -> ChangeKind {
+    let spec = key.spec();
+    let higher_is_looser = spec.loosest > spec.tightest;
+    match new.cmp(&in_force) {
+        std::cmp::Ordering::Equal => ChangeKind::Unchanged,
+        std::cmp::Ordering::Greater if higher_is_looser => ChangeKind::Loosen,
+        std::cmp::Ordering::Less if !higher_is_looser => ChangeKind::Loosen,
+        _ => ChangeKind::Tighten,
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    //! Expected bounds, defaults and precision are literals transcribed from spec.md FR-005
+    //! (RP-9); they are never read from `LIMITS`, so a wrong table value fails here (SC-001).
+    use super::*;
+
+    fn dec(s: &str) -> Decimal {
+        s.parse().unwrap()
+    }
+
+    /// (key, tightest, default, loosest, one step inside tight, one inside loose,
+    /// one beyond tight, one beyond loose)
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+
+    const ROWS: [Row; 10] = [
+        (
+            "risk_per_trade",
+            "0.1",
+            "1",
+            "2",
+            "0.11",
+            "1.99",
+            "0.09",
+            "2.01",
+        ),
+        (
+            "position_value_cap",
+            "10",
+            "100",
+            "100",
+            "10.01",
+            "99.99",
+            "9.99",
+            "100.01",
+        ),
+        (
+            "min_reward_to_risk",
+            "3.0",
+            "1.5",
+            "1.0",
+            "2.99",
+            "1.01",
+            "3.01",
+            "0.99",
+        ),
+        (
+            "liquidity_fraction",
+            "0.1",
+            "1",
+            "5",
+            "0.11",
+            "4.99",
+            "0.09",
+            "5.01",
+        ),
+        ("entries_per_day", "1", "4", "12", "2", "11", "0", "13"),
+        (
+            "instance_daily_loss",
+            "1",
+            "3",
+            "5",
+            "1.01",
+            "4.99",
+            "0.99",
+            "5.01",
+        ),
+        (
+            "instance_drawdown",
+            "3",
+            "8",
+            "15",
+            "3.01",
+            "14.99",
+            "2.99",
+            "15.01",
+        ),
+        (
+            "spread_limit",
+            "0.05",
+            "0.2",
+            "1",
+            "0.06",
+            "0.99",
+            "0.04",
+            "1.01",
+        ),
+        (
+            "placement_window",
+            "10",
+            "60",
+            "120",
+            "11",
+            "119",
+            "9",
+            "121",
+        ),
+        (
+            "approval_expiry",
+            "1",
+            "30",
+            "1440",
+            "2",
+            "1439",
+            "0",
+            "1441",
+        ),
+    ];
+
+    #[test]
+    fn instance_keys_are_the_ten_per_instance_limits() {
+        let names: Vec<_> = INSTANCE_KEYS.iter().map(|k| k.key()).collect();
+        let want: Vec<_> = ROWS.iter().map(|r| r.0).collect();
+        let mut a = names.clone();
+        let mut b = want.clone();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn bounds_hold_on_both_sides_of_every_limit() {
+        for (name, tight, default, loose, in_tight, in_loose, out_tight, out_loose) in ROWS {
+            let key = LimitKey::from_key(name).unwrap();
+            // a daily interval leaves approval_expiry at its widest
+            let b = bounds_for(key, Interval::D1);
+            assert_eq!(b.tightest, dec(tight), "{name} tightest");
+            assert_eq!(b.default, dec(default), "{name} default");
+            assert_eq!(b.loosest, dec(loose), "{name} loosest");
+            for ok in [tight, loose, in_tight, in_loose] {
+                assert!(
+                    check_bounds_at(key, dec(ok), Interval::D1).is_ok(),
+                    "{name} {ok}"
+                );
+            }
+            for (bad, edge) in [(out_tight, tight), (out_loose, loose)] {
+                let refusal = check_bounds_at(key, dec(bad), Interval::D1).unwrap_err();
+                assert_eq!(refusal.bound, dec(edge), "{name} {bad}");
+                assert_eq!(refusal.value, dec(bad));
+            }
+        }
+    }
+
+    #[test]
+    fn approval_expiry_bound_follows_the_interval() {
+        let key = LimitKey::ApprovalExpiry;
+        let b = bounds_for(key, Interval::M5);
+        assert_eq!(
+            (b.tightest, b.default, b.loosest),
+            (dec("1"), dec("5"), dec("5"))
+        );
+        assert!(check_bounds_at(key, dec("5"), Interval::M5).is_ok());
+        assert_eq!(
+            check_bounds_at(key, dec("6"), Interval::M5)
+                .unwrap_err()
+                .bound,
+            dec("5")
+        );
+        let b = bounds_for(key, Interval::H1);
+        assert_eq!((b.default, b.loosest), (dec("30"), dec("60")));
+    }
+
+    #[test]
+    fn form_rejects_everything_but_a_plain_number() {
+        let key = LimitKey::RiskPerTrade;
+        for bad in [
+            "", "abc", "-1", "0.123", "1e2", "1%", " 1", "1.", ".5", "+1",
+        ] {
+            assert!(parse_form(key, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            parse_form(key, "0.123"),
+            Err(FormError::TooPrecise { max: 2 })
+        );
+        assert_eq!(parse_form(key, "0.12"), Ok(dec("0.12")));
+        assert_eq!(parse_form(key, "1"), Ok(dec("1")));
+    }
+
+    #[test]
+    fn form_scale_follows_the_limit_precision() {
+        let ratio = LimitKey::MinRewardToRisk;
+        assert_eq!(parse_form(ratio, "1.25"), Ok(dec("1.25")));
+        assert_eq!(
+            parse_form(ratio, "1.255"),
+            Err(FormError::TooPrecise { max: 2 })
+        );
+        for key in [
+            LimitKey::EntriesPerDay,
+            LimitKey::PlacementWindow,
+            LimitKey::ApprovalExpiry,
+        ] {
+            assert_eq!(parse_form(key, "12"), Ok(dec("12")));
+            assert_eq!(parse_form(key, "1.5"), Err(FormError::NotWhole), "{key:?}");
+            assert_eq!(parse_form(key, "abc"), Err(FormError::NotANumber));
+        }
+        assert_eq!(parse_form(LimitKey::SpreadLimit, "0.05"), Ok(dec("0.05")));
+    }
+
+    #[test]
+    fn direction_follows_the_loosest_bound() {
+        let rr = LimitKey::MinRewardToRisk;
+        assert_eq!(direction(rr, dec("1.5"), dec("1.2")), ChangeKind::Loosen);
+        assert_eq!(direction(rr, dec("1.5"), dec("2.0")), ChangeKind::Tighten);
+        assert_eq!(
+            direction(rr, dec("1.5"), dec("1.50")),
+            ChangeKind::Unchanged
+        );
+        let risk = LimitKey::RiskPerTrade;
+        assert_eq!(direction(risk, dec("1"), dec("1.5")), ChangeKind::Loosen);
+        assert_eq!(direction(risk, dec("1"), dec("0.5")), ChangeKind::Tighten);
+        // the default of the position cap is already its loosest value
+        let cap = LimitKey::PositionValueCap;
+        assert_eq!(direction(cap, dec("100"), dec("50")), ChangeKind::Tighten);
+        assert_eq!(direction(cap, dec("50"), dec("100")), ChangeKind::Loosen);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

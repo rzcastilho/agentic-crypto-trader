@@ -99,6 +99,78 @@ pub const TERMS: &[(&str, &str)] = &[
         "approval_expiry",
         "How long an approved entry stays valid before it is dropped because the market has moved on.",
     ),
+    (
+        "autonomy_threshold",
+        "The largest order value the Instance may place without asking you. A larger entry waits for your approval; raising the threshold asks you to confirm.",
+    ),
+    (
+        "order_value",
+        "What an entry would cost before fees: its quantity times its reference price, in the quote currency.",
+    ),
+    (
+        "approval_request",
+        "An entry that passed the Policy Engine but is above your autonomy threshold, so it waits for you. Nothing is placed until you approve it.",
+    ),
+    (
+        "reduced_quantity",
+        "Approving a smaller quantity than proposed. Only the quantity changes; the price, stop, and target stay as proposed.",
+    ),
+    (
+        "expired",
+        "A request nobody decided in time. It ends at the next candle close or after 30 minutes, whichever comes first, and nothing is placed.",
+    ),
+    (
+        "kill-switch",
+        "A control that stops all trading on this Instance at once. Pending entries are cancelled and no new cycle runs; you choose whether an open position is kept or sold.",
+    ),
+    (
+        "killed",
+        "The Instance is stopped by you and stays quiet: nothing is entered and no cycle runs until you resume it. A kept position still has its stop and target.",
+    ),
+    (
+        "keep-positions",
+        "Kill the Instance but leave an open position as it is, with its stop and target at full size. You decide later what to do with it.",
+    ),
+    (
+        "flatten",
+        "Sell the whole open position at the market price now. It ends when the sale is confirmed; until then the position is not yet sold.",
+    ),
+    (
+        "dust",
+        "A small amount left over that is below the exchange's minimum order size, so it cannot be sold. It is reported and left alone.",
+    ),
+    (
+        "peak",
+        "The highest value the Instance has reached so far. A drawdown is measured from it, so resuming after a drawdown halt asks whether to reset it.",
+    ),
+    (
+        "resume-condition",
+        "What has to happen before a halted or killed Instance may trade again, such as the daily reset or your explicit resume.",
+    ),
+    (
+        "operator-initiated",
+        "Marks a record that came from your own control on the position or a cycle, not from the agents' decision. Kill switch marks a kill.",
+    ),
+    (
+        "strategy-profile",
+        "The named way the Strategist approaches a trade: trend following, mean reversion, breakout, or discretionary, where it picks one of those itself. The risk limits apply the same under every profile.",
+    ),
+    (
+        "model-tier",
+        "How capable, and how costly, the AI model for one agent role is: fast, balanced, or advanced. A different tier changes what each cycle costs, not what the Policy Engine allows.",
+    ),
+    (
+        "configuration-profile",
+        "A saved set of the fifteen settings you can start another Instance with. Saving it does not change the Instance you are looking at.",
+    ),
+    (
+        "pending-change",
+        "A change you confirmed that has not taken effect yet. It starts at the next candle close, or when the next cycle begins, whichever comes first.",
+    ),
+    (
+        "loosening",
+        "A change that lets the Instance risk more than before, such as a higher loss limit. You are asked to confirm it, and the confirmation states what it can cost in the quote currency.",
+    ),
 ];
 
 /// The help text of `term`, if it has one.
@@ -142,9 +214,67 @@ mod tests {
             wanted.push(match rule {
                 HaltRule::InstanceDailyLoss => "instance_daily_loss",
                 HaltRule::InstanceDrawdown => "instance_drawdown",
+                HaltRule::AiSpendDailyCap => "ai_spend_daily_cap",
+                HaltRule::AiSpend30Day => "ai_spend_30_day",
+                HaltRule::Unreconciled { .. } => "unreconciled",
             });
         }
         for term in wanted {
+            let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
+            assert!(
+                (1..=2).contains(&sentences(text)),
+                "{term}: {} sentences",
+                sentences(text)
+            );
+        }
+    }
+
+    #[test]
+    fn the_approval_terms_have_a_short_entry() {
+        for term in [
+            "autonomy_threshold",
+            "order_value",
+            "approval_request",
+            "reduced_quantity",
+            "expired",
+        ] {
+            let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
+            assert!((1..=2).contains(&sentences(text)), "{term}");
+        }
+    }
+
+    #[test]
+    fn the_operator_control_terms_have_a_short_entry() {
+        // "drawdown" predates feature 010; the rest are its new terms.
+        for term in [
+            "kill-switch",
+            "killed",
+            "keep-positions",
+            "flatten",
+            "dust",
+            "peak",
+            "drawdown",
+            "resume-condition",
+            "operator-initiated",
+        ] {
+            let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
+            assert!(
+                (1..=2).contains(&sentences(text)),
+                "{term}: {} sentences",
+                sentences(text)
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_and_profile_terms_have_a_short_entry() {
+        for term in [
+            "strategy-profile",
+            "model-tier",
+            "configuration-profile",
+            "pending-change",
+            "loosening",
+        ] {
             let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
             assert!(
                 (1..=2).contains(&sentences(text)),

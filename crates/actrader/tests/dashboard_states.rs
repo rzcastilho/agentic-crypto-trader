@@ -174,3 +174,114 @@ async fn the_disconnected_banner_is_in_the_page_hidden() {
         "{body}"
     );
 }
+
+// ---- feature 009 US2.8: the threshold control says why it cannot be used ---------------------
+
+async fn threshold_state(d: &LiveDashboard) -> serde_json::Value {
+    let state: serde_json::Value =
+        serde_json::from_str(&aget(d.addr, "/api/state").await.body).expect("state json");
+    state["threshold"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_threshold_control_is_enabled_for_a_running_instance_with_rules() {
+    let (d, body) = page_of(Fixture::new(), Some(market_view(Some("64210"), false))).await;
+    let t = threshold_state(&d).await;
+    assert_eq!(t["enabled"], true, "{t}");
+    assert_eq!(t["value"], "unlimited");
+    assert_eq!(t["source"], "default");
+    assert!(t["allowed_decimals"].is_u64(), "{t}");
+    assert_eq!(field_text(&body, "threshold-value"), "unlimited");
+    assert_eq!(field_text(&body, "threshold-disabled"), "");
+    assert!(body.contains("id=\"threshold-form\""), "{body}");
+    assert!(!body.contains(
+        "id=\"threshold-input\" type=\"text\" inputmode=\"decimal\" autocomplete=\"off\" disabled"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_threshold_control_is_disabled_with_a_reason_until_the_rules_are_loaded() {
+    let (d, body) = page_of(Fixture::new(), None).await;
+    let t = threshold_state(&d).await;
+    assert_eq!(t["enabled"], false, "{t}");
+    assert!(t["allowed_decimals"].is_null());
+    let reason = field_text(&body, "threshold-disabled");
+    assert!(reason.contains("trading rules are not loaded"), "{reason}");
+    assert!(body.contains("autocomplete=\"off\" disabled"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_threshold_control_is_disabled_with_a_reason_when_the_instance_is_stopped() {
+    let fixture = Fixture::new().with_paper_account(&paper_file("357.90", true));
+    fixture.write_record("stopped", Some("2026-12-21T09:30:00Z"));
+    let (d, body) = page_of(fixture, Some(market_view(Some("64210"), false))).await;
+    let t = threshold_state(&d).await;
+    assert_eq!(t["enabled"], false, "{t}");
+    let reason = field_text(&body, "threshold-disabled");
+    assert!(reason.contains("not running"), "{reason}");
+    // The value and its history stay visible.
+    assert_eq!(field_text(&body, "threshold-value"), "unlimited");
+    assert!(body.contains("id=\"threshold-history\""));
+}
+
+#[test]
+fn a_disconnected_page_locks_the_threshold_control_and_dismiss_sends_nothing() {
+    let js = include_str!("../src/dashboard/assets/app.js");
+    assert!(js.contains("function lockThreshold"));
+    assert!(js.contains("setTimeout(lockThreshold"));
+    // The confirmation text is the server's and goes in as text, never markup.
+    assert!(js.contains("getElementById('threshold-confirm-text').textContent = b.text"));
+    let dismiss = js
+        .split("getElementById('threshold-confirm-no')")
+        .nth(1)
+        .expect("dismiss handler");
+    let dismiss = &dismiss[..dismiss.find("});").unwrap()];
+    assert!(!dismiss.contains("fetch("), "{dismiss}");
+}
+
+/// FR-018 (feature 011): the settings page locks every control while the stream is stale or
+/// disconnected, shows the dashboard's own explanation, and a submit on a locked control sends
+/// nothing and queues nothing.
+#[test]
+fn a_disconnected_page_locks_every_settings_control_and_a_locked_submit_sends_nothing() {
+    let js = include_str!("../src/dashboard/assets/app.js");
+    assert!(js.contains("function lockSettings"));
+    assert!(js.contains("setTimeout(lockSettings"));
+    assert!(js.contains(".setting-form input, .setting-form button"));
+    // The explanation text is the dashboard's, shown where the result goes, and goes in as text.
+    assert!(js.contains("Live updates stopped"));
+    let submit = js
+        .split("function submitSetting")
+        .nth(1)
+        .expect("submit handler");
+    let submit = &submit[..submit.find("window.fetch(").expect("one fetch")];
+    // Everything before the first request is the lock check: it returns before any fetch.
+    assert!(
+        submit.contains("if (settingsLocked()) { lockSettings(); return; }"),
+        "{submit}"
+    );
+    // Nothing is stored for later: no timer, no queue, no storage.
+    let whole = js.split("function submitSetting").nth(1).unwrap();
+    let whole = &whole[..whole.find("function refreshSettings").unwrap()];
+    for forbidden in ["setTimeout", "localStorage", "queue", "retry"] {
+        assert!(!whole.contains(forbidden), "{forbidden}");
+    }
+}
+
+/// A page opened before any request exists renders the card empty, so the script must name the
+/// asset in the reduced-quantity label when a request arrives.
+#[test]
+fn the_page_script_names_the_asset_of_a_request_that_arrives_after_the_page_loaded() {
+    let page = include_str!("../src/dashboard/instance_page.rs");
+    assert!(
+        page.contains("data-field=\\\"approval-base\\\""),
+        "no element to fill"
+    );
+    let js = include_str!("../src/dashboard/assets/app.js");
+    assert!(js.contains("setField('approval-base'"), "never filled");
+    // Card values are addressed by `data-field`; none of them has an id to look up.
+    for name in ["approval-pair", "approval-entry-bound"] {
+        let by_id = format!("getElementById('{name}')");
+        assert!(!js.contains(&by_id), "{by_id} finds nothing");
+    }
+}

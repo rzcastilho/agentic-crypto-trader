@@ -15,11 +15,14 @@ use tokio::task::JoinHandle;
 use super::activity::ActivityLog;
 use super::chart;
 use super::view::{self, InstanceViewState, Integrity};
+use crate::approval::desk::DeskHandle;
+use crate::approval::fold::{ApprovalFold, fold_trail as approval_fold_trail};
 use crate::audit::ai_availability_file;
 use crate::audit::cycle::SharedAudit;
 use crate::audit::latest;
 use crate::audit::records::{RecordIndex, RecordsError};
 use crate::audit::risk_state_file;
+use crate::audit::spend_entry::CycleMode;
 use crate::audit::trades::{Trades, fold_trail};
 use crate::audit::verify;
 use crate::clock::Clock;
@@ -58,6 +61,9 @@ pub enum DashboardSource {
         activity: ActivityLog,
         /// The latest [`InstanceViewState`] the refresher published; `None` until the first.
         state: watch::Receiver<Option<Arc<InstanceViewState>>>,
+        /// The approval desk of the running Instance; the state-changing routes talk to it.
+        /// `None` where no Instance runs behind the dashboard (tests of the dashboard alone).
+        desk: Option<DeskHandle>,
     },
     Stored {
         record: Box<Record>,
@@ -84,6 +90,23 @@ impl DashboardSource {
         matches!(self, Self::Live { .. })
     }
 
+    /// The approval desk of the running Instance; `None` for a stored source, and for a live one
+    /// that has no Instance behind it.
+    pub fn desk(&self) -> Option<&DeskHandle> {
+        match self {
+            Self::Live { desk, .. } => desk.as_ref(),
+            Self::Stored { .. } => None,
+        }
+    }
+
+    /// The live market view; `None` for a stored source, or before the first one.
+    pub fn market_view(&self) -> Option<MarketView> {
+        match self {
+            Self::Live { market, .. } => market.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            Self::Stored { .. } => None,
+        }
+    }
+
     /// The refresher's published state; `None` for a stored source, which has no live feed.
     /// The activity feed of a live source; `None` for a stored one (nothing is happening).
     pub fn activity(&self) -> Option<&ActivityLog> {
@@ -108,6 +131,21 @@ impl DashboardSource {
         }
     }
 
+    /// What a threshold needs of the market: the quote currency (from the Instance's pair) and
+    /// the decimals the quote price allows, `None` until the trading rules are loaded.
+    pub fn quote_context(&self) -> (String, Option<u32>) {
+        let quote = self.record().pair.quote().to_owned();
+        let precision = match self {
+            Self::Live { market, .. } => market
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|view| view.rules.price_increment.normalize().scale()),
+            Self::Stored { .. } => None,
+        };
+        (quote, precision)
+    }
+
     /// The lifecycle record as of now (a copy).
     pub fn record(&self) -> Record {
         match self {
@@ -120,12 +158,18 @@ impl DashboardSource {
 /// Reads that are repeated every refresh, kept between refreshes so that only changed files are
 /// read again: the record index extends incrementally, and the trail and candle files are
 /// re-decoded only when their length changed.
+/// How the latest cycle ran against the AI spend controls, and why it escalated.
+type LatestCycleMode = (CycleMode, Option<String>);
+
 #[derive(Default)]
 pub struct Gatherer {
     index: Option<RecordIndex>,
     trades: Option<(u64, Trades)>,
+    approvals: Option<(u64, ApprovalFold)>,
+    control: Option<(u64, crate::control::fold::ControlFold)>,
     candles: Option<(u64, Vec<Candle>)>,
     evaluation: Option<(u64, Option<PolicyEvaluation>)>,
+    cycle_mode: Option<(u64, Option<LatestCycleMode>)>,
     integrity: Option<Verified>,
 }
 
@@ -232,6 +276,19 @@ impl Gatherer {
         self.evaluation.as_ref().and_then(|(_, e)| e.clone())
     }
 
+    /// How the latest cycle ran against the AI spend controls, re-read only when the trail grew.
+    fn latest_cycle_mode(&mut self, trail: &Path, trail_len: u64) -> Option<LatestCycleMode> {
+        if self
+            .cycle_mode
+            .as_ref()
+            .is_none_or(|(len, _)| *len != trail_len)
+        {
+            let latest = latest::latest_cycle_mode(trail).ok().flatten();
+            self.cycle_mode = Some((trail_len, latest));
+        }
+        self.cycle_mode.as_ref().and_then(|(_, m)| m.clone())
+    }
+
     /// Build the live view from the Instance's files and shared state. Read-only: nothing is
     /// written and nothing is sent to the execution task (FR-003).
     pub fn gather(
@@ -282,6 +339,23 @@ impl Gatherer {
             }
             None => self.index = RecordIndex::build(&trail).ok(),
         }
+        if self
+            .approvals
+            .as_ref()
+            .is_none_or(|(len, _)| *len != trail_len)
+        {
+            let folded = approval_fold_trail(&trail, record.mode)
+                .unwrap_or_else(|_| ApprovalFold::new(record.mode));
+            self.approvals = Some((trail_len, folded));
+        }
+        if self
+            .control
+            .as_ref()
+            .is_none_or(|(len, _)| *len != trail_len)
+        {
+            let folded = crate::control::fold::fold_trail(&trail).unwrap_or_default();
+            self.control = Some((trail_len, folded));
+        }
         let integrity = self.integrity(record, records_dir, &trail, trail_len, now, previous);
         let paper = PaperView::read(
             records_dir,
@@ -302,6 +376,7 @@ impl Gatherer {
         }
         let risk_state = risk_state_file::read(records_dir).ok().flatten();
         let latest = self.latest_evaluation(&trail, trail_len);
+        let cycle_mode = self.latest_cycle_mode(&trail, trail_len);
         let ai = ai_availability_file::report(records_dir, record.state);
         let limits = limits_of(record);
         let stored = self.candles.as_ref().map_or(&[][..], |(_, c)| c.as_slice());
@@ -329,9 +404,14 @@ impl Gatherer {
                 now,
                 risk_state: risk_state.as_ref(),
                 latest: latest.as_ref(),
+                cycle_mode: cycle_mode
+                    .as_ref()
+                    .map(|(mode, why)| (*mode, why.as_deref())),
                 ai: ai.as_ref(),
                 limit_of: &|key| limits(key),
                 integrity,
+                approval: self.approvals.as_ref().map(|(_, fold)| fold),
+                control: self.control.as_ref().map(|(_, fold)| fold),
             },
             previous,
         )
@@ -398,6 +478,19 @@ pub fn live(
     clock: Arc<dyn Clock>,
     activity: ActivityLog,
 ) -> (DashboardSource, JoinHandle<()>) {
+    live_with_desk(record, market, audit, records_dir, clock, activity, None)
+}
+
+/// [`live`] with the approval desk of the Instance behind the dashboard.
+pub fn live_with_desk(
+    record: SharedRecord,
+    market: SharedMarket,
+    audit: SharedAudit,
+    records_dir: PathBuf,
+    clock: Arc<dyn Clock>,
+    activity: ActivityLog,
+    desk: Option<DeskHandle>,
+) -> (DashboardSource, JoinHandle<()>) {
     let (tx, rx) = watch::channel(None::<Arc<InstanceViewState>>);
     let source = DashboardSource::Live {
         record: Arc::clone(&record),
@@ -407,6 +500,7 @@ pub fn live(
         clock: Arc::clone(&clock),
         activity,
         state: rx,
+        desk,
     };
     let task = tokio::spawn(async move {
         let mut gatherer = Gatherer::default();

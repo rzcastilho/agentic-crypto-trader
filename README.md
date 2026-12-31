@@ -16,6 +16,9 @@ actrader verify <id> --json    # one document, shaped by the verify-report schem
 actrader record show <id>      # the latest Decision Record: agents, proposal, verdicts, outcome
 actrader record show <id> --id <record-id> [--json]
 actrader dashboard <id>        # reopen a stopped Instance's dashboard, read-only (Ctrl-C to exit)
+actrader start BTC/USDT 1h --fresh                 # paper only: a new Instance and simulated account
+actrader start BTC/USDT 1h --allocation 500 --on-difference resume-previous|start-fresh
+actrader reconcile <id> [--json]  # re-run reconciliation on a running Instance (clears an unsure halt)
 ```
 
 `start` refuses a pair the exchange does not list or does not trade on spot (exit 2, with the
@@ -64,6 +67,62 @@ are unchanged):
 
 A Market header reading `not current` means the snapshot is older than 5 s or its owner is gone.
 The dashboard shows the same fields.
+
+## Restart and recovery
+
+`start` on the same exchange, pair, interval and mode as an earlier Instance **resumes** that
+Instance: same id, position, stops, risk state and simulated account. It does not matter whether
+the earlier process was stopped, killed, crashed or its machine slept. Before the first decision
+cycle recovery reads what the Instance knew, asks the exchange what happened while it was away,
+settles every order that was in flight, and prints a **recovery summary**. A killed process shows as
+`Failed  stopped unexpectedly, offline since …` in `list` and `status` until it is resumed.
+
+The first four lines of the summary are fixed, in this order: `offline:` (when and for how long),
+`position:` (open size, stop and target, confirmed or not), `state:` (Running or Halted, and why)
+and `action needed:` (`none`, or the one thing to do). Detail lines follow: how it stopped, fills
+and stop/target triggers found, orders looked up or cancelled, approvals expired, skipped cycles,
+a daily reset that happened while down and partial records set aside. No cycle is run late and no
+order is placed twice.
+
+| Start | Result |
+|-------|--------|
+| no earlier Instance | a new one |
+| earlier Instance still running | nothing changes, exit 1, the message names its id and dashboard address |
+| earlier Instance not running | resume |
+| `--allocation`, `--profile` or `--strategy-profile` differs from the earlier settings | at a terminal, a question (1 resume with previous settings, 2 start fresh); with no terminal, exit 2 with nothing changed unless `--on-difference resume-previous` or `start-fresh` is given |
+| `--fresh` (paper only; live mode exits 2) | a new Instance and account; the earlier one is marked superseded, its records stay readable and its open position is left behind, not closed |
+
+`--on-difference resume-previous` resumes with the earlier settings and lists the requested values
+that were not applied.
+
+When recovery cannot explain a difference (an order intent it cannot settle, records and exchange
+that disagree, an unreadable state file, a clock behind the last recorded time) the Instance is
+**Halted**: no new entry, any resting stop stays, and an open position without one is sold. The
+message says what failed, what was done and what to do. `resume` does not clear this halt; fix the
+cause and run `actrader reconcile <id>`, or stop the Instance and `start --fresh`.
+
+With no connection at start, the Instance runs with entries held ("reconciliation pending") and
+retries every 15 s. A gap in the 15-second liveness record while running (the machine slept, the
+network dropped) is an **offline period**: the skipped cycles are listed and reconciliation runs
+again before the next cycle. A sibling Instance that stops unexpectedly raises a Warning in the
+account alerts; Instances never touch each other's records.
+
+Recovery never calls a model and runs without any provider, news or notification service. The
+dashboard shows the latest summary on the front page, with a dismiss button and a reconcile button
+for an unsure halt.
+
+### Recovery record files
+
+```text
+<state>/instances/<id>.json                       lifecycle record, schema version 2 (superseded_by, orderly_stop, last_liveness_at, recovery)
+<state>/instances/keys/<hash>.lock                 one owner per exchange, pair, interval and mode
+<state>/records/<id>/venue.jsonl                   simulated venue record: every order the Instance sent and its outcome (0600)
+<state>/records/<id>/liveness/<YYYY-MM-DD>.jsonl   15 s liveness ticks, daily segments (0600)
+<state>/records/<id>/*.quarantine-<ts>             exact bytes of a torn final record, set aside (0600)
+```
+
+`trail.jsonl` is record format 10: it adds the `recovery` entry (the summary), order `intent` and
+`intent_resolved` events and the new skip reasons. Older Instances stay readable.
 
 ## Audit trail
 
@@ -143,6 +202,7 @@ An `[ai]` table in the account or profile configuration (the same layers as the 
 ```toml
 [ai]
 provider = "anthropic"                    # or "claude_code", see "Claude Code provider"
+daily_spend_cap = "3.60"                  # most AI spend per UTC day, in the quote asset
 
 [ai.model]
 standard = "claude-sonnet-5-5"            # analysts
@@ -155,6 +215,36 @@ market_analyst = "standard"               # move a role to another tier
 input_per_mtok = "3"
 output_per_mtok = "15"
 ```
+
+### AI spend controls
+
+Every Instance has a daily cap on what its agents may spend. Set it with `ai.daily_spend_cap` in a
+configuration layer or with `actrader start <PAIR> <INTERVAL> --ai-daily-cap <AMOUNT>` (the option
+wins). It is a positive amount with at most two decimal places, not above the allocation; zero,
+negative, malformed or too large is refused at start with the reason on stderr. With no cap given,
+the startup summary shows a proposed one, labelled "proposed from interval". A cap is never off.
+
+- **Prices are required to enforce a cap.** The cost of a request is `tokens × ai.price.<tier>.*`
+  in the quote asset (convert yourself if your provider bills in another currency). With the
+  Anthropic provider every tier in use must be priced or `start` is refused. With the
+  `claude_code` provider unpriced tiers are allowed: the cap is then "not enforced" (or "partly
+  enforced" when only some tiers are priced) and `status` and the startup summary say so.
+- **Daily cap reached.** No agent is invoked for a new entry until 00:00 UTC; the Instance still
+  looks after an open position with a smaller set of agents and its stops, which are never
+  paused. Raising the cap takes effect from the next cycle and asks for the settings-page
+  confirmation, which states the most the Instance may then spend per day. Lowering needs none.
+- **30-day spend.** AI spend over the rolling 30 days raises a warning above 2 % of the
+  allocation and halts entries above 5 %. These two percentages are fixed. A halt ends only when
+  you resume it on the costs page with an explicit acknowledgement (`resume_ai_spend`); it clears
+  that halt alone and never a drawdown, daily-loss or audit-write halt.
+- **Costs page.** The dashboard serves `/costs` (and `/api/costs` as JSON): today against the cap,
+  the 30-day figure against both thresholds, per-day fees and AI spend, per-role and per-trade AI
+  spend, and the total cost as a share of the allocation. `actrader status` shows the same
+  figures under `AI spend` (`ai_spend` in `--json`). A request whose cost cannot be computed is
+  counted and marked "unknown", never guessed.
+
+No agent output, news item or announcement can change a cap, a price or a threshold, or halt or
+resume the Instance; an attempt is ignored and recorded in the Decision Record.
 
 ## Claude Code provider
 

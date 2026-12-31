@@ -23,11 +23,20 @@ use std::fmt;
 use serde::Deserialize;
 
 use super::RECORD_FORMAT_VERSION;
+use super::approval_entry::{APPROVAL_ENTRY_VERSION, APPROVAL_ENVELOPE_VERSION, ApprovalEntry};
 use super::envelope::{EntryKind, Envelope};
+use super::operator_action::{
+    OPERATOR_ACTION_ENTRY_V1, OPERATOR_ACTION_ENTRY_V2, OPERATOR_ACTION_ENTRY_V4,
+    OPERATOR_ACTION_ENTRY_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION,
+    OPERATOR_ACTION_ENVELOPE_VERSION_V2, OPERATOR_ACTION_ENVELOPE_VERSION_V3,
+    OPERATOR_ACTION_ENVELOPE_VERSION_V4, OperatorActionEntry, RecoveryActionEntry,
+};
 use super::record::{
     Correction, DecisionRecord, DecisionRecordV2, DecisionRecordV3, DecisionRecordV4,
-    ExecutionEntry, RiskEventEntry,
+    ExecutionEntry, RECOVERY_ENTRY_VERSION, RECOVERY_ENVELOPE_VERSION, RecoveryEntry,
+    RiskEventEntry,
 };
+use super::spend_entry::{AiSpendEventEntry, AiSpendSkipEntry, SPEND_ENTRY_VERSION};
 use crate::clock::format_rfc3339;
 
 /// Why a trail line cannot be decoded.
@@ -89,6 +98,16 @@ pub fn decode_envelope(line: &[u8]) -> Result<Envelope, DecodeError> {
 pub fn decode_entry(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
     match envelope.v {
         _ if envelope.kind == EntryKind::Execution => entry_v4::facts(envelope),
+        _ if envelope.kind == EntryKind::Approval => entry_v6::facts(envelope),
+        _ if envelope.kind == EntryKind::OperatorAction => entry_v7::facts(envelope),
+        _ if envelope.kind == EntryKind::Recovery => entry_v10::facts(envelope),
+        _ if matches!(
+            envelope.kind,
+            EntryKind::AiSpendEvent | EntryKind::AiSpendSkip
+        ) =>
+        {
+            entry_v9::facts(envelope)
+        }
         1 if envelope.kind == EntryKind::RiskEvent => entry_v3::facts(envelope),
         1 => entry_v1::facts(envelope),
         2 => entry_v2::facts(envelope),
@@ -105,6 +124,122 @@ pub fn decode_execution(envelope: &Envelope) -> Result<ExecutionEntry, DecodeErr
         ));
     }
     ExecutionEntry::from_json(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+}
+
+/// The `approval` entry of a `kind = "approval"` envelope (envelope `v = 1`, body `v = 1`). A
+/// body from a newer version is [`DecodeError::Unsupported`], never mistaken for damage.
+pub fn decode_approval(envelope: &Envelope) -> Result<ApprovalEntry, DecodeError> {
+    if envelope.kind != EntryKind::Approval || envelope.v != APPROVAL_ENVELOPE_VERSION {
+        return Err(DecodeError::Unreadable(
+            "the entry is not an approval entry".into(),
+        ));
+    }
+    let probe: VersionProbe = serde_json::from_str(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+    if probe.v > APPROVAL_ENTRY_VERSION {
+        return Err(DecodeError::Unsupported { version: probe.v });
+    }
+    ApprovalEntry::from_json(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+}
+
+/// The `ai_spend_event` entry of a `kind = "ai_spend_event"` envelope (envelope `v = 9`, body
+/// `v = 9`). A body from a newer version is [`DecodeError::Unsupported`], never damage.
+pub fn decode_ai_spend_event(envelope: &Envelope) -> Result<AiSpendEventEntry, DecodeError> {
+    spend_body(envelope, EntryKind::AiSpendEvent)?;
+    AiSpendEventEntry::from_json(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+}
+
+/// The `ai_spend_skip` entry of a `kind = "ai_spend_skip"` envelope (envelope `v = 9`).
+pub fn decode_ai_spend_skip(envelope: &Envelope) -> Result<AiSpendSkipEntry, DecodeError> {
+    spend_body(envelope, EntryKind::AiSpendSkip)?;
+    AiSpendSkipEntry::from_json(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+}
+
+/// The shared checks of the two spend entry kinds: right kind, envelope `v = 9`, body `v` known.
+fn spend_body(envelope: &Envelope, kind: EntryKind) -> Result<(), DecodeError> {
+    if envelope.kind != kind || envelope.v != SPEND_ENTRY_VERSION {
+        return Err(DecodeError::Unreadable(format!(
+            "the entry is not a {kind} entry"
+        )));
+    }
+    let probe: VersionProbe = serde_json::from_str(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+    if probe.v > SPEND_ENTRY_VERSION {
+        return Err(DecodeError::Unsupported { version: probe.v });
+    }
+    Ok(())
+}
+
+/// The `operator_action` entry of a `kind = "operator_action"` envelope (envelope `v = 1` with
+/// body `v = 1`, envelope `v = 8` with body `v = 2`, or envelope `v = 9` with body `v = 3`; a v1
+/// or v2 body reads unchanged, with `ai_spend` absent). A body from a newer version is
+/// [`DecodeError::Unsupported`], never damage.
+pub fn decode_operator_action(envelope: &Envelope) -> Result<OperatorActionEntry, DecodeError> {
+    let body_v = match envelope.v {
+        OPERATOR_ACTION_ENVELOPE_VERSION => OPERATOR_ACTION_ENTRY_V1,
+        OPERATOR_ACTION_ENVELOPE_VERSION_V2 => OPERATOR_ACTION_ENTRY_V2,
+        OPERATOR_ACTION_ENVELOPE_VERSION_V3 => OPERATOR_ACTION_ENTRY_VERSION,
+        _ => 0,
+    };
+    if envelope.kind != EntryKind::OperatorAction || body_v == 0 {
+        return Err(DecodeError::Unreadable(
+            "the entry is not an operator_action entry".into(),
+        ));
+    }
+    let probe: VersionProbe = serde_json::from_str(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+    if probe.v > OPERATOR_ACTION_ENTRY_VERSION {
+        return Err(DecodeError::Unsupported { version: probe.v });
+    }
+    if probe.v != body_v {
+        return Err(DecodeError::Unreadable(format!(
+            "the entry body is version {} inside a version {} envelope",
+            probe.v, envelope.v
+        )));
+    }
+    OperatorActionEntry::from_json(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+}
+
+/// The recovery action of a `kind = "operator_action"` envelope of envelope `v = 10` with body
+/// `v = 4` (feature 014). A body from a newer version is [`DecodeError::Unsupported`], never
+/// damage.
+pub fn decode_recovery_action(envelope: &Envelope) -> Result<RecoveryActionEntry, DecodeError> {
+    if envelope.kind != EntryKind::OperatorAction
+        || envelope.v != OPERATOR_ACTION_ENVELOPE_VERSION_V4
+    {
+        return Err(DecodeError::Unreadable(
+            "the entry is not a recovery action entry".into(),
+        ));
+    }
+    let probe: VersionProbe = serde_json::from_str(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+    if probe.v > OPERATOR_ACTION_ENTRY_V4 {
+        return Err(DecodeError::Unsupported { version: probe.v });
+    }
+    RecoveryActionEntry::from_json(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
+}
+
+/// The `recovery` entry of a `kind = "recovery"` envelope (envelope `v = 10`, body `v = 10`). A
+/// body from a newer version is [`DecodeError::Unsupported`], never damage; an unknown `event` in
+/// a version this program knows is damage.
+pub fn decode_recovery(envelope: &Envelope) -> Result<RecoveryEntry, DecodeError> {
+    if envelope.kind != EntryKind::Recovery || envelope.v != RECOVERY_ENVELOPE_VERSION {
+        return Err(DecodeError::Unreadable(
+            "the entry is not a recovery entry".into(),
+        ));
+    }
+    let probe: VersionProbe = serde_json::from_str(envelope.entry_bytes())
+        .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))?;
+    if probe.v > RECOVERY_ENTRY_VERSION {
+        return Err(DecodeError::Unsupported { version: probe.v });
+    }
+    RecoveryEntry::from_json(envelope.entry_bytes())
         .map_err(|e| DecodeError::Unreadable(format!("the entry body: {e}")))
 }
 
@@ -149,9 +284,14 @@ pub fn peek_identity(entry_bytes: &str) -> (Option<String>, Option<String>) {
     struct Peek {
         record_id: Option<String>,
         written_at: Option<String>,
+        /// An `approval` entry names its time `at`.
+        at: Option<String>,
     }
     serde_json::from_str::<Peek>(entry_bytes).map_or((None, None), |p| {
-        (p.record_id, p.written_at.and_then(|t| normalise_time(&t)))
+        (
+            p.record_id,
+            p.written_at.or(p.at).and_then(|t| normalise_time(&t)),
+        )
     })
 }
 
@@ -212,7 +352,13 @@ mod entry_v1 {
                     corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
                 })
             }
-            EntryKind::RiskEvent | EntryKind::Execution => Err(DecodeError::Unreadable(
+            EntryKind::RiskEvent
+            | EntryKind::Execution
+            | EntryKind::Approval
+            | EntryKind::OperatorAction
+            | EntryKind::AiSpendEvent
+            | EntryKind::AiSpendSkip
+            | EntryKind::Recovery => Err(DecodeError::Unreadable(
                 "a risk event is not a format 1 entry".into(),
             )),
         }
@@ -254,7 +400,13 @@ mod entry_v2 {
                     corrects: Some((c.corrects_seq, c.corrects_record_id.to_string())),
                 })
             }
-            EntryKind::RiskEvent | EntryKind::Execution => Err(DecodeError::Unreadable(
+            EntryKind::RiskEvent
+            | EntryKind::Execution
+            | EntryKind::Approval
+            | EntryKind::OperatorAction
+            | EntryKind::AiSpendEvent
+            | EntryKind::AiSpendSkip
+            | EntryKind::Recovery => Err(DecodeError::Unreadable(
                 "a risk event is not a format 2 entry".into(),
             )),
         }
@@ -304,8 +456,13 @@ mod entry_v3 {
                     corrects: None,
                 })
             }
-            EntryKind::Execution => Err(DecodeError::Unreadable(
-                "an execution entry is not a format 3 entry".into(),
+            EntryKind::Execution
+            | EntryKind::Approval
+            | EntryKind::OperatorAction
+            | EntryKind::AiSpendEvent
+            | EntryKind::AiSpendSkip
+            | EntryKind::Recovery => Err(DecodeError::Unreadable(
+                "an execution, approval or operator_action entry is not a format 3 entry".into(),
             )),
         }
     }
@@ -369,7 +526,119 @@ mod entry_v4 {
                     corrects: None,
                 })
             }
+            EntryKind::Approval => Err(DecodeError::Unreadable(
+                "an approval entry is read by the format 6 decoder".into(),
+            )),
+            EntryKind::OperatorAction => Err(DecodeError::Unreadable(
+                "an operator_action entry is read by the format 7 decoder".into(),
+            )),
+            EntryKind::AiSpendEvent | EntryKind::AiSpendSkip => Err(DecodeError::Unreadable(
+                "a spend entry is read by the format 9 decoder".into(),
+            )),
+            EntryKind::Recovery => Err(DecodeError::Unreadable(
+                "a recovery entry is read by the format 10 decoder".into(),
+            )),
         }
+    }
+}
+
+/// Decoder for the `approval` entry (contracts/trail-entries-v6.md). Decisions of format 6 share
+/// the format 4 and 5 body (`entry_v4`), so only this entry kind needs its own reader.
+mod entry_v6 {
+    use super::{DecodeError, EntryFacts, EntryKind, Envelope, format_rfc3339};
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        if envelope.kind != EntryKind::Approval {
+            return Err(DecodeError::Unreadable(
+                "the entry is not an approval entry".into(),
+            ));
+        }
+        let e = super::decode_approval(envelope)?;
+        Ok(EntryFacts {
+            record_id: e.record_id.to_string(),
+            written_at: format_rfc3339(e.at),
+            corrects: None,
+        })
+    }
+}
+
+/// Decoder for the `operator_action` entry (contracts/trail-entries-v7.md). Decision Records of
+/// format 7 share the format 4 body (`entry_v4`), so only this entry kind needs its own reader.
+mod entry_v7 {
+    use super::{DecodeError, EntryFacts, EntryKind, Envelope, format_rfc3339};
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        if envelope.kind != EntryKind::OperatorAction {
+            return Err(DecodeError::Unreadable(
+                "the entry is not an operator_action entry".into(),
+            ));
+        }
+        if envelope.v == super::OPERATOR_ACTION_ENVELOPE_VERSION_V4 {
+            let e = super::decode_recovery_action(envelope)?;
+            return Ok(EntryFacts {
+                record_id: e.record_id.to_string(),
+                written_at: format_rfc3339(e.at),
+                corrects: None,
+            });
+        }
+        let e = super::decode_operator_action(envelope)?;
+        Ok(EntryFacts {
+            record_id: e.record_id.to_string(),
+            written_at: format_rfc3339(e.at),
+            corrects: None,
+        })
+    }
+}
+
+/// Decoder for the `ai_spend_event` and `ai_spend_skip` entries (contracts/trail-entries-v9.md).
+/// Decision Records of format 9 share the format 4 body (`entry_v4`, with the optional `ai_spend`
+/// block), so only these entry kinds need their own reader. A format 1-8 decision reads with no
+/// `ai_spend` block (feature 012); stored bytes are never rewritten.
+mod entry_v9 {
+    use super::{DecodeError, EntryFacts, EntryKind, Envelope, format_rfc3339};
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        let (record_id, at) = match envelope.kind {
+            EntryKind::AiSpendEvent => {
+                let e = super::decode_ai_spend_event(envelope)?;
+                (e.record_id, e.at)
+            }
+            EntryKind::AiSpendSkip => {
+                let e = super::decode_ai_spend_skip(envelope)?;
+                (e.record_id, e.at)
+            }
+            _ => {
+                return Err(DecodeError::Unreadable(
+                    "the entry is not a spend entry".into(),
+                ));
+            }
+        };
+        Ok(EntryFacts {
+            record_id: record_id.to_string(),
+            written_at: format_rfc3339(at),
+            corrects: None,
+        })
+    }
+}
+
+/// Decoder for the `recovery` entry (contracts/record-formats.md). Decision Records of format 10
+/// share the format 4 body (`entry_v4`), so only this entry kind needs its own reader. A format
+/// 1-9 trail holds none, and reads unchanged.
+mod entry_v10 {
+    use super::{DecodeError, EntryFacts, EntryKind, Envelope, format_rfc3339};
+
+    pub(super) fn facts(envelope: &Envelope) -> Result<EntryFacts, DecodeError> {
+        if envelope.kind != EntryKind::Recovery {
+            return Err(DecodeError::Unreadable(
+                "the entry is not a recovery entry".into(),
+            ));
+        }
+        let e = super::decode_recovery(envelope)?;
+        Ok(EntryFacts {
+            record_id: e.record_id.to_string(),
+            written_at: format_rfc3339(e.at),
+            corrects: None,
+        })
     }
 }
 
@@ -387,10 +656,10 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_reported_even_when_it_added_fields() {
-        let text = line(6, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
+        let text = line(11, "{}").replace("\"seq\":1", "\"seq\":1,\"extra\":true");
         assert_eq!(
             decode_envelope(text.as_bytes()).unwrap_err(),
-            DecodeError::Unsupported { version: 6 }
+            DecodeError::Unsupported { version: 11 }
         );
     }
 

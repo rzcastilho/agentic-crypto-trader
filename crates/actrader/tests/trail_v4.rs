@@ -335,6 +335,7 @@ fn v4_decision(
 /// New records are format 5; this file is about the format 4 ones.
 fn as_format_4(mut record: DecisionRecordV4) -> DecisionRecordV4 {
     record.base.base.versions.record_format = 4;
+    record.strategy_choice = None;
     record
 }
 

@@ -17,20 +17,26 @@ use super::outputs::{
     MarketAnalysis, NewsAnalysis, Output, RiskOutput, StrategistDecision, StrategistOutput,
     TradeProposalInput, truncate_reasoning,
 };
-use super::roles::{AgentRole, EntryMethod, VerdictKind};
+use super::roles::{AgentRole, EntryMethod, ModelTier, VerdictKind, View};
 use super::schemas::schema_for;
 use super::snapshot::AgentSnapshot;
+use super::strategy_profiles::{StrategyProfile, Style};
 use super::{instructions, instructions_version};
 use crate::audit::record::{
     AbandonReason, AgentReport, Disagreement, Discrepancy, IgnoredControlAttempt, InputSummary,
-    MAX_INVOCATIONS, NoActionReason, Outcome, OutcomeReason, Reason, RiskVerdict, STRATEGY_PROFILE,
-    Side, SizedTradeProposal, ValidationError,
+    MAX_INVOCATIONS, NoActionReason, Outcome, OutcomeReason, Reason, RiskVerdict, Side,
+    SizedTradeProposal, ValidationError,
 };
+use crate::audit::spend_entry::CycleMode as SpendCycleMode;
 use crate::clock::Clock;
 use crate::gateway::provider::ProviderError;
 use crate::gateway::usage::ModelUsage;
 use crate::gateway::{ContentParts, Gateway, InvocationError, PriorKind};
 use crate::sizing::{self, SizingInput};
+use crate::spend::guard::{InvocationPath, SpendGuard};
+
+/// The `outcome_reason.detail` of a cycle the daily AI spend cap ended (feature 012, FR-012).
+pub const ENDED_BY_SPEND_CAP: &str = "ended: daily AI spend cap reached";
 
 /// Every report, usage entry and validation error of a cycle, in the order they happened.
 #[derive(Debug, Default)]
@@ -42,9 +48,35 @@ pub struct Ledger {
     pub ignored_control_attempts: Vec<IgnoredControlAttempt>,
     /// Responses received so far (never above [`MAX_INVOCATIONS`]).
     pub invocations: u8,
+    /// The style the discretionary profile's Strategist last stated in a valid answer.
+    pub chosen_style: Option<Style>,
+    /// What the daily cap allows this cycle (feature 012).
+    pub spend_guard: SpendGuard,
+    /// The minimum set is running: only the Strategist, for an open position.
+    pub minimum_set: bool,
+    /// Why a reduced cycle went on as a full one, once it did (feature 012, FR-020).
+    pub escalation: Option<String>,
 }
 
 impl Ledger {
+    /// The known cost of what this cycle has spent so far.
+    fn spent(&self) -> Decimal {
+        self.usage
+            .iter()
+            .filter_map(|u| u.cost.parse::<Decimal>().ok())
+            .sum()
+    }
+
+    /// Whether the daily cap, or an unwritable usage record, forbids the next invocation.
+    fn spend_refused(&self) -> bool {
+        let path = if self.minimum_set {
+            InvocationPath::MinimumSet
+        } else {
+            InvocationPath::Entry
+        };
+        !self.spend_guard.may_invoke(path, self.spent())
+    }
+
     fn left(&self) -> u8 {
         u8::try_from(MAX_INVOCATIONS)
             .unwrap_or(u8::MAX)
@@ -77,6 +109,10 @@ pub struct CycleResult {
     /// The Strategist's exit or stop adjustment on an open position, as stated (outcome
     /// `position_action` only).
     pub position_action: Option<Value>,
+    /// How the cycle ran against the spend caps (feature 012).
+    pub cycle_mode: SpendCycleMode,
+    /// The proposal the daily cap dropped, as the index of `proposals` it was recorded at.
+    pub dropped_proposal: Option<usize>,
 }
 
 /// Why one agent produced nothing usable.
@@ -88,6 +124,8 @@ enum Failure {
     SecretInContent,
     Validation(String),
     Budget,
+    /// The daily AI spend cap forbids the invocation (feature 012).
+    SpendCap,
 }
 
 /// A validated output and its structured form (reasoning truncated for storage).
@@ -96,8 +134,13 @@ struct Answer<T> {
     structured: Value,
 }
 
+/// The model tier each role runs on in one cycle, taken from the settings snapshot.
+pub type Tiers = std::collections::BTreeMap<AgentRole, ModelTier>;
+
 struct Request<'a, T> {
     role: AgentRole,
+    /// The tier this cycle runs `role` on.
+    tier: ModelTier,
     deadline: OffsetDateTime,
     snapshot_bytes: u64,
     parts: Vec<(PriorKind, Value)>,
@@ -113,6 +156,7 @@ struct Request<'a, T> {
 async fn run_agent<T: Output>(request: Request<'_, T>) -> Result<Answer<T>, Failure> {
     let Request {
         role,
+        tier,
         deadline,
         snapshot_bytes,
         parts,
@@ -124,11 +168,13 @@ async fn run_agent<T: Output>(request: Request<'_, T>) -> Result<Answer<T>, Fail
         gateway,
     } = request;
     let mut previous_error: Option<String> = None;
-    let tier = gateway.config().tier_of(role);
     let model = gateway.config().model_of(tier).to_owned();
     for attempt in 1..=2_u8 {
         if left(sink) == 0 {
             return Err(Failure::Budget);
+        }
+        if held(sink).spend_refused() {
+            return Err(Failure::SpendCap);
         }
         let mut content = ContentParts::new(instructions(role));
         for (kind, value) in &parts {
@@ -138,7 +184,7 @@ async fn run_agent<T: Output>(request: Request<'_, T>) -> Result<Answer<T>, Fail
             content = content.with(PriorKind::ValidationError, Value::String(error.clone()));
         }
         let invocation = gateway
-            .invoke(role, attempt, deadline, schema_for(role), content)
+            .invoke_as(role, tier, attempt, deadline, schema_for(role), content)
             .await;
         let usage_ref = {
             let mut ledger = held(sink);
@@ -273,6 +319,18 @@ fn abandoned(reason: AbandonReason, detail: impl Into<String>) -> (Outcome, Opti
     )
 }
 
+/// The result of a cycle the Operator's kill switch abandoned while it ran (feature 010). What the
+/// agents answered before that is not kept: the kill is the reason, not their work.
+pub fn abandoned_by_kill() -> CycleResult {
+    finish(
+        abandoned(AbandonReason::Kill, "abandoned by kill"),
+        Ledger::default(),
+        None,
+        vec![],
+        vec![],
+    )
+}
+
 /// How a failed agent ends the cycle.
 fn ended_by(role: AgentRole, failure: Failure) -> (Outcome, Option<OutcomeReason>) {
     match failure {
@@ -298,6 +356,7 @@ fn ended_by(role: AgentRole, failure: Failure) -> (Outcome, Option<OutcomeReason
             NoActionReason::InvocationLimitReached,
             format!("no invocation left for {role}"),
         ),
+        Failure::SpendCap => no_action(NoActionReason::DailySpendCapReached, ENDED_BY_SPEND_CAP),
     }
 }
 
@@ -317,6 +376,8 @@ fn finish(
         verdicts,
         discrepancies: Vec::new(),
         position_action: None,
+        cycle_mode: SpendCycleMode::Full,
+        dropped_proposal: None,
     }
 }
 
@@ -466,7 +527,19 @@ pub async fn run(
     recent_decisions: &Value,
 ) -> CycleResult {
     let sink = Sink::default();
-    let mut result = decide(gateway, snapshot, deadline, recent_decisions, &sink).await;
+    let profile = StrategyProfile::default();
+    let mut result = decide(
+        gateway,
+        snapshot,
+        deadline,
+        recent_decisions,
+        profile,
+        &Tiers::new(),
+        &sink,
+        false,
+        false,
+    )
+    .await;
     result.ledger = std::mem::take(&mut *held(&sink));
     result
 }
@@ -486,7 +559,66 @@ pub async fn run_bounded(
     deadline: OffsetDateTime,
     recent_decisions: &Value,
 ) -> CycleResult {
-    let sink = Sink::default();
+    run_bounded_under(
+        gateway,
+        clock,
+        snapshot,
+        deadline,
+        recent_decisions,
+        StrategyProfile::default(),
+        &Tiers::new(),
+    )
+    .await
+}
+
+/// [`run_bounded`] with the Strategist working under `profile` and each role on the tier `tiers`
+/// gives it (feature 011); a role `tiers` does not name runs on the gateway's own tier.
+pub async fn run_bounded_under(
+    gateway: &Gateway,
+    clock: &dyn Clock,
+    snapshot: &AgentSnapshot,
+    deadline: OffsetDateTime,
+    recent_decisions: &Value,
+    profile: StrategyProfile,
+    tiers: &Tiers,
+) -> CycleResult {
+    run_bounded_spend(
+        gateway,
+        clock,
+        snapshot,
+        deadline,
+        recent_decisions,
+        profile,
+        tiers,
+        SpendGuard::unlimited(),
+        false,
+        false,
+    )
+    .await
+}
+
+/// [`run_bounded_under`] with the daily cap guarding every invocation (feature 012). With
+/// `minimum_set_only` the cycle runs the Strategist alone, for an open position, because the cap
+/// was already reached when it began. With `reduced` the cycle starts as a reduced one: the Market
+/// Analyst alone, ending the cycle when it finds the market neutral and otherwise going on as a
+/// full cycle with its answer (feature 012, FR-019, FR-020).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bounded_spend(
+    gateway: &Gateway,
+    clock: &dyn Clock,
+    snapshot: &AgentSnapshot,
+    deadline: OffsetDateTime,
+    recent_decisions: &Value,
+    profile: StrategyProfile,
+    tiers: &Tiers,
+    guard: SpendGuard,
+    minimum_set_only: bool,
+    reduced: bool,
+) -> CycleResult {
+    let sink = Sink::new(Ledger {
+        spend_guard: guard,
+        ..Ledger::default()
+    });
     let left = |clock: &dyn Clock| Duration::try_from(deadline - clock.now()).ok();
     let abandon = |sink: &Sink| {
         let mut result = finish(
@@ -500,20 +632,30 @@ pub async fn run_bounded(
             vec![],
         );
         result.ledger = std::mem::take(&mut *held(sink));
-        result
+        escalated(result)
     };
     let Some(first) = left(clock).filter(|d| !d.is_zero()) else {
         return abandon(&sink);
     };
     let due = clock.monotonic() + first;
-    let work = decide(gateway, snapshot, deadline, recent_decisions, &sink);
+    let work = decide(
+        gateway,
+        snapshot,
+        deadline,
+        recent_decisions,
+        profile,
+        tiers,
+        &sink,
+        minimum_set_only,
+        reduced,
+    );
     tokio::pin!(work);
     let mut wake = first;
     loop {
         tokio::select! {
             mut result = &mut work => {
                 result.ledger = std::mem::take(&mut *held(&sink));
-                return result;
+                return escalated(result);
             }
             () = tokio::time::sleep(wake) => {
                 let now = clock.monotonic();
@@ -527,16 +669,51 @@ pub async fn run_bounded(
     }
 }
 
+/// `result` marked `reduced_escalated` when a reduced cycle went on as a full one and ran as one.
+fn escalated(mut result: CycleResult) -> CycleResult {
+    if result.ledger.escalation.is_some() && result.cycle_mode == SpendCycleMode::Full {
+        result.cycle_mode = SpendCycleMode::ReducedEscalated;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn decide(
     gateway: &Gateway,
     snapshot: &AgentSnapshot,
     deadline: OffsetDateTime,
     recent_decisions: &Value,
+    profile: StrategyProfile,
+    tiers: &Tiers,
     sink: &Sink,
+    minimum_set_only: bool,
+    reduced_start: bool,
 ) -> CycleResult {
     let ledger = Ledger::default();
+    let tier_of = |role| {
+        tiers
+            .get(&role)
+            .copied()
+            .unwrap_or_else(|| gateway.config().tier_of(role))
+    };
+    let parse_strategy = move |raw: &Value| StrategistOutput::parse_for(raw, profile);
+    let profile_text = json!(profile.content().description);
     let bytes = snapshot.bytes();
     let view = snapshot.agent_view();
+    if minimum_set_only {
+        return minimum_set(
+            gateway,
+            snapshot,
+            deadline,
+            tier_of(AgentRole::Strategist),
+            &parse_strategy,
+            &profile_text,
+            sink,
+            SpendCycleMode::MinimumSet,
+            None,
+        )
+        .await;
+    }
     let analyst = |role| (role, vec![(PriorKind::Snapshot, view.clone())]);
     let (market_role, market_parts) = analyst(AgentRole::MarketAnalyst);
     let (news_role, news_parts) = analyst(AgentRole::NewsAnalyst);
@@ -546,33 +723,77 @@ async fn decide(
         .map_or(0, Vec::len);
     let parse_news = move |raw: &Value| NewsAnalysis::parse_for(raw, news_shown);
 
-    // Independent, no shared state: neither request can contain the other's output.
-    let (market, news) = tokio::join!(
-        run_agent(Request {
-            role: market_role,
-            deadline,
-            snapshot_bytes: bytes,
-            parts: market_parts,
-            prior_roles: vec![],
-            disagreement_given: false,
-            discrepancies_given: 0,
-            sink,
-            parse: &MarketAnalysis::parse,
-            gateway,
-        }),
-        run_agent(Request {
-            role: news_role,
-            deadline,
-            snapshot_bytes: bytes,
-            parts: news_parts,
-            prior_roles: vec![],
-            disagreement_given: false,
-            discrepancies_given: 0,
-            sink,
-            parse: &parse_news,
-            gateway,
-        }),
-    );
+    let market_request = Request {
+        role: market_role,
+        tier: tier_of(market_role),
+        deadline,
+        snapshot_bytes: bytes,
+        parts: market_parts,
+        prior_roles: vec![],
+        disagreement_given: false,
+        discrepancies_given: 0,
+        sink,
+        parse: &MarketAnalysis::parse,
+        gateway,
+    };
+    let news_request = Request {
+        role: news_role,
+        tier: tier_of(news_role),
+        deadline,
+        snapshot_bytes: bytes,
+        parts: news_parts,
+        prior_roles: vec![],
+        disagreement_given: false,
+        discrepancies_given: 0,
+        sink,
+        parse: &parse_news,
+        gateway,
+    };
+    let (market, news) = if reduced_start {
+        // A reduced cycle asks the Market Analyst alone. A neutral view ends it; anything else
+        // goes on as a full cycle with this answer, which is not asked for again (FR-020).
+        let market = run_agent(market_request).await;
+        match &market {
+            Ok(answer) if answer.typed.view == View::Neutral => {
+                let mut result = finish(
+                    no_action(
+                        NoActionReason::QuietMarket,
+                        "quiet market: the Market Analyst alone found it neutral",
+                    ),
+                    ledger,
+                    None,
+                    vec![],
+                    vec![],
+                );
+                result.discrepancies = cited(AgentRole::MarketAnalyst, &answer.typed, snapshot);
+                result.cycle_mode = SpendCycleMode::Reduced;
+                return result;
+            }
+            Ok(answer) => {
+                held(sink).escalation = Some(format!(
+                    "the Market Analyst's view was {}",
+                    serde_json::to_value(answer.typed.view)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                ));
+            }
+            // The cap forbids every further invocation: no second analyst is asked.
+            Err(Failure::SpendCap) => {}
+            Err(_) => {
+                held(sink).escalation = Some("the Market Analyst gave no valid answer".to_owned());
+            }
+        }
+        let news = if matches!(market, Err(Failure::SpendCap)) {
+            Err(Failure::SpendCap)
+        } else {
+            run_agent(news_request).await
+        };
+        (market, news)
+    } else {
+        // Independent, no shared state: neither request can contain the other's output.
+        tokio::join!(run_agent(market_request), run_agent(news_request))
+    };
     // An analyst that failed keeps no say; the other's citations are still checked.
     let mut discrepancies: Vec<Discrepancy> = Vec::new();
     if let Ok(answer) = &market {
@@ -593,13 +814,28 @@ async fn decide(
                 Failure::Deadline => 0,
                 Failure::Provider(_) | Failure::SecretInContent => 1,
                 Failure::Validation(_) => 2,
-                Failure::Budget => 3,
+                Failure::Budget | Failure::SpendCap => 3,
             };
             let (role, failure) = failures
                 .into_iter()
                 .filter_map(|(r, f)| f.map(|f| (r, f)))
                 .min_by_key(|(_, f)| rank(f))
                 .expect("one analyst failed");
+            if matches!(failure, Failure::SpendCap) {
+                let mut result = minimum_set_or_end(
+                    gateway,
+                    snapshot,
+                    deadline,
+                    tier_of(AgentRole::Strategist),
+                    &parse_strategy,
+                    &profile_text,
+                    sink,
+                    None,
+                )
+                .await;
+                result.discrepancies = discrepancies;
+                return result;
+            }
             let mut result = finish(ended_by(role, failure), ledger, None, vec![], vec![]);
             result.discrepancies = discrepancies;
             return result;
@@ -610,6 +846,7 @@ async fn decide(
 
     let strategist = run_agent(Request {
         role: AgentRole::Strategist,
+        tier: tier_of(AgentRole::Strategist),
         deadline,
         snapshot_bytes: bytes,
         parts: vec![
@@ -617,20 +854,36 @@ async fn decide(
             (PriorKind::MarketReport, market.structured.clone()),
             (PriorKind::NewsReport, news.structured.clone()),
             (PriorKind::Disagreement, disagreement_json.clone()),
-            (PriorKind::StrategyProfile, json!(STRATEGY_PROFILE)),
+            (PriorKind::StrategyProfile, profile_text.clone()),
         ],
         prior_roles: vec![AgentRole::MarketAnalyst, AgentRole::NewsAnalyst],
         disagreement_given: true,
         discrepancies_given: 0,
         sink,
-        parse: &StrategistOutput::parse,
+        parse: &parse_strategy,
         gateway,
     })
     .await;
     let decision = match strategist {
         Ok(answer) => {
             discrepancies.extend(cited(AgentRole::Strategist, &answer.typed, snapshot));
+            held(sink).chosen_style = answer.typed.chosen_style;
             answer.typed.decision()
+        }
+        Err(Failure::SpendCap) => {
+            let mut result = minimum_set_or_end(
+                gateway,
+                snapshot,
+                deadline,
+                tier_of(AgentRole::Strategist),
+                &parse_strategy,
+                &profile_text,
+                sink,
+                Some(disagreement),
+            )
+            .await;
+            result.discrepancies = discrepancies;
+            return result;
         }
         Err(failure) => {
             let end = ended_by(AgentRole::Strategist, failure);
@@ -682,6 +935,7 @@ async fn decide(
                 NoActionReason::EntryNotPermittedWhileHalted => {
                     "entries not permitted while halted"
                 }
+                NoActionReason::DailySpendCapReached => ENDED_BY_SPEND_CAP,
                 _ => "entries not permitted in an event cycle",
             };
             let end = no_action(reason, detail);
@@ -744,6 +998,7 @@ async fn decide(
         let parse = move |raw: &Value| RiskOutput::parse_for(raw, proposed);
         let risk = run_agent(Request {
             role: AgentRole::RiskManager,
+            tier: tier_of(AgentRole::RiskManager),
             deadline,
             snapshot_bytes: bytes,
             parts: vec![
@@ -779,6 +1034,18 @@ async fn decide(
             Err(failure) => {
                 proposals.push(proposal);
                 let end = ended_by(AgentRole::RiskManager, failure);
+                if end.1.as_ref().map(|r| r.reason)
+                    == Some(Reason::NoAction(NoActionReason::DailySpendCapReached))
+                {
+                    return capped_with_dropped(
+                        end,
+                        ledger,
+                        disagreement,
+                        proposals,
+                        verdicts,
+                        discrepancies,
+                    );
+                }
                 return finish_with(
                     end,
                     ledger,
@@ -863,6 +1130,7 @@ async fn decide(
 
         let asked = run_agent(Request {
             role: AgentRole::Strategist,
+            tier: tier_of(AgentRole::Strategist),
             deadline,
             snapshot_bytes: bytes,
             parts: vec![
@@ -870,7 +1138,7 @@ async fn decide(
                 (PriorKind::MarketReport, market.structured.clone()),
                 (PriorKind::NewsReport, news.structured.clone()),
                 (PriorKind::Disagreement, disagreement_json.clone()),
-                (PriorKind::StrategyProfile, json!(STRATEGY_PROFILE)),
+                (PriorKind::StrategyProfile, profile_text.clone()),
                 (
                     PriorKind::VetoedProposal,
                     serde_json::to_value(&proposals[proposals.len() - 1]).unwrap_or(Value::Null),
@@ -893,17 +1161,30 @@ async fn decide(
             disagreement_given: true,
             discrepancies_given: 0,
             sink,
-            parse: &StrategistOutput::parse,
+            parse: &parse_strategy,
             gateway,
         })
         .await;
         let revised = match asked {
             Ok(answer) => {
                 discrepancies.extend(cited(AgentRole::Strategist, &answer.typed, snapshot));
+                held(sink).chosen_style = answer.typed.chosen_style;
                 answer.typed.decision()
             }
             Err(failure) => {
                 let end = ended_by(AgentRole::Strategist, failure);
+                if end.1.as_ref().map(|r| r.reason)
+                    == Some(Reason::NoAction(NoActionReason::DailySpendCapReached))
+                {
+                    return capped_with_dropped(
+                        end,
+                        ledger,
+                        disagreement,
+                        proposals,
+                        verdicts,
+                        discrepancies,
+                    );
+                }
                 return finish_with(
                     end,
                     ledger,
@@ -947,6 +1228,143 @@ async fn decide(
         };
         revision = 1;
     }
+}
+
+/// A cycle the daily cap ended after a proposal was made: the last proposal is recorded as
+/// dropped and nothing proceeds (FR-012).
+fn capped_with_dropped(
+    end: (Outcome, Option<OutcomeReason>),
+    ledger: Ledger,
+    disagreement: Disagreement,
+    proposals: Vec<SizedTradeProposal>,
+    verdicts: Vec<RiskVerdict>,
+    discrepancies: Vec<Discrepancy>,
+) -> CycleResult {
+    let dropped = proposals.len().checked_sub(1);
+    let mut result = finish_with(
+        end,
+        ledger,
+        disagreement,
+        proposals,
+        verdicts,
+        discrepancies,
+    );
+    result.cycle_mode = SpendCycleMode::EndedBySpendCap;
+    result.dropped_proposal = dropped;
+    result
+}
+
+/// The daily cap was reached before the Strategist could decide: look after an open position with
+/// the minimum set, or end the cycle with nothing more run (FR-012).
+#[allow(clippy::too_many_arguments)]
+async fn minimum_set_or_end(
+    gateway: &Gateway,
+    snapshot: &AgentSnapshot,
+    deadline: OffsetDateTime,
+    tier: ModelTier,
+    parse: &(dyn Fn(&Value) -> Result<StrategistOutput, String> + Sync),
+    profile_text: &Value,
+    sink: &Sink,
+    disagreement: Option<Disagreement>,
+) -> CycleResult {
+    if snapshot.position_open() {
+        let mut result = minimum_set(
+            gateway,
+            snapshot,
+            deadline,
+            tier,
+            parse,
+            profile_text,
+            sink,
+            SpendCycleMode::EndedBySpendCap,
+            disagreement,
+        )
+        .await;
+        result.cycle_mode = SpendCycleMode::EndedBySpendCap;
+        return result;
+    }
+    let mut result = finish(
+        no_action(NoActionReason::DailySpendCapReached, ENDED_BY_SPEND_CAP),
+        Ledger::default(),
+        disagreement,
+        vec![],
+        vec![],
+    );
+    result.cycle_mode = SpendCycleMode::EndedBySpendCap;
+    result
+}
+
+/// One Strategist invocation (and at most one validation retry) in position-management mode: the
+/// minimum set, never refused by the cap. What it decides for the open position is carried out;
+/// no entry comes of it (FR-012, FR-013).
+#[allow(clippy::too_many_arguments)]
+async fn minimum_set(
+    gateway: &Gateway,
+    snapshot: &AgentSnapshot,
+    deadline: OffsetDateTime,
+    tier: ModelTier,
+    parse: &(dyn Fn(&Value) -> Result<StrategistOutput, String> + Sync),
+    profile_text: &Value,
+    sink: &Sink,
+    mode: SpendCycleMode,
+    disagreement: Option<Disagreement>,
+) -> CycleResult {
+    held(sink).minimum_set = true;
+    let answer = run_agent(Request {
+        role: AgentRole::Strategist,
+        tier,
+        deadline,
+        snapshot_bytes: snapshot.bytes(),
+        parts: vec![
+            (PriorKind::Snapshot, snapshot.agent_view()),
+            (PriorKind::StrategyProfile, profile_text.clone()),
+        ],
+        prior_roles: vec![],
+        disagreement_given: false,
+        discrepancies_given: 0,
+        sink,
+        parse,
+        gateway,
+    })
+    .await;
+    let end = match answer {
+        Ok(answer) => {
+            held(sink).chosen_style = answer.typed.chosen_style;
+            let kept = |reason| {
+                (
+                    Outcome::PositionAction,
+                    Some(OutcomeReason {
+                        reason: Reason::NoAction(reason),
+                        detail: ENDED_BY_SPEND_CAP.to_owned(),
+                    }),
+                )
+            };
+            match answer.typed.decision() {
+                StrategistDecision::PositionAction(action)
+                    if snapshot.position_open()
+                        && action.kind != super::roles::PositionActionKind::Hold =>
+                {
+                    let stated = serde_json::to_value(&action).ok();
+                    let mut result = finish(
+                        kept(NoActionReason::DailySpendCapReached),
+                        Ledger::default(),
+                        disagreement,
+                        vec![],
+                        vec![],
+                    );
+                    result.position_action = stated;
+                    result.cycle_mode = mode;
+                    return result;
+                }
+                // A hold, a declined cycle, or an entry the cap forbids: nothing to carry out.
+                _ => no_action(NoActionReason::DailySpendCapReached, ENDED_BY_SPEND_CAP),
+            }
+        }
+        Err(failure) => ended_by(AgentRole::Strategist, failure),
+    };
+    let mut result = finish(end, Ledger::default(), disagreement, vec![], vec![]);
+    result.cycle_mode = mode;
+    result
 }
 
 fn finish_with(

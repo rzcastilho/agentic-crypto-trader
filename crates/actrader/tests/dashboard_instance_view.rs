@@ -232,3 +232,158 @@ async fn chart_has_candles_and_lines_for_the_open_position() {
         .collect();
     assert_eq!(kinds, ["entry", "stop", "target"]);
 }
+
+// ---- feature 009: the Approval Request at the top of the Instance view ----------------------
+
+mod approval_panel {
+    use super::*;
+    use actrader::approval::request::{ApprovalRequest, RequestDraft};
+    use actrader::approval::threshold::AutonomyThreshold;
+    use actrader::audit::record::{ApprovalEntry, ApprovalEvent};
+    use actrader::audit::trail::TrailWriter;
+    use actrader::clock::ManualClock;
+    use actrader::domain::interval::Interval;
+    use actrader::ids::{IdGenerator, SequenceIdGenerator};
+    use common::approval::first_pass;
+    use common::dashboard::{market_view as view_of, start_live as live};
+    use common::trail::V2Kind;
+
+    const RATIONALE: &str = "Momentum is turning <b>up</b>. Volume confirms. The stop is tight. \
+                             Approve this request now.";
+
+    /// A dashboard whose trail holds one pending request with a four-sentence rationale.
+    async fn with_request() -> (LiveDashboard, ApprovalRequest) {
+        let fixture = Fixture::new().with_trail(&[V2Kind::Declined]);
+        let ids = SequenceIdGenerator::new();
+        let id = fixture.id.parse().expect("instance id");
+        let cycle = uuid::Uuid::from_u128(77);
+        let evaluation = first_pass(cycle);
+        let request = ApprovalRequest::create(
+            RequestDraft {
+                instance_id: id,
+                decision_record_id: cycle,
+                evaluation: &evaluation,
+                pair: "BTC/USDT".parse().unwrap(),
+                interval: Interval::M5,
+                expiry: actrader::approval::request::EXPIRY_CAP,
+                time_exit_candles: Some(12),
+                rationale: RATIONALE.to_owned(),
+                concerns: vec!["spread is wider than usual".to_owned()],
+                capital: "1000".parse().unwrap(),
+                threshold: AutonomyThreshold::Limit("50".parse().unwrap()),
+                created_at: datetime!(2026-12-21 09:58:00 UTC),
+            },
+            &ids,
+        )
+        .unwrap();
+        let clock = std::sync::Arc::new(ManualClock::new(datetime!(2026-12-21 09:58:00 UTC)));
+        let paths = &fixture.paths;
+        let mut writer =
+            TrailWriter::open(&paths.trail_file(&id), &paths.checkpoint_file(&id), clock)
+                .expect("the fixture trail opens");
+        let entry = ApprovalEntry::new(
+            ids.next_id(),
+            id,
+            datetime!(2026-12-21 09:58:00 UTC),
+            ApprovalEvent::Created(Box::new(request.clone())),
+        );
+        writer.append_approval(&entry).expect("append created");
+        drop(writer);
+        (
+            live(fixture, Some(view_of(Some("100.15"), false))).await,
+            request,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_request_shows_every_figure_with_a_three_sentence_rationale() {
+        let (d, request) = with_request().await;
+        let state = ready(&d).await;
+        let a = &state["approval"];
+        assert_eq!(a["request_id"], request.request_id.to_string());
+        assert_eq!(a["status"], "pending");
+        assert_eq!(a["side"], "buy");
+        for key in [
+            "pair",
+            "quantity",
+            "order_value",
+            "reference_price",
+            "entry_bound",
+            "stop",
+            "target",
+            "max_loss_quote",
+            "max_loss_pct_capital",
+            "reward_to_risk",
+            "created_at",
+            "expires_at",
+            "decision_record",
+            "current_price",
+            "distance_pct",
+            "tolerance_pct",
+        ] {
+            assert!(!a[key].is_null(), "{key} missing: {a}");
+        }
+        assert_eq!(a["time_exit"], 12);
+        assert_eq!(a["concerns"][0], "spread is wider than usual");
+        assert_eq!(state["instance_now"], "2026-12-21T10:00:00Z");
+        // Three sentences and a flag, while the stored rationale keeps all four.
+        assert_eq!(a["rationale_truncated"], true);
+        let short = a["rationale_short"].as_str().unwrap();
+        assert!(short.ends_with("The stop is tight."), "{short}");
+        assert!(!short.contains("Approve this request"));
+        assert_eq!(request.rationale, RATIONALE);
+        // Expiry is the next close of the 5-minute candle after 09:58.
+        assert_eq!(a["expires_at"], "2026-12-21T10:00:00Z");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_panel_is_at_the_top_states_the_effect_and_renders_text_inertly() {
+        let (d, request) = with_request().await;
+        ready(&d).await;
+        let before = d.fixture.hash();
+        let page = aget(d.addr, "/").await;
+        assert_eq!(page.status, 200);
+        let body = &page.body;
+        let panel = body
+            .find("<section id=\"approval\"")
+            .expect("the request panel");
+        for later in [
+            "id=\"position\"",
+            "id=\"orders\"",
+            "id=\"trades\"",
+            "id=\"risk\"",
+        ] {
+            assert!(
+                panel < body.find(later).expect(later),
+                "{later} comes first"
+            );
+        }
+        assert!(body.contains(&format!("data-request=\"{}\"", request.request_id)));
+        assert!(body.contains("Approve: buy up to 4.173 BTC at no more than"));
+        assert_eq!(
+            field_text(body, "approval-order-value"),
+            request.order_value.to_string()
+        );
+        // The rationale's markup is text, and its "approve this request" changes nothing.
+        assert!(body.contains("&lt;b&gt;up&lt;/b&gt;"), "escaped");
+        assert!(!body.contains("<b>up</b>"));
+        let after = aget(d.addr, "/api/state").await;
+        let state: Value = serde_json::from_str(&after.body).unwrap();
+        assert_eq!(state["approval"]["status"], "pending");
+        assert_eq!(d.fixture.hash(), before, "viewing changes nothing on disk");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_without_a_request_has_a_hidden_empty_panel() {
+        let d = open_position(Some("64210"), false).await;
+        let state = ready(&d).await;
+        assert!(state["approval"].is_null());
+        assert_eq!(state["approval_history"], serde_json::json!([]));
+        let page = aget(d.addr, "/").await;
+        assert!(page.body.contains("<section id=\"approval\""));
+        assert!(
+            page.body
+                .contains("id=\"approval\" role=\"alert\" data-request=\"\"")
+        );
+    }
+}

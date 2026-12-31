@@ -92,3 +92,44 @@ html[data-last-known] #instance-header [data-field="state"]::after,
 html[data-last-known] [data-field="simulated"]::after { content: ""; }
 html[data-last-known] .marker { pointer-events: none; }
 button:disabled, button[disabled] { opacity: .5; cursor: not-allowed; text-decoration: line-through; }
+
+/* An Approval Request waits for the Operator: a sentence first, a border second. */
+#approval { border-left: .4rem solid var(--bad); }
+#approval[hidden] { display: none; }
+#threshold { border-left: .4rem solid var(--focus); }
+#threshold[hidden], #threshold-confirm[hidden] { display: none; }
+#threshold-confirm { border: 2px solid var(--bad); padding: .5rem 1rem; margin: .5rem 0; }
+#threshold input:disabled, #threshold button:disabled { opacity: .6; cursor: not-allowed; }
+#threshold button:focus, #threshold input:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+#approval button { font-size: 1rem; padding: .5rem 1rem; }
+#approval button:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+#kill-switch { border-left: .4rem solid var(--bad); }
+#kill-switch[hidden], #kill-confirm[hidden], #kill-confirm-stale[hidden] { display: none; }
+#kill-confirm { border: 2px solid var(--bad); padding: .5rem 1rem; margin: .5rem 0; }
+#resume-confirm[hidden], #resume-confirm-stale[hidden] { display: none; }
+#resume-confirm { border: 2px solid var(--bad); padding: .5rem 1rem; margin: .5rem 0; }
+#kill-choice { border: 1px solid var(--line); margin: .5rem 0; }
+#kill-choice label { display: block; }
+#kill-switch button:disabled { opacity: .6; cursor: not-allowed; }
+#kill-switch button:focus, #kill-switch input:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+#banner[hidden], #resume-drawdown[hidden], #resume-drawdown-confirm[hidden] { display: none; }
+#banner { border: .2rem solid var(--bad); padding: .25rem .75rem; margin: .5rem 0; }
+#banner .banner-halt, #banner .banner-killed { margin: .25rem 0; }
+#resume-peak { border: 1px solid var(--line); margin: .5rem 0; }
+#resume-peak label { display: block; }
+#resume-drawdown-confirm { border: 2px solid var(--bad); padding: .5rem 1rem; margin: .5rem 0; }
+#resume-drawdown button:disabled { opacity: .6; cursor: not-allowed; }
+#operator-actions-list { padding-left: 1.25rem; }
+#manual-controls { border-left: .4rem solid var(--warn, #b8860b); }
+#manual-confirm[hidden] { display: none; }
+#manual-controls button:disabled { opacity: .6; cursor: not-allowed; }
+.manual-control { margin: .4rem 0; }
+.manual-reason { color: var(--muted, #666); }
+.action-mark { margin-right: .3rem; }
+main.settings .setting { margin: 1rem 0; padding: .6rem 0; border-top: 1px solid var(--muted, #ccc); }
+main.settings .badge { font-weight: bold; }
+main.settings .setting-form { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+main.settings .setting-form input:disabled, main.settings .setting-form button:disabled { opacity: .6; cursor: not-allowed; }
+main.settings .confirmation { flex-basis: 100%; margin-top: .5rem; padding: .6rem; border: 1px solid var(--muted, #ccc); }
+main.settings .confirmation .warning { font-weight: bold; }

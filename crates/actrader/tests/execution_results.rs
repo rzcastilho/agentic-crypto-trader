@@ -45,7 +45,11 @@ impl TrailSink for FailFrom {
 
 /// An approved limit entry; `n` makes the action, and so the client id, different.
 fn entry(n: u128) -> ExecutableAction {
-    let (evaluation, approval) = approved_with(&PolicyInput::new(), |evaluation| {
+    // A different cycle is a different Decision Record, and so a different client id.
+    let input = PolicyInput::new().cycle(uuid::Uuid::from_u128(
+        0x0193_0000_0000_7000_8000_0000_0000_0000 + n,
+    ));
+    let (evaluation, approval) = approved_with(&input, |evaluation| {
         evaluation.action.method = Some(OrderMethod::Limit);
         // A different target is a different action, and so a different client id.
         evaluation.action.target_price =
@@ -53,6 +57,7 @@ fn entry(n: u128) -> ExecutableAction {
     });
     let cycle_id = evaluation.cycle_id;
     ExecutableAction::Approved {
+        origin: actrader::execution::executor::EntryOrigin::Automatic,
         action: evaluation.action,
         approval,
         cycle_id,
@@ -246,13 +251,13 @@ async fn a_failed_first_append_places_no_order_and_halts_the_instance() {
 
 #[tokio::test(start_paused = true)]
 async fn an_unrecorded_outcome_never_becomes_a_second_order() {
-    // Appends: account_opened, order_request, then the `open` update fails (3rd).
+    // Appends: account_opened, order_intent, order_request, then the `open` update fails (4th).
     let rig = ExecRig::start_with(|writer| {
         writer.with_sink_wrapper(|inner| {
             Box::new(FailFrom {
                 inner,
                 calls: 0,
-                from: 3,
+                from: 4,
             })
         })
     });

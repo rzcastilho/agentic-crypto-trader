@@ -21,6 +21,23 @@ pub enum EntryKind {
     RiskEvent,
     /// A paper-execution event (feature 006); always envelope `v = 1`.
     Execution,
+    /// A threshold change or an Approval Request event (feature 009); always envelope `v = 1`.
+    Approval,
+    /// An Operator control: kill, resume, manual position action (feature 010); always envelope
+    /// `v = 1`.
+    #[serde(rename = "operator_action")]
+    OperatorAction,
+    /// A spend event: cap reached, warning, halt, settings at start (feature 012); envelope
+    /// `v = 9`.
+    #[serde(rename = "ai_spend_event")]
+    AiSpendEvent,
+    /// A cycle skipped by the daily spend cap (feature 012); envelope `v = 9`.
+    #[serde(rename = "ai_spend_skip")]
+    AiSpendSkip,
+    /// A restart or recovery event: offline period, reconciliation, summary, skipped aggregate,
+    /// discarded partial record, superseded marker, abandonment by a fresh start (feature 014);
+    /// envelope `v = 10`.
+    Recovery,
 }
 
 impl EntryKind {
@@ -30,6 +47,11 @@ impl EntryKind {
             Self::Correction => "correction",
             Self::RiskEvent => "risk_event",
             Self::Execution => "execution",
+            Self::Approval => "approval",
+            Self::OperatorAction => "operator_action",
+            Self::AiSpendEvent => "ai_spend_event",
+            Self::AiSpendSkip => "ai_spend_skip",
+            Self::Recovery => "recovery",
         }
     }
 }

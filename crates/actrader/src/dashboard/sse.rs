@@ -9,13 +9,15 @@ use std::time::Duration;
 
 use axum::response::sse::{Event, Sse};
 use futures_util::stream::{self, Stream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep_until};
 
 use super::activity::{ActivityEvent, Subscription};
+use super::alerts_page::{AlertsHandle, Counts};
 use super::source::DashboardSource;
 use super::view::InstanceViewState;
 use crate::clock::format_rfc3339;
+use crate::control::desk::SettingsEvent;
 use std::sync::Arc;
 
 const RETRY: Duration = Duration::from_millis(1000);
@@ -37,6 +39,41 @@ struct Connection {
     backlog: VecDeque<ActivityEvent>,
     /// Activity emitted since; `None` when the Instance has no feed.
     activity: Option<Subscription>,
+    /// Settings changes and promotions from the control desk (feature 011); `None` without one.
+    settings: Option<broadcast::Receiver<SettingsEvent>>,
+    /// The account alert log (feature 013); `None` without one.
+    alerts: Option<AlertsHandle>,
+    /// The counts of the last `alerts` event sent.
+    sent_alerts: Option<Counts>,
+    /// The readings of the last `health` event sent.
+    sent_health: Option<Vec<crate::health::HealthReading>>,
+    /// Events owed after the one that took its turn (`health`, then the heartbeat).
+    queued: VecDeque<Event>,
+}
+
+/// The `health` event: the health report, so a view that loses the connection keeps the last
+/// known readings and marks them stale (contracts/dashboard-alerts-http.md, feature 007).
+fn health_event(report: &crate::health::HealthReport) -> Event {
+    Event::default()
+        .event("health")
+        .data(report.to_json().to_string())
+}
+
+/// The `alerts` event: the active counts per severity (contracts/dashboard-alerts-http.md).
+fn alerts_event(counts: Counts) -> Event {
+    let body = serde_json::json!({ "counts": counts });
+    Event::default().event("alerts").data(body.to_string())
+}
+
+/// The `settings` event: the form keys that changed and, for a promotion, when they came into
+/// force (contracts/dashboard-settings-http.md).
+fn settings_event(event: &SettingsEvent) -> Event {
+    let body = serde_json::json!({
+        "changed": event.changed,
+        "promoted": event.promoted,
+        "in_force_from": event.in_force_from.map(format_rfc3339),
+    });
+    Event::default().event("settings").data(body.to_string())
 }
 
 fn activity_event(event: &ActivityEvent) -> Event {
@@ -79,6 +116,9 @@ impl Connection {
     async fn next(&mut self) -> Option<Event> {
         if self.done {
             return None;
+        }
+        if let Some(event) = self.queued.pop_front() {
+            return Some(event);
         }
         if self.first {
             self.first = false;
@@ -129,6 +169,14 @@ impl Connection {
                         None => self.activity = None,
                     }
                 }
+                event = async { self.settings.as_mut().expect("guarded").recv().await }, if self.settings.is_some() => {
+                    match event {
+                        Ok(event) => return Some(settings_event(&event)),
+                        // A listener that fell behind refetches the page on the next event.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => self.settings = None,
+                    }
+                }
                 _ = self.heartbeat.tick() => {
                     if self.stopped() {
                         self.done = true;
@@ -138,7 +186,27 @@ impl Connection {
                         "now": format_rfc3339(self.source.now()),
                         "version": self.sent_version,
                     });
-                    return Some(Event::default().event("heartbeat").data(body.to_string()));
+                    let heartbeat = Event::default().event("heartbeat").data(body.to_string());
+                    // A change in the active alert counts or in a health reading goes out ahead
+                    // of the heartbeat.
+                    let mut owed: VecDeque<Event> = VecDeque::new();
+                    let counts = self.alerts.as_ref().and_then(AlertsHandle::counts);
+                    if let Some(counts) = counts
+                        && self.sent_alerts != Some(counts)
+                    {
+                        self.sent_alerts = Some(counts);
+                        owed.push_back(alerts_event(counts));
+                    }
+                    if let Some(report) = self.alerts.as_ref().and_then(AlertsHandle::health_report)
+                        && self.sent_health.as_ref() != Some(&report.items)
+                    {
+                        self.sent_health = Some(report.items.clone());
+                        owed.push_back(health_event(&report));
+                    }
+                    owed.push_back(heartbeat);
+                    let first = owed.pop_front();
+                    self.queued = owed;
+                    return first;
                 }
             }
         }
@@ -148,6 +216,8 @@ impl Connection {
 /// The event stream of a live source.
 pub fn events(
     source: DashboardSource,
+    settings: Option<broadcast::Receiver<SettingsEvent>>,
+    alerts: Option<AlertsHandle>,
 ) -> Option<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let rx = source.state_receiver()?;
     let (backlog, activity) = match source.activity() {
@@ -170,6 +240,11 @@ pub fn events(
         done: false,
         backlog,
         activity,
+        settings,
+        alerts,
+        sent_alerts: None,
+        sent_health: None,
+        queued: VecDeque::new(),
     };
     let stream = stream::unfold(connection, |mut c| async move {
         c.next().await.map(|event| (Ok(event), c))

@@ -4,11 +4,12 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
+use crate::approval::threshold::{AutonomyThreshold, ThresholdSource, ThresholdState};
 use crate::audit::ai_availability_file::{Reported, UNKNOWN_DETAIL};
 use crate::audit::summary::{AuditSummary, CheckpointState};
 use crate::audit::verify::{NoteKind, VerificationReport};
 use crate::audit::warnings::AgentWarnings;
-use crate::clock::local;
+use crate::clock::{format_rfc3339, local};
 use crate::config::limits::LimitKey;
 use crate::config::{Allocation, SettingView};
 use crate::domain::interval::Interval;
@@ -49,16 +50,156 @@ fn table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String {
     out
 }
 
+/// A change waiting for the next candle close, as `status` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingView {
+    pub value: String,
+    /// `about HH:MM UTC`; `null` once the Instance stopped before the change came into force.
+    pub takes_effect: Option<String>,
+    pub never_took_effect: bool,
+}
+
+impl PendingView {
+    /// The words after `pending: `.
+    fn text(&self) -> String {
+        match &self.takes_effect {
+            Some(at) => format!("pending: {}, takes effect {at}", self.value),
+            None => format!(
+                "pending: {}, never took effect (the Instance stopped first)",
+                self.value
+            ),
+        }
+    }
+}
+
+/// One setting of `status`: the row of the record, with the value and source in force now when
+/// the lifecycle record holds a settings snapshot, and what is pending (feature 011, FR-034).
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusSetting {
+    #[serde(flatten)]
+    pub view: SettingView,
+    pub pending: Option<PendingView>,
+}
+
+/// The record's settings with the snapshot's values in force and the pending ones.
+pub fn status_settings(record: &Record) -> Vec<StatusSetting> {
+    let snapshot = record.settings_snapshot.as_ref();
+    let live = !matches!(
+        record.state,
+        InstanceState::Stopped | InstanceState::Failed | InstanceState::Stopping
+    );
+    record
+        .settings
+        .iter()
+        .map(|row| {
+            let snap_key = row
+                .key
+                .strip_prefix("ai.tier.")
+                .map_or_else(|| row.key.clone(), |role| format!("tier.{role}"));
+            let mut view = row.clone();
+            let mut pending = None;
+            if let Some(snapshot) = snapshot {
+                if let Some(held) = snapshot.in_force.iter().find(|r| r.key == snap_key) {
+                    view.value.clone_from(&held.value);
+                    view.source = held.source.clone();
+                }
+                pending = snapshot
+                    .pending
+                    .iter()
+                    .find(|p| p.key == snap_key)
+                    .map(|p| PendingView {
+                        value: p.value.clone(),
+                        takes_effect: live
+                            .then(|| {
+                                snapshot
+                                    .promote_at
+                                    .as_deref()
+                                    .and_then(|at| {
+                                        time::OffsetDateTime::parse(
+                                            at,
+                                            &time::format_description::well_known::Rfc3339,
+                                        )
+                                        .ok()
+                                    })
+                                    .map(|at| {
+                                        format!("about {:02}:{:02} UTC", at.hour(), at.minute())
+                                    })
+                            })
+                            .flatten(),
+                        never_took_effect: !live,
+                    });
+            }
+            StatusSetting { view, pending }
+        })
+        .collect()
+}
+
+/// What a limit looser than its default costs, for the suffix of its row (feature 011, FR-032):
+/// the allocation is the capital, and no market figure is used.
+fn looser_than_default(record: &Record, row: &crate::config::SettingView) -> Option<String> {
+    use crate::config::limits::{self, ChangeKind};
+    use rust_decimal::Decimal;
+    let key = LimitKey::from_key(&row.key)?;
+    let number = |text: &str| {
+        text.trim_end_matches(|c: char| !c.is_ascii_digit())
+            .parse::<Decimal>()
+            .ok()
+    };
+    let value = number(&row.value)?;
+    let default = key.spec().default;
+    if limits::direction(key, default, value) != ChangeKind::Loosen {
+        return None;
+    }
+    let pct = |k: LimitKey| {
+        record
+            .settings
+            .iter()
+            .find(|s| s.key == k.key())
+            .and_then(|s| number(&s.value))
+            .unwrap_or(k.spec().default)
+    };
+    let allocation = record.allocation.to_string().parse::<Decimal>().ok()?;
+    let figures = crate::control::consequence::ConsequenceFigures {
+        quote_asset: record.pair.quote().to_owned(),
+        allocation,
+        capital: allocation,
+        capital_day_start: allocation,
+        peak_equity: allocation,
+        loss_today: Decimal::ZERO,
+        drawdown_now: Decimal::ZERO,
+        entries_today: 0,
+        last_price: None,
+        avg_traded_value_per_interval: None,
+        interval: record.interval,
+        risk_per_trade_pct: pct(LimitKey::RiskPerTrade),
+        position_value_cap_pct: pct(LimitKey::PositionValueCap),
+        daily_loss_pct: pct(LimitKey::InstanceDailyLoss),
+        drawdown_pct: pct(LimitKey::InstanceDrawdown),
+    };
+    Some(format!(
+        "looser than default \u{2014} {}",
+        crate::control::consequence::startup_phrase(key, default, value, &figures)
+    ))
+}
+
 /// The settings table and the limits table, each row with its source.
 fn settings_tables(record: &Record) -> String {
     let mut settings = Vec::new();
     let mut limits = Vec::new();
-    for s in &record.settings {
+    for effective in status_settings(record) {
+        let s = &effective.view;
         let mut value = s.value.clone();
         if s.key == "allocation" {
             value = format!("{value} {}", record.pair.quote());
         }
-        let cells = [s.label.clone(), value, s.source.label()];
+        let mut source = s.source.label();
+        if let Some(suffix) = looser_than_default(record, s) {
+            source = format!("{source}  {suffix}");
+        }
+        if let Some(pending) = &effective.pending {
+            source = format!("{source}  {}", pending.text());
+        }
+        let cells = [s.label.clone(), value, source];
         if LimitKey::from_key(&s.key).is_some() {
             limits.push(cells);
         } else {
@@ -75,6 +216,147 @@ fn settings_tables(record: &Record) -> String {
 pub const CLAUDE_CODE_NOTICE: &str = "AI: agent requests use your Claude plan through Claude Code and share its limits.\n\
      If usage credits are turned on in your Claude account, requests past the limit can cost money;\n\
      turn them off or cap them there.\n";
+
+/// A cost with at least two fractional digits and no more than it has, so `0.1` reads `0.10`
+/// and `4.36608` is not rounded.
+fn exact_cost(value: rust_decimal::Decimal) -> String {
+    let mut shown = value.normalize();
+    if shown.scale() < 2 {
+        shown.rescale(2);
+    }
+    shown.to_string()
+}
+
+/// `value` with a comma between thousands, as the fixed allowances are written in the spec.
+fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The "AI spend" block of the startup summary (contracts/cli.md): prices, the expected daily
+/// spend with its basis, the cap and its source with the proposal, and the fixed 30-day
+/// thresholds, with the notice for an estimate above the halt amount or for caps not (fully)
+/// enforced.
+pub fn spend_summary(plan: &crate::spend::StartPlan) -> String {
+    use crate::spend::estimate::money;
+    use crate::spend::{HALT_PCT, WARN_PCT};
+    let quote = &plan.quote;
+    let hundred = rust_decimal::Decimal::from(100);
+    let mut out = String::from("\nAI spend\n");
+    let prices: Vec<String> = plan
+        .price_sources
+        .iter()
+        .map(|(tier, source)| {
+            let price = plan.prices.for_tier(*tier);
+            let shown = |p: Option<rust_decimal::Decimal>| {
+                p.map_or_else(|| "unknown".to_owned(), |p| p.normalize().to_string())
+            };
+            format!(
+                "{tier} {} / {} ({source})",
+                shown(price.input_per_mtok),
+                shown(price.output_per_mtok)
+            )
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "  Prices ({quote} per 1M units): {}",
+        prices.join(", ")
+    );
+    match &plan.estimate {
+        Some(e) => {
+            let _ = writeln!(
+                out,
+                "  Expected AI spend: {} {quote}/day ({} cycles × {}, basis: {})",
+                money(e.expected_daily),
+                e.cycles_per_day.normalize(),
+                exact_cost(e.full_cycle_cost),
+                e.basis.label()
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  Expected AI spend: unknown (no prices configured); no cap proposed"
+            );
+        }
+    }
+    if let Some(e) = &plan.estimate
+        && e.basis == crate::spend::estimate::Basis::WorstCase
+    {
+        let _ = writeln!(
+            out,
+            "  Worst case per cycle: {} {quote} ({} invocations × {} input and {} output units, at the highest prices in use)",
+            exact_cost(e.full_cycle_cost),
+            crate::spend::WORST_CASE_INVOCATIONS,
+            thousands(crate::spend::WORST_CASE_INPUT_UNITS),
+            thousands(crate::spend::WORST_CASE_OUTPUT_UNITS),
+        );
+    }
+    match (&plan.cap, &plan.estimate) {
+        (Some(cap), Some(e)) => {
+            let _ = writeln!(
+                out,
+                "  Daily cap: {} {quote} ({})   proposal: {}",
+                money(cap.value),
+                cap.source,
+                money(e.proposal)
+            );
+        }
+        (Some(cap), None) => {
+            let _ = writeln!(
+                out,
+                "  Daily cap: {} {quote} ({})",
+                money(cap.value),
+                cap.source
+            );
+        }
+        (None, _) => {
+            let _ = writeln!(out, "  Daily cap: none");
+        }
+    }
+    let share = |pct: u32| money(plan.allocation * rust_decimal::Decimal::from(pct) / hundred);
+    let _ = writeln!(
+        out,
+        "  30-day thresholds (fixed): warning above {WARN_PCT} % ({} {quote}), halt above {HALT_PCT} % ({} {quote})",
+        share(WARN_PCT),
+        share(HALT_PCT)
+    );
+    if let Some(e) = &plan.estimate
+        && e.exceeds_halt
+    {
+        let _ = writeln!(
+            out,
+            "  warning: expected 30-day spend {} exceeds the 30-day halt amount {}; the Instance is expected to reach its daily cap or the 30-day halt",
+            money(e.expected_daily * rust_decimal::Decimal::from(30)),
+            money(e.halt_amount)
+        );
+    }
+    match &plan.enforcement {
+        crate::spend::Enforcement::Full => {}
+        crate::spend::Enforcement::NotEnforced => {
+            out.push_str(
+                "  AI spend caps are not enforced: no prices configured; set prices to enable them\n",
+            );
+        }
+        crate::spend::Enforcement::Partial { unpriced } => {
+            let tiers: Vec<String> = unpriced.iter().map(ToString::to_string).collect();
+            let _ = writeln!(
+                out,
+                "  AI spend caps partly enforced: tier {} has no price",
+                tiers.join(", ")
+            );
+        }
+    }
+    out
+}
 
 /// The startup summary printed once the Instance is Running.
 pub fn startup_summary(record: &Record, records_dir: &std::path::Path) -> String {
@@ -479,6 +761,8 @@ pub struct HaltView {
     pub since: String,
     pub resume: crate::policy::risk_state::ResumeCondition,
     pub resume_text: String,
+    /// `daily_reset` or `needs_resume_peak_choice` (feature 010).
+    pub resume_condition: &'static str,
 }
 
 impl HaltView {
@@ -490,8 +774,151 @@ impl HaltView {
             since: crate::clock::format_rfc3339(halt.since),
             resume: halt.resume,
             resume_text: halt.resume.text().to_owned(),
+            resume_condition: match halt.resume {
+                crate::policy::risk_state::ResumeCondition::DailyReset => "daily_reset",
+                crate::policy::risk_state::ResumeCondition::Operator => "needs_resume_peak_choice",
+            },
         }
     }
+}
+
+/// How the 30-day AI spend halt ends: only the Operator, acknowledged, on the dashboard.
+pub const AI_SPEND_30_DAY_RESUME: &str =
+    "only an acknowledged resume on the dashboard, after you have read the spend";
+
+/// The 30-day AI spend as `status` shows it (feature 012, contracts/cli.md), worked out from the
+/// trail alone: the known spend, the allocation, and whether the warning or the halt holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThirtyDayStatus {
+    pub spend: rust_decimal::Decimal,
+    pub allocation: rust_decimal::Decimal,
+    pub quote: String,
+    pub warning: bool,
+    pub halt: bool,
+}
+
+impl ThirtyDayStatus {
+    fn pct(&self) -> String {
+        crate::spend::percent_of(self.spend, self.allocation)
+    }
+
+    /// `AI spend 30 days: 12.34 USDT = 1.23 % of 1000 USDT (warning > 2 %, halt > 5 %)`, and a
+    /// warning line while the warning is raised.
+    pub fn text(&self) -> String {
+        let show = |value: rust_decimal::Decimal| format!("{} {}", value.normalize(), self.quote);
+        let mut out = format!(
+            "AI spend 30 days: {} = {} % of {} (warning > {} %, halt > {} %)\n",
+            show(self.spend),
+            rust_decimal::Decimal::from_str_exact(&self.pct())
+                .unwrap_or_default()
+                .round_dp(2)
+                .normalize(),
+            show(self.allocation),
+            crate::spend::WARN_PCT,
+            crate::spend::HALT_PCT,
+        );
+        if self.warning {
+            let _ = writeln!(
+                out,
+                "Warning: AI spend of the last 30 days is above {} % of the allocation; entries halt above {} %.",
+                crate::spend::WARN_PCT,
+                crate::spend::HALT_PCT,
+            );
+        }
+        out
+    }
+}
+
+/// `status --json` with `ai_spend`: the costs report's spend figures (contracts/cli.md).
+pub fn with_ai_spend_json(status: &str, report: &crate::spend::report::CostsReport) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    let mut spend = report.to_json();
+    if let Some(object) = spend.as_object_mut() {
+        // The per-day, role and trade tables belong to the costs page, not to `status`.
+        for key in [
+            "days",
+            "roles",
+            "trades",
+            "not_attributed",
+            "total_cost",
+            "mode",
+            "quote",
+        ] {
+            object.remove(key);
+        }
+        if report.estimate.is_none() {
+            object.insert("estimate".to_owned(), serde_json::Value::Null);
+        }
+    }
+    value["ai_spend"] = spend;
+    document(&value)
+}
+
+/// The "AI spend today" line and the enforcement notice of `status` (contracts/cli.md), before
+/// the 30-day lines.
+pub fn ai_spend_today_text(report: &crate::spend::report::CostsReport) -> String {
+    use crate::spend::estimate::money;
+    let quote = &report.quote;
+    let show = |text: &str| {
+        text.parse::<rust_decimal::Decimal>()
+            .map_or_else(|_| text.to_owned(), money)
+    };
+    let today = &report.today;
+    let mut out = match (&today.cap, &today.pct_of_cap) {
+        (Some(cap), Some(pct)) => format!(
+            "AI spend today: {} / {} {quote} ({pct} %), resets 00:00 UTC",
+            show(&today.spend),
+            show(cap),
+        ),
+        _ => format!(
+            "AI spend today: {} {quote} (no daily cap), resets 00:00 UTC",
+            show(&today.spend)
+        ),
+    };
+    if today.unknown > 0 {
+        let _ = write!(
+            out,
+            "   [{} {} of unknown cost]",
+            today.unknown,
+            if today.unknown == 1 {
+                "request"
+            } else {
+                "requests"
+            }
+        );
+    }
+    out.push('\n');
+    match report.enforcement {
+        "not_enforced" => out.push_str(
+            "AI spend caps are not enforced: no prices configured; set prices to enable them\n",
+        ),
+        "partial" => {
+            let _ = writeln!(
+                out,
+                "AI spend caps partly enforced: tier {} has no price",
+                report.unpriced_tiers.join(", ")
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `status` with the AI spend lines before `Started:`: today against the cap, then the 30 days.
+pub fn with_ai_spend_text(status: &str, report: &crate::spend::report::CostsReport) -> String {
+    let thirty = ThirtyDayStatus {
+        spend: report.rolling_30d.spend.parse().unwrap_or_default(),
+        allocation: report.rolling_30d.allocation.parse().unwrap_or_default(),
+        quote: report.quote.clone(),
+        warning: report.warning,
+        halt: report
+            .halts
+            .iter()
+            .any(|h| h == crate::policy::risk_state::HaltRule::AiSpend30Day.as_str()),
+    };
+    let block = format!("{}{}", ai_spend_today_text(report), thirty.text());
+    status.replacen("\nStarted:   ", &format!("\n{block}Started:   "), 1)
 }
 
 /// One line per halt, as `status` shows them under the state (contracts/cli.md).
@@ -499,6 +926,29 @@ pub fn halt_lines(id: &impl std::fmt::Display, halts: &[HaltView]) -> String {
     use crate::policy::risk_state::ResumeCondition;
     let mut out = String::new();
     for halt in halts {
+        if halt.rule == crate::policy::risk_state::HaltRule::AiSpendDailyCap {
+            let _ = writeln!(
+                out,
+                "  {}  (spent {} of the daily cap {}, since {})",
+                crate::spend::guard::ENTRIES_PAUSED_STATUS,
+                halt.measured,
+                halt.limit,
+                halt.since,
+            );
+            continue;
+        }
+        if halt.rule == crate::policy::risk_state::HaltRule::AiSpend30Day {
+            let _ = writeln!(
+                out,
+                "  halt {}  measured {}%  limit {}%  since {}  resumes: {}",
+                halt.rule.as_str(),
+                halt.measured,
+                halt.limit,
+                halt.since,
+                AI_SPEND_30_DAY_RESUME,
+            );
+            continue;
+        }
         let how = match halt.resume {
             ResumeCondition::Operator => {
                 format!(" (actrader resume {id} --acknowledge --reset-peak|--keep-peak)")
@@ -593,11 +1043,435 @@ pub fn with_ai_text(status: &str, reported: Option<&Reported>) -> String {
     status.replacen("\nStarted:   ", &format!("\n{line}Started:   "), 1)
 }
 
+/// The autonomy threshold in force and where it came from, for `status` (FR-003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThresholdLine {
+    value: AutonomyThreshold,
+    quote: String,
+    source: ThresholdSource,
+}
+
+impl ThresholdLine {
+    /// The threshold `state` holds, shown in `quote`.
+    pub fn of(state: &ThresholdState, quote: &str) -> Self {
+        Self {
+            value: state.current,
+            quote: quote.to_owned(),
+            source: state.source,
+        }
+    }
+
+    fn source_text(&self) -> String {
+        match self.source {
+            ThresholdSource::Default(mode) => format!("default ({})", mode.as_str()),
+            ThresholdSource::Dashboard { at } => format!("dashboard, {}", format_rfc3339(at)),
+        }
+    }
+
+    /// `Autonomy threshold: unlimited (default (paper))` / `… 50 USDT (dashboard, <UTC>)`.
+    pub fn line(&self) -> String {
+        let shown = match self.value {
+            AutonomyThreshold::Unlimited => self.value.as_text(),
+            AutonomyThreshold::Limit(_) => format!("{} {}", self.value.as_text(), self.quote),
+        };
+        format!("Autonomy threshold: {shown} ({})", self.source_text())
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let (source, mode, changed_at) = match self.source {
+            ThresholdSource::Default(mode) => ("default", Some(mode.as_str()), None),
+            ThresholdSource::Dashboard { at } => ("dashboard", None, Some(format_rfc3339(at))),
+        };
+        serde_json::json!({
+            "value": self.value.as_text(),
+            "quote": self.quote,
+            "source": source,
+            "mode": mode,
+            "changed_at": changed_at,
+        })
+    }
+}
+
+/// `status` with the `Autonomy threshold:` line before `Started:`.
+pub fn with_threshold_text(status: &str, threshold: &ThresholdLine) -> String {
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}\nStarted:   ", threshold.line()),
+        1,
+    )
+}
+
+/// `status --json` with the additive top-level `autonomy_threshold`.
+pub fn with_threshold_json(status: &str, threshold: &ThresholdLine) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["autonomy_threshold"] = threshold.json();
+    document(&value)
+}
+
+/// What a kill in force did, as `status` and `risk` show it (feature 010, contracts/cli.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KillView {
+    /// `keep_positions` or `flatten`.
+    pub choice: &'static str,
+    pub at: String,
+    /// `command line` or `dashboard, session <id>`.
+    pub origin: String,
+    /// `none: the positions were kept`, `confirmed`, or `unconfirmed: …`.
+    pub flatten: String,
+    pub residual: Option<String>,
+}
+
+impl KillView {
+    pub fn of(kill: &crate::control::fold::KillProgress) -> Self {
+        use crate::control::fold::FlattenState;
+        use crate::control::request::{KillChoice, Origin};
+        let (flatten, residual) = match &kill.flatten {
+            None => ("none: the positions were kept".to_owned(), None),
+            Some(FlattenState::Confirmed { residual }) => (
+                "confirmed".to_owned(),
+                residual.map(|r| r.normalize().to_string()),
+            ),
+            Some(other) => (format!("unconfirmed: {other:?}"), None),
+        };
+        Self {
+            choice: match kill.choice {
+                KillChoice::KeepPositions => "keep_positions",
+                KillChoice::Flatten => "flatten",
+            },
+            at: crate::clock::format_rfc3339(kill.at),
+            origin: match &kill.origin {
+                Origin::Dashboard { session } => format!("dashboard, session {session}"),
+                Origin::CommandLine => "command line".to_owned(),
+            },
+            flatten,
+            residual,
+        }
+    }
+
+    /// `Killed — <choice> by <origin> at <time>; flatten <…>; residual <qty>`.
+    pub fn line(&self) -> String {
+        let mut line = format!(
+            "Killed — {} by {} at {}; flatten {}",
+            self.choice, self.origin, self.at, self.flatten
+        );
+        if let Some(residual) = &self.residual {
+            let _ = write!(line, "; residual {residual}");
+        }
+        line
+    }
+}
+
+/// `status` with the `Killed — …` line after the state, nothing without a kill.
+pub fn with_kill_text(status: &str, kill: Option<&KillView>) -> String {
+    let Some(kill) = kill else {
+        return status.to_owned();
+    };
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}\nStarted:   ", kill.line()),
+        1,
+    )
+}
+
+/// `risk` with the `Killed — …` line under the heading, nothing without a kill.
+pub fn with_kill_risk_text(risk: &str, kill: Option<&KillView>) -> String {
+    let Some(kill) = kill else {
+        return risk.to_owned();
+    };
+    match risk.split_once('\n') {
+        Some((head, rest)) => format!("{head}\n{}\n{rest}", kill.line()),
+        None => format!("{risk}\n{}\n", kill.line()),
+    }
+}
+
+/// `status --json` / `risk --json` with the additive top-level `kill` (`null` unless killed) and
+/// `halts` (rule, measured, limit and resume condition of each halt in force).
+pub fn with_kill_and_halts_json(
+    document_text: &str,
+    kill: Option<&KillView>,
+    halts: &[HaltView],
+    pretty: bool,
+) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(document_text).expect("the document is JSON");
+    value["kill"] = kill.map_or(serde_json::Value::Null, |k| {
+        serde_json::to_value(k).unwrap_or_default()
+    });
+    value["halts"] = halts
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "rule": h.rule.as_str(),
+                "measured": h.measured,
+                "limit": h.limit,
+                "resume_condition": h.resume_condition,
+            })
+        })
+        .collect();
+    if pretty {
+        document(&value)
+    } else {
+        format!("{value}\n")
+    }
+}
+
 /// `status --json` with the additive top-level `ai_availability`, `null` with nothing to report.
 pub fn with_ai_json(status: &str, reported: Option<&Reported>) -> String {
     let mut value: serde_json::Value =
         serde_json::from_str(status).expect("status is a JSON document");
     value["ai_availability"] = reported.map(Reported::json).unwrap_or_default();
+    document(&value)
+}
+
+/// The account's alerts as `status` shows them (feature 013, contracts/cli.md): active counts per
+/// severity, how many were raised since the Operator last opened the alert centre, and the
+/// Action-required alerts nobody has acknowledged yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertsView {
+    action_required: u64,
+    warning: u64,
+    info: u64,
+    since_last_visit: u64,
+    needs_attention: Vec<AttentionRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttentionRow {
+    alert_id: String,
+    alert_type: &'static str,
+    raised_at: time::OffsetDateTime,
+    label: Option<String>,
+}
+
+impl AlertsView {
+    /// Fold the account log at `path` without locking, creating or appending to it; a missing
+    /// log is an empty account.
+    pub fn read(path: &std::path::Path) -> Result<Self, crate::alerts::store::StoreError> {
+        crate::alerts::store::AccountStore::read_state(path).map(|state| Self::of(&state))
+    }
+
+    pub fn of(state: &crate::alerts::fold::AccountState) -> Self {
+        use crate::alerts::Severity;
+        use crate::alerts::fold::AlertState;
+        let mut view = Self {
+            action_required: 0,
+            warning: 0,
+            info: 0,
+            since_last_visit: 0,
+            needs_attention: Vec::new(),
+        };
+        for alert in state.alerts_in_order() {
+            if state
+                .settings
+                .last_visit_at
+                .is_none_or(|visit| alert.raised_at > visit)
+            {
+                view.since_last_visit += 1;
+            }
+            if !alert.is_active() {
+                continue;
+            }
+            match alert.severity {
+                Severity::ActionRequired => view.action_required += 1,
+                Severity::Warning => view.warning += 1,
+                Severity::Info => view.info += 1,
+            }
+            if alert.severity == Severity::ActionRequired && alert.state() == AlertState::Active {
+                let label = alert.instance_label.as_ref().and_then(|l| {
+                    let field = |name: &str| l.get(name).and_then(|v| v.as_str());
+                    Some(format!("{} {}", field("pair")?, field("mode")?))
+                });
+                view.needs_attention.push(AttentionRow {
+                    alert_id: alert.alert_id.to_string(),
+                    alert_type: alert.key.alert_type.name(),
+                    raised_at: alert.raised_at,
+                    label,
+                });
+            }
+        }
+        view
+    }
+
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.action_required > 0 {
+            parts.push(format!("{} action required", self.action_required));
+        }
+        if self.warning > 0 {
+            parts.push(plural(self.warning, "warning", "warnings"));
+        }
+        if self.info > 0 {
+            parts.push(format!("{} info", self.info));
+        }
+        let active = if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join(", ")
+        };
+        format!(
+            "Alerts: {active} active ({} since last visit)\n",
+            self.since_last_visit
+        )
+    }
+
+    /// The `Alerts:` line and one line per alert that needs attention.
+    pub fn text(&self) -> String {
+        let mut out = self.summary();
+        for row in &self.needs_attention {
+            let _ = write!(
+                out,
+                "  {}  {}  {}",
+                crate::alerts::Severity::ActionRequired,
+                row.alert_type.replace('_', " "),
+                local_at(row.raised_at),
+            );
+            if let Some(label) = &row.label {
+                let _ = write!(out, "  ({})", escape_controls(label));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "action_required": self.action_required,
+            "warning": self.warning,
+            "info": self.info,
+            "since_last_visit": self.since_last_visit,
+            "needs_attention": self.needs_attention.iter().map(|row| serde_json::json!({
+                "alert_id": row.alert_id,
+                "type": row.alert_type,
+                "raised_at": format_rfc3339(row.raised_at),
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// `status` with the alerts block before `Started:`.
+pub fn with_alerts_text(status: &str, alerts: &AlertsView) -> String {
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}Started:   ", alerts.text()),
+        1,
+    )
+}
+
+/// `status --json` with the additive top-level `alerts` object.
+pub fn with_alerts_json(status: &str, alerts: &AlertsView) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["alerts"] = alerts.json();
+    document(&value)
+}
+
+/// The notification channel and its delivery state as `status` shows them (feature 013,
+/// contracts/cli.md): whether a destination is configured (only its masked form), which process
+/// sends, how many notifications wait, and the current delivery failure if any. Read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationsView(crate::dashboard::notifications::NotificationSummary);
+
+impl NotificationsView {
+    /// Fold the account log at the store file and read the destination from the secret store and
+    /// `env` (the value of `ACTRADER_NOTIFICATION_DESTINATION`). Nothing is locked, created or
+    /// appended; a missing log is an empty account.
+    pub fn read(
+        paths: &crate::paths::Paths,
+        env: Option<std::ffi::OsString>,
+    ) -> Result<Self, crate::alerts::store::StoreError> {
+        let state = crate::alerts::store::AccountStore::read_state(&paths.account_store_file())?;
+        let channel = crate::notify::destination::resolve(paths, env).status();
+        Ok(Self(
+            crate::dashboard::notifications::NotificationSummary::of(&state, channel),
+        ))
+    }
+
+    /// The `Notifications:` line, and a second line while delivery is failing.
+    pub fn text(&self) -> String {
+        escape_controls(&self.0.line())
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        self.0.cli_json()
+    }
+}
+
+/// `status` with the notifications block after the alerts block, before `Started:`.
+pub fn with_notifications_text(status: &str, notifications: &NotificationsView) -> String {
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}Started:   ", notifications.text()),
+        1,
+    )
+}
+
+/// `status --json` with the additive top-level `notifications` object.
+pub fn with_notifications_json(status: &str, notifications: &NotificationsView) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["notifications"] = notifications.json();
+    document(&value)
+}
+
+/// The health panel as `status` shows it (feature 013, FR-032, contracts/cli.md): what the stored
+/// records show of the seven items. Live request outcomes are not available to a separate process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthView(crate::health::HealthReport);
+
+impl HealthView {
+    /// Build from the account log, the Instance's market snapshot and the channel configuration.
+    /// Read-only: nothing is locked, created or appended.
+    pub fn read(
+        paths: &crate::paths::Paths,
+        instance: crate::ids::InstanceId,
+        paper: bool,
+        channel_configured: bool,
+    ) -> Result<Self, crate::alerts::store::StoreError> {
+        let state = crate::alerts::store::AccountStore::read_state(&paths.account_store_file())?;
+        let collector = crate::health::collect::HealthCollector::new(
+            std::sync::Arc::new(crate::clock::SystemClock),
+            paths.market_file(&instance),
+            paper,
+        );
+        Ok(Self(collector.report_offline(&state, channel_configured)))
+    }
+
+    /// The `Health:` block, one line per item with symbol and text.
+    pub fn text(&self) -> String {
+        let mut out = String::from("Health:\n");
+        for r in &self.0.items {
+            let _ = writeln!(
+                out,
+                "  {} {:<18} {}: {}",
+                r.status.symbol(),
+                r.item.label(),
+                r.status.text(),
+                escape_controls(&r.figure)
+            );
+        }
+        out
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        self.0.to_json()
+    }
+}
+
+/// `status` with the health block before `Started:`.
+pub fn with_health_text(status: &str, health: &HealthView) -> String {
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}Started:   ", health.text()),
+        1,
+    )
+}
+
+/// `status --json` with the additive top-level `health` object.
+pub fn with_health_json(status: &str, health: &HealthView) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["health"] = health.json();
     document(&value)
 }
 
@@ -685,6 +1559,13 @@ pub fn verify_pass_text(report: &VerificationReport) -> String {
         "Entries:    {} checked",
         grouped(report.entries_checked)
     );
+    if report.approval_entries > 0 {
+        let _ = writeln!(
+            out,
+            "Approvals:  {} approval entries checked",
+            grouped(report.approval_entries)
+        );
+    }
     let _ = writeln!(out, "First:      {}", when(&report.first_entry_at));
     let _ = writeln!(out, "Last:       {}", when(&report.last_entry_at));
     for note in &report.notes {
@@ -763,7 +1644,7 @@ struct InstanceStatus<'a> {
     state_changed_at: &'a str,
     started_at: &'a str,
     stopped_at: Option<&'a str>,
-    settings: &'a [SettingView],
+    settings: Vec<StatusSetting>,
 }
 
 #[derive(Serialize)]
@@ -854,7 +1735,7 @@ pub fn status_json_halts(
             state_changed_at: &record.state_changed_at,
             started_at: &record.started_at,
             stopped_at: record.stopped_at.as_deref(),
-            settings: &record.settings,
+            settings: status_settings(record),
         },
         market,
         audit,
@@ -1159,6 +2040,9 @@ pub fn record_show_v4_text(
         (Trigger::Event, Some(bid)) => format!("event (reference bid {})", bid.normalize()),
         (Trigger::Event, None) => "event".to_owned(),
         (Trigger::Scheduled, _) => "scheduled".to_owned(),
+        (Trigger::Requested, _) => "requested by the Operator".to_owned(),
+        (Trigger::Operator, _) => "operator action".to_owned(),
+        (Trigger::KillSwitch, _) => "kill switch".to_owned(),
     };
     let _ = writeln!(out, "Trigger:    {trigger}");
     let allowed = match stored.allowed_outcomes {
@@ -1209,6 +2093,127 @@ pub fn record_show_v4_text(
         }
     }
     out
+}
+
+/// The Approval section of `record show`: the request's figures, how it ended, and every re-check
+/// rule result (feature 009, FR-027). Printed after the Policy Engine results and before the
+/// orders. `running` says whether the Instance is still running, for the derived label of a
+/// request nobody decided (never stored).
+pub fn record_show_approval_text(
+    outcome: &crate::approval::fold::ApprovalOutcome,
+    running: bool,
+) -> String {
+    use crate::audit::record::OperatorActionKind;
+    let request = &outcome.request;
+    let mut out = String::from("Approval\n");
+    let mut line = |text: String| {
+        out.push_str("  ");
+        out.push_str(&escape_controls(&text));
+        out.push('\n');
+    };
+    line(format!("Request:    {}", request.request_id));
+    let status = outcome.display_status(running);
+    if status == crate::approval::fold::ENDED_WITHOUT_DECISION {
+        line(
+            "Status:     ended without a decision \u{2014} the Instance stopped running before \
+             anyone decided; nothing was placed"
+                .to_owned(),
+        );
+    } else {
+        line(format!("Status:     {status}"));
+    }
+    let threshold = match request.threshold_at_creation {
+        crate::approval::threshold::AutonomyThreshold::Unlimited => "unlimited".to_owned(),
+        crate::approval::threshold::AutonomyThreshold::Limit(limit) => limit.to_string(),
+    };
+    line(format!("Threshold:  {threshold} when asked"));
+    line(format!(
+        "Entry:      buy {} {} at {} (order value {}, largest loss {})",
+        request.quantity,
+        request.pair,
+        request.reference_price,
+        request.order_value,
+        request.max_loss_quote
+    ));
+    line(format!(
+        "Asked:      {}  expires {}",
+        local_at(request.created_at),
+        local_at(request.expires_at)
+    ));
+    if let (Some(at), Some(session)) = (outcome.resolved_at, &outcome.session) {
+        let action = match outcome.action {
+            Some(OperatorActionKind::Approve) => "approved",
+            Some(OperatorActionKind::ApproveReduced) => "approved a reduced quantity",
+            Some(OperatorActionKind::Reject) => "rejected",
+            None => "no Operator action",
+        };
+        line(format!(
+            "Resolved:   {} \u{2014} {action} (session {session})",
+            local_at(at)
+        ));
+    } else if let Some(at) = outcome.resolved_at {
+        line(format!("Resolved:   {}", local_at(at)));
+    }
+    if let Some(quantity) = outcome.approved_quantity {
+        line(format!("Approved quantity: {}", quantity.normalize()));
+    }
+    if let Some(note) = &outcome.note {
+        line(format!("Note:       {note}"));
+    }
+    if let Some(reason) = outcome.reason {
+        line(format!(
+            "Cancelled:  {}",
+            format!("{reason:?}").to_lowercase()
+        ));
+    }
+    for check in &outcome.re_checks {
+        line(format!(
+            "Re-check {} \u{2014} {}",
+            check.evaluation_id,
+            if check.verdict == crate::policy::Verdict::Approved {
+                "passed"
+            } else {
+                "failed"
+            }
+        ));
+        for result in &check.results {
+            let measured = result
+                .measured
+                .iter()
+                .map(|(k, v)| format!("{k} = {v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            line(format!(
+                "  {} {}  limit {}  measured {measured}",
+                if result.result == crate::policy::ResultKind::Pass {
+                    "pass  "
+                } else {
+                    "FAILED"
+                },
+                result.rule.as_str(),
+                result.limit,
+            ));
+        }
+    }
+    out
+}
+
+/// The `approval` member of `record show --json`: the request, how it ended and its re-checks.
+pub fn record_show_approval_json(
+    outcome: &crate::approval::fold::ApprovalOutcome,
+    running: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "request": outcome.request,
+        "status": outcome.status.as_str(),
+        "display_status": outcome.display_status(running),
+        "resolved_at": outcome.resolved_at.map(crate::clock::format_rfc3339),
+        "session": outcome.session,
+        "approved_quantity": outcome.approved_quantity.map(|q| q.to_string()),
+        "note": outcome.note,
+        "re_checks": outcome.re_checks,
+        "failed_rules": outcome.failed_rules,
+    })
 }
 
 /// The record as the Operator reads it (no colour; local times with the zone named).
@@ -1635,6 +2640,17 @@ pub fn record_show_json(
     format: u32,
     record: &crate::audit::record::DecisionRecordV3,
 ) -> String {
+    record_show_json_with(instance_id, seq, format, record, None)
+}
+
+/// [`record_show_json`] with the `approval` member: `null` for a cycle that made no request.
+pub fn record_show_json_with(
+    instance_id: &str,
+    seq: u64,
+    format: u32,
+    record: &crate::audit::record::DecisionRecordV3,
+    approval: Option<serde_json::Value>,
+) -> String {
     let mut body = record.to_value().unwrap_or(serde_json::Value::Null);
     // A record written before format 5 has no provider name: say so with `null`.
     if let Some(usage) = body.get_mut("usage").and_then(|u| u.as_array_mut()) {
@@ -1647,6 +2663,7 @@ pub fn record_show_json(
         "seq": seq,
         "format": format,
         "record": body,
+        "approval": approval,
     });
     format!("{document}\n")
 }
@@ -2156,6 +3173,640 @@ pub fn trades_json(instance: &str, trades: &crate::audit::trades::Trades) -> Str
     }))
 }
 
+// --- kill and resume from the command line (feature 010, contracts/cli.md) ---
+
+/// The position the Instance holds after a control, for the JSON document and the text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ControlPosition {
+    pub quantity: rust_decimal::Decimal,
+    pub average_entry: Option<rust_decimal::Decimal>,
+    pub stop: Option<rust_decimal::Decimal>,
+    pub target: Option<rust_decimal::Decimal>,
+}
+
+impl ControlPosition {
+    pub fn of(position: Option<&crate::execution::Position>) -> Self {
+        position.map_or_else(Self::default, |p| Self {
+            quantity: p.quantity,
+            average_entry: Some(p.average_entry),
+            stop: Some(p.stop_price),
+            target: p.target_price,
+        })
+    }
+}
+
+fn decimal_text(value: rust_decimal::Decimal) -> String {
+    value.normalize().to_string()
+}
+
+fn origin_text(origin: &crate::control::request::Origin) -> String {
+    match origin {
+        crate::control::request::Origin::Dashboard { session } => {
+            format!("dashboard, session {session}")
+        }
+        crate::control::request::Origin::CommandLine => "command line".to_owned(),
+    }
+}
+
+fn kill_choice_text(choice: crate::control::request::KillChoice) -> &'static str {
+    match choice {
+        crate::control::request::KillChoice::KeepPositions => "keep_positions",
+        crate::control::request::KillChoice::Flatten => "flatten",
+    }
+}
+
+fn outcome_text(outcome: crate::control::request::Outcome) -> &'static str {
+    use crate::control::request::Outcome;
+    match outcome {
+        Outcome::Done => "done",
+        Outcome::NoChange => "no_change",
+        Outcome::Refused => "refused",
+        Outcome::Pending => "pending",
+        Outcome::CancelledPending => "cancelled_pending",
+    }
+}
+
+fn control_status_json(
+    status: &crate::control::request::ControlStatus,
+    position: &ControlPosition,
+) -> serde_json::Value {
+    let kill = status.kill.as_ref().map(|k| {
+        serde_json::json!({
+            "choice": kill_choice_text(k.choice),
+            "at": format_rfc3339(k.at),
+            "origin": match &k.origin {
+                crate::control::request::Origin::Dashboard { .. } => "dashboard",
+                crate::control::request::Origin::CommandLine => "command_line",
+            },
+            "flatten": k.flatten,
+            "unconfirmed": serde_json::Value::Null,
+            "residual": k.residual.map(decimal_text),
+        })
+    });
+    serde_json::json!({
+        "state": status.state.to_string(),
+        "kill": kill,
+        "position": {
+            "quantity": decimal_text(status.position_qty.unwrap_or(position.quantity)),
+            "average_entry": position.average_entry.map(decimal_text),
+            "stop": position.stop.map(decimal_text),
+            "target": position.target.map(decimal_text),
+        },
+        "open_orders": status.open_orders.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "halts": status.halts.iter().map(|h| serde_json::json!({
+            "rule": h.rule,
+            "measured": h.measured,
+            "limit": h.limit,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `kill --json` / `resume --json` for an answered request: exactly one document.
+pub fn control_answer_json(
+    answer: &crate::control::request::ControlAnswer,
+    position: &ControlPosition,
+) -> String {
+    document(&serde_json::json!({
+        "request_id": answer.request_id.to_string(),
+        "outcome": outcome_text(answer.outcome),
+        "reason": answer.reason,
+        "status": control_status_json(&answer.status, position),
+    }))
+}
+
+/// `kill --json` / `resume --json` when no answer came in time: the request stays queued.
+pub fn control_pending_json(request_id: uuid::Uuid, state: InstanceState) -> String {
+    document(&serde_json::json!({
+        "request_id": request_id.to_string(),
+        "outcome": "pending",
+        "reason": serde_json::Value::Null,
+        "status": { "state": state.to_string() },
+    }))
+}
+
+/// The human text of an answered request. `restated` is the effect the Operator confirmed.
+pub fn control_answer_text(
+    answer: &crate::control::request::ControlAnswer,
+    restated: &str,
+    position: &ControlPosition,
+) -> String {
+    use crate::control::request::Outcome;
+    let status = &answer.status;
+    let mut out = String::new();
+    match (answer.outcome, &status.kill) {
+        (Outcome::NoChange, Some(kill)) => {
+            let _ = writeln!(
+                out,
+                "already Killed ({}, {}, {}); nothing was changed",
+                kill_choice_text(kill.choice),
+                format_rfc3339(kill.at),
+                origin_text(&kill.origin)
+            );
+        }
+        (Outcome::NoChange, None) => {
+            let _ = writeln!(out, "nothing was changed");
+        }
+        _ => {
+            let _ = writeln!(out, "{restated}");
+            let _ = writeln!(out, "done");
+        }
+    }
+    let _ = writeln!(out, "state: {}", status.state);
+    if let Some(kill) = &status.kill {
+        let _ = write!(
+            out,
+            "Killed — {} by {} at {}; flatten {}",
+            kill_choice_text(kill.choice),
+            origin_text(&kill.origin),
+            format_rfc3339(kill.at),
+            kill.flatten
+        );
+        if let Some(residual) = kill.residual {
+            let _ = write!(out, "; residual {}", decimal_text(residual));
+        }
+        out.push('\n');
+    }
+    let quantity = status.position_qty.unwrap_or(position.quantity);
+    if quantity.is_zero() {
+        let _ = writeln!(out, "position: none");
+    } else {
+        let price =
+            |v: Option<rust_decimal::Decimal>| v.map_or_else(|| "none".to_owned(), decimal_text);
+        let _ = writeln!(
+            out,
+            "position: {} (average entry {}, stop {}, target {})",
+            decimal_text(quantity),
+            price(position.average_entry),
+            price(position.stop),
+            price(position.target)
+        );
+    }
+    let _ = writeln!(out, "open orders: {}", status.open_orders.len());
+    for halt in &status.halts {
+        let _ = writeln!(
+            out,
+            "halt {}: measured {}, limit {}",
+            halt.rule,
+            halt.measured.as_deref().unwrap_or("-"),
+            halt.limit.as_deref().unwrap_or("-")
+        );
+    }
+    out
+}
+
+/// A refused control: what happened, what the system did, what to do (exit 1).
+pub fn control_refusal(reason: &crate::control::request::RefusalReason) -> AppError {
+    AppError::runtime(reason.what.clone(), reason.did.clone(), reason.next.clone())
+}
+
+/// The control targets an Instance that has ended (exit 1).
+pub fn control_not_running(record: &Record) -> AppError {
+    AppError::runtime(
+        format!(
+            "{} is not running ({}: {})",
+            record.id, record.state, record.state_reason
+        ),
+        "nothing was cancelled or sold",
+        "in paper mode an ended Instance's position cannot be changed; start a new Instance",
+    )
+}
+
+/// No answer within the wait (exit 3): the request stays queued.
+pub fn control_no_answer(id: &InstanceId) -> AppError {
+    AppError::not_found(
+        "no answer yet",
+        "the request stays queued and will be applied once when the Instance reads it",
+        format!("check 'actrader status {id}'"),
+    )
+}
+
+// ---- Restart and recovery (feature 014, contracts/cli.md) ---------------------------------
+
+/// The recovery summary as `start` prints it, before the usual startup summary: the four fixed
+/// lines, then the detail lines. Typed fields only; never a credential or a balance.
+pub fn recovery_summary(
+    summary: &crate::audit::record::RecoverySummary,
+    offline: Option<&crate::audit::record::OfflinePeriod>,
+) -> String {
+    crate::recovery::summary::render(summary, offline)
+}
+
+/// The reason `list` and `status` give for a derived Failed Instance.
+pub const STOPPED_UNEXPECTEDLY: &str = "stopped unexpectedly";
+
+/// The latest recovery summary as `status` shows it (`status --json` `recovery`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryBlock {
+    pub summary_id: String,
+    pub state_reached: InstanceState,
+    pub action_needed: Option<String>,
+    pub pending: Vec<String>,
+    pub unreconciled: Vec<String>,
+    pub dismissed: bool,
+}
+
+/// An offline period that has not ended yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenOffline {
+    pub since: time::OffsetDateTime,
+    pub reason: crate::audit::record::OfflineReason,
+}
+
+/// What `list` and `status` add for restart and recovery, read without writing anything: no
+/// crash is recorded, no lock is taken for good and nothing is created.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecoveryView {
+    /// A non-terminal state, a free lifecycle lock and no orderly stop: stopped unexpectedly.
+    pub derived_failed: bool,
+    /// The last time the Instance is known to have been alive.
+    pub last_liveness_at: Option<time::OffsetDateTime>,
+    /// Set for a derived Failed Instance: when it went offline.
+    pub offline_since: Option<time::OffsetDateTime>,
+    pub superseded_by: Option<InstanceId>,
+    /// An offline period still open: derived Failed, or a running Instance without connectivity
+    /// (set by the caller that knows it).
+    pub open_offline: Option<OpenOffline>,
+    pub offline_periods: Vec<crate::audit::record::OfflinePeriod>,
+    pub recovery: Option<RecoveryBlock>,
+}
+
+impl RecoveryView {
+    /// The light form `list` uses: liveness and supersession only, no trail is read. `liveness` is
+    /// what [`crate::store::Store::peek`] reports.
+    pub fn read(
+        paths: &crate::paths::Paths,
+        record: &Record,
+        liveness: crate::dashboard::source::Liveness,
+    ) -> Self {
+        use crate::dashboard::source::Liveness;
+        // A crash is shown as Failed "stopped unexpectedly" whether or not a reader has already
+        // recorded it (crash detection in `list` and `status` writes `Failed`, as in 001).
+        let derived_failed = (!record.state.is_terminal()
+            && liveness == Liveness::NotAlive
+            && record.orderly_stop.is_none())
+            || (record.state == InstanceState::Failed
+                && record.orderly_stop.is_none()
+                && record.state_reason == crate::store::CRASH_REASON);
+        let last = if derived_failed || record.state == InstanceState::Failed {
+            crate::recovery::liveness::last_liveness(
+                &paths.liveness_dir(&record.id),
+                record.last_liveness_at.as_deref(),
+                || trail_last_entry_at(&paths.trail_file(&record.id)),
+            )
+            .ok()
+            .flatten()
+            .map(|l| l.at)
+        } else {
+            record
+                .last_liveness_at
+                .as_deref()
+                .and_then(|t| crate::clock::parse_rfc3339(t).ok())
+        };
+        Self {
+            derived_failed,
+            last_liveness_at: last,
+            offline_since: if derived_failed { last } else { None },
+            superseded_by: record.superseded_by,
+            open_offline: if derived_failed {
+                last.map(|since| OpenOffline {
+                    since,
+                    reason: crate::audit::record::OfflineReason::InstanceNotRunning,
+                })
+            } else if record.state == InstanceState::Running {
+                // A living Instance without connectivity or after a sleep wrote it (FR-017).
+                crate::dashboard::recovery_view::read_open_offline(
+                    &paths.offline_open_file(&record.id),
+                )
+                .map(|(since, reason)| OpenOffline { since, reason })
+            } else {
+                None
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The full form `status` uses: also the offline periods and the latest recovery summary,
+    /// read from the Instance's trail.
+    pub fn with_history(mut self, paths: &crate::paths::Paths, record: &Record) -> Self {
+        let trail = paths.trail_file(&record.id);
+        self.offline_periods =
+            crate::recovery::summary::offline_periods(&trail).unwrap_or_default();
+        self.recovery =
+            crate::recovery::summary::latest(&trail)
+                .ok()
+                .flatten()
+                .map(|(summary, _)| RecoveryBlock {
+                    summary_id: summary.summary_id.to_string(),
+                    state_reached: summary.state_reached,
+                    action_needed: summary.action_needed,
+                    pending: summary.pending,
+                    unreconciled: summary.unreconciled,
+                    dismissed: record.recovery.as_ref().is_some_and(|r| r.dismissed),
+                });
+        self
+    }
+
+    /// `stopped unexpectedly, offline since 2026-12-30 09:00:15 UTC`.
+    fn failed_reason(&self) -> String {
+        match self.offline_since {
+            Some(at) => format!(
+                "{STOPPED_UNEXPECTEDLY}, offline since {}",
+                crate::recovery::summary::utc_text(at)
+            ),
+            None => STOPPED_UNEXPECTEDLY.to_owned(),
+        }
+    }
+
+    /// What follows the state in `list`: the reason a derived Failed Instance is Failed, that it
+    /// was superseded, or that it is running offline. `None` leaves the plain state.
+    fn state_cell(&self, record: &Record) -> Option<String> {
+        if self.derived_failed {
+            return Some(format!("Failed  {}", self.failed_reason()));
+        }
+        if let Some(by) = self.superseded_by {
+            return Some(format!(
+                "{}  superseded by {by} (fresh start)",
+                record.state
+            ));
+        }
+        match self.open_offline {
+            Some(open) if record.state == InstanceState::Running => Some(format!(
+                "Running  offline since {} ({}), entries held",
+                crate::recovery::summary::utc_text(open.since),
+                offline_reason_phrase(open.reason)
+            )),
+            _ => None,
+        }
+    }
+
+    fn json_offline_since(&self) -> serde_json::Value {
+        match self
+            .offline_since
+            .or(self.open_offline.map(|open| open.since))
+        {
+            Some(at) => format_rfc3339(at).into(),
+            None => serde_json::Value::Null,
+        }
+    }
+}
+
+fn offline_reason_phrase(reason: crate::audit::record::OfflineReason) -> String {
+    enum_text(&reason).replace('_', " ")
+}
+
+/// The time of the trail's last entry, for an Instance with no liveness log (read-only).
+fn trail_last_entry_at(trail: &std::path::Path) -> Option<time::OffsetDateTime> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const WINDOW: u64 = 64 * 1024;
+    let mut file = std::fs::File::open(trail).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(WINDOW);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut window = Vec::new();
+    file.take(WINDOW).read_to_end(&mut window).ok()?;
+    let end = window.iter().rposition(|b| *b == b'\n')?;
+    let body = &window[..end];
+    let from = body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let envelope =
+        crate::audit::envelope::Envelope::parse(std::str::from_utf8(&body[from..]).ok()?).ok()?;
+    let at = crate::audit::formats::peek_identity(envelope.entry_bytes()).1?;
+    crate::clock::parse_rfc3339(&at).ok()
+}
+
+/// [`list_table`] with the recovery state of each row (`views` run parallel to `records`): a
+/// derived Failed Instance reads `Failed  stopped unexpectedly, offline since ...`, a superseded
+/// one `Stopped  superseded by ... (fresh start)`. Other rows are exactly as [`list_table`].
+pub fn list_table_recovery(records: &[Record], views: &[RecoveryView]) -> String {
+    if records.is_empty() {
+        return "No Instances.\n".to_owned();
+    }
+    let rows: Vec<[String; 6]> = records
+        .iter()
+        .enumerate()
+        .map(|(n, r)| {
+            let state = views
+                .get(n)
+                .and_then(|v| v.state_cell(r))
+                .unwrap_or_else(|| r.state.to_string());
+            [
+                r.id.to_string(),
+                r.pair.to_string(),
+                r.interval.to_string(),
+                r.mode.to_string(),
+                state,
+                dashboard_cell(r),
+            ]
+        })
+        .collect();
+    table(
+        ["ID", "PAIR", "INTERVAL", "MODE", "STATE", "DASHBOARD"],
+        &rows,
+    )
+}
+
+/// [`list_json`] with `superseded_by`, `offline_since` and `derived_failed` on every row; a
+/// derived Failed row also reads `"state": "Failed"`.
+pub fn list_json_recovery(
+    records: &[Record],
+    errors: &[RecordError],
+    views: &[RecoveryView],
+) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&list_json(records, errors)).expect("list is a JSON document");
+    if let Some(rows) = value["instances"].as_array_mut() {
+        for (row, view) in rows.iter_mut().zip(views) {
+            if view.derived_failed {
+                row["state"] = "Failed".into();
+            }
+            row["superseded_by"] = view.superseded_by.map(|id| id.to_string()).into();
+            row["offline_since"] = view.json_offline_since();
+            row["derived_failed"] = view.derived_failed.into();
+        }
+    }
+    document(&value)
+}
+
+/// `status` with the recovery lines before `Started:`; a derived Failed Instance reads
+/// `State:     Failed (stopped unexpectedly, offline since ...) since ...`.
+pub fn with_recovery_text(status: &str, view: &RecoveryView) -> String {
+    let mut status = status.to_owned();
+    if view.derived_failed
+        && let Some(from) = status.find("\nState:     ")
+    {
+        let from = from + 1;
+        let to = status[from..].find('\n').map_or(status.len(), |n| from + n);
+        let tail = status[from..to]
+            .rfind(" since ")
+            .map(|n| status[from + n..to].to_owned())
+            .unwrap_or_default();
+        let line = format!("State:     Failed ({}){tail}", view.failed_reason());
+        status.replace_range(from..to, &line);
+    }
+    let mut lines = String::new();
+    if let Some(by) = view.superseded_by {
+        let _ = writeln!(lines, "Superseded: by {by} (fresh start)");
+    }
+    if let Some(open) = view.open_offline.filter(|_| !view.derived_failed) {
+        let _ = writeln!(
+            lines,
+            "Offline:   since {} ({}), entries held",
+            crate::recovery::summary::utc_text(open.since),
+            offline_reason_phrase(open.reason)
+        );
+    }
+    if let Some(last) = view.offline_periods.last() {
+        let _ = writeln!(
+            lines,
+            "Offline history: {}, last {} to {} ({}s, {})",
+            plural(view.offline_periods.len() as u64, "period", "periods"),
+            crate::recovery::summary::utc_text(last.since),
+            crate::recovery::summary::utc_text(last.until),
+            last.duration_s,
+            offline_reason_phrase(last.reason)
+        );
+    }
+    if let Some(recovery) = &view.recovery {
+        let _ = writeln!(
+            lines,
+            "Recovery:  {} after restart; action needed: {}{}",
+            recovery.state_reached,
+            recovery.action_needed.as_deref().unwrap_or("none"),
+            if recovery.dismissed {
+                " (dismissed)"
+            } else {
+                ""
+            }
+        );
+    }
+    if lines.is_empty() {
+        return status;
+    }
+    status.replacen("\nStarted:   ", &format!("\n{lines}Started:   "), 1)
+}
+
+/// `status --json` with the additive top-level `liveness`, `offline`, `offline_periods`,
+/// `recovery` and `superseded_by`; a derived Failed Instance also reads `Failed` in `instance`.
+pub fn with_recovery_json(status: &str, view: &RecoveryView) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    // A crash already recorded as Failed keeps its recorded reason (001); only an Instance that
+    // is still non-terminal on disk is shown as Failed here.
+    if view.derived_failed && value["instance"]["state"] != "Failed" {
+        value["instance"]["state"] = "Failed".into();
+        value["instance"]["state_reason"] = view.failed_reason().into();
+    }
+    value["liveness"] = serde_json::json!({
+        "last_at": view.last_liveness_at.map(format_rfc3339),
+        "derived_failed": view.derived_failed,
+        "offline_since": view.json_offline_since(),
+    });
+    value["offline"] = match view.open_offline {
+        Some(open) => serde_json::json!({
+            "since": format_rfc3339(open.since),
+            "reason": enum_text(&open.reason),
+            "open": true,
+        }),
+        None => serde_json::Value::Null,
+    };
+    value["offline_periods"] = view
+        .offline_periods
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "since": format_rfc3339(p.since),
+                "until": format_rfc3339(p.until),
+                "duration_s": p.duration_s,
+                "reason": enum_text(&p.reason),
+                "missed_cycles": p.missed_cycles,
+            })
+        })
+        .collect::<Vec<_>>()
+        .into();
+    value["recovery"] = match &view.recovery {
+        Some(r) => serde_json::json!({
+            "summary_id": r.summary_id,
+            "state_reached": r.state_reached,
+            "action_needed": r.action_needed,
+            "pending": r.pending,
+            "unreconciled": r.unreconciled,
+            "dismissed": r.dismissed,
+        }),
+        None => serde_json::Value::Null,
+    };
+    value["superseded_by"] = view.superseded_by.map(|id| id.to_string()).into();
+    document(&value)
+}
+
+#[cfg(test)]
+mod kill_view_tests {
+    use super::*;
+    use crate::control::fold::{FlattenState, KillProgress};
+    use crate::control::request::{KillChoice, Origin};
+    use crate::policy::risk_state::{Halt, HaltRule, ResumeCondition};
+    use time::macros::datetime;
+
+    fn kill() -> KillView {
+        KillView::of(&KillProgress {
+            choice: KillChoice::Flatten,
+            origin: Origin::CommandLine,
+            at: datetime!(2026-12-28 10:15:03 UTC),
+            flatten: Some(FlattenState::Confirmed {
+                residual: Some("0.00001".parse().unwrap()),
+            }),
+            cancelled: Vec::new(),
+        })
+    }
+
+    fn halt() -> HaltView {
+        HaltView::of(&Halt {
+            rule: HaltRule::InstanceDrawdown,
+            measured: "9.2".to_owned(),
+            limit: "8".to_owned(),
+            since: datetime!(2026-12-28 09:00:00 UTC),
+            resume: ResumeCondition::Operator,
+        })
+    }
+
+    #[test]
+    fn the_kill_line_names_choice_origin_time_flatten_and_residual() {
+        assert_eq!(
+            kill().line(),
+            "Killed — flatten by command line at 2026-12-28T10:15:03Z; flatten confirmed; residual 0.00001"
+        );
+    }
+
+    #[test]
+    fn status_text_gains_the_kill_line_only_when_killed() {
+        let status = "Instance x\nState:     Killed (r) since t\nStarted:   s\n";
+        assert!(with_kill_text(status, Some(&kill())).contains("\nKilled — flatten by"));
+        assert_eq!(with_kill_text(status, None), status);
+        let risk = with_kill_risk_text("Instance x  Killed\nLimits\n", Some(&kill()));
+        assert!(risk.starts_with("Instance x  Killed\nKilled — "), "{risk}");
+    }
+
+    #[test]
+    fn json_gains_kill_and_halts_with_the_resume_condition() {
+        let text =
+            with_kill_and_halts_json("{\"state\":\"Killed\"}", Some(&kill()), &[halt()], false);
+        assert!(text.ends_with('\n') && !text[..text.len() - 1].contains('\n'));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["kill"]["choice"], "flatten");
+        assert_eq!(v["kill"]["origin"], "command line");
+        assert_eq!(v["kill"]["residual"], "0.00001");
+        assert_eq!(v["halts"][0]["rule"], "instance-drawdown");
+        assert_eq!(v["halts"][0]["measured"], "9.2");
+        assert_eq!(v["halts"][0]["limit"], "8");
+        assert_eq!(
+            v["halts"][0]["resume_condition"],
+            "needs_resume_peak_choice"
+        );
+        let none = with_kill_and_halts_json("{}", None, &[], true);
+        let v: serde_json::Value = serde_json::from_str(&none).unwrap();
+        assert!(v["kill"].is_null());
+        assert_eq!(v["halts"], serde_json::json!([]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2185,6 +3836,11 @@ mod tests {
             pid: 1,
             started_at: "2026-12-20T12:00:00Z".to_owned(),
             stopped_at: None,
+            settings_snapshot: None,
+            superseded_by: None,
+            orderly_stop: None,
+            last_liveness_at: None,
+            recovery: None,
         }
     }
 
@@ -2425,9 +4081,9 @@ mod tests {
         assert_eq!(i["exchange"], "binance");
         assert_eq!(i["stopped_at"], serde_json::Value::Null);
         let settings = i["settings"].as_array().unwrap();
-        assert_eq!(settings.len(), 32);
+        assert_eq!(settings.len(), 33);
         for s in settings {
-            assert_eq!(s.as_object().unwrap().len(), 4);
+            assert_eq!(s.as_object().unwrap().len(), 5);
             assert!(s["value"].is_string());
             assert!(s["source"]["kind"].is_string());
         }
@@ -2705,5 +4361,161 @@ mod tests {
             .zip(bid)
             .map(|(p, bid)| PositionValuation::of(p, bid));
         assert!(valuation.is_none());
+    }
+
+    #[test]
+    fn the_notifications_block_shows_only_the_masked_destination_and_never_appends() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::from_home(home.path());
+        let url = "https://hooks.example.test/services/SECRET-TOKEN-71f3";
+
+        let configured = NotificationsView::read(&paths, Some(url.into())).unwrap();
+        let json = configured.json();
+        assert_eq!(json["configured"], true);
+        assert_eq!(json["masked"], "…71f3");
+        assert_eq!(json["pending"], 0);
+        assert!(json["failure"].is_null() && json["sender_instance"].is_null());
+        let status = with_notifications_json("{\"state\":\"Running\"}", &configured);
+        assert!(status.contains("\"notifications\"") && !status.contains("SECRET-TOKEN"));
+        let text = with_notifications_text("Instance\nStarted:   now\n", &configured);
+        assert!(
+            text.contains("\nNotifications: configured (…71f3), nothing sent yet\nStarted:   now"),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET-TOKEN"));
+
+        let none = NotificationsView::read(&paths, None).unwrap();
+        assert_eq!(none.json()["configured"], false);
+        assert!(none.json().get("masked").is_none());
+        assert_eq!(
+            none.text(),
+            "Notifications: No channel configured; alerts are shown in the dashboard only\n"
+        );
+        assert!(
+            !paths.account_store_file().exists(),
+            "a read creates nothing"
+        );
+    }
+
+    fn derived_failed_view() -> RecoveryView {
+        RecoveryView {
+            derived_failed: true,
+            last_liveness_at: Some(time::macros::datetime!(2026-12-30 09:00:15 UTC)),
+            offline_since: Some(time::macros::datetime!(2026-12-30 09:00:15 UTC)),
+            open_offline: Some(OpenOffline {
+                since: time::macros::datetime!(2026-12-30 09:00:15 UTC),
+                reason: crate::audit::record::OfflineReason::InstanceNotRunning,
+            }),
+            ..RecoveryView::default()
+        }
+    }
+
+    #[test]
+    fn list_shows_derived_failed_and_leaves_other_rows_as_they_were() {
+        let running = record();
+        let mut dead = record();
+        dead.id = SequenceIdGenerator::new().next_id();
+        let plain = list_table(std::slice::from_ref(&running));
+        assert_eq!(
+            list_table_recovery(std::slice::from_ref(&running), &[RecoveryView::default()]),
+            plain
+        );
+        let text = list_table_recovery(
+            &[running, dead],
+            &[RecoveryView::default(), derived_failed_view()],
+        );
+        assert!(
+            text.contains("Failed  stopped unexpectedly, offline since 2026-12-30 09:00:15 UTC"),
+            "{text}"
+        );
+        let json = list_json_recovery(
+            &[record(), record()],
+            &[],
+            &[RecoveryView::default(), derived_failed_view()],
+        );
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["instances"][0]["state"], "Running");
+        assert_eq!(v["instances"][0]["derived_failed"], false);
+        assert!(v["instances"][0]["offline_since"].is_null());
+        assert!(v["instances"][0]["superseded_by"].is_null());
+        assert_eq!(v["instances"][1]["state"], "Failed");
+        assert_eq!(v["instances"][1]["derived_failed"], true);
+        assert_eq!(v["instances"][1]["offline_since"], "2026-12-30T09:00:15Z");
+    }
+
+    #[test]
+    fn status_shows_derived_failed_and_the_recovery_blocks() {
+        let r = record();
+        let base = status_text(&r, None);
+        let text = with_recovery_text(&base, &derived_failed_view());
+        assert!(
+            text.contains(
+                "State:     Failed (stopped unexpectedly, offline since 2026-12-30 09:00:15 UTC) since 2026-12-20T12:00:00Z\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(with_recovery_text(&base, &RecoveryView::default()), base);
+        let json: serde_json::Value = serde_json::from_str(&with_recovery_json(
+            &status_json(&r, None),
+            &derived_failed_view(),
+        ))
+        .unwrap();
+        assert_eq!(json["instance"]["state"], "Failed");
+        assert_eq!(json["liveness"]["derived_failed"], true);
+        assert_eq!(json["liveness"]["last_at"], "2026-12-30T09:00:15Z");
+        assert_eq!(json["offline"]["reason"], "instance_not_running");
+        assert_eq!(json["offline"]["open"], true);
+        assert_eq!(json["offline_periods"], serde_json::json!([]));
+        assert!(json["recovery"].is_null());
+        assert!(json["superseded_by"].is_null());
+    }
+
+    #[test]
+    fn a_superseded_instance_reads_superseded_in_list_and_status() {
+        let r = record();
+        let by = SequenceIdGenerator::new().next_id();
+        let view = RecoveryView {
+            superseded_by: Some(by),
+            ..RecoveryView::default()
+        };
+        let text = list_table_recovery(std::slice::from_ref(&r), std::slice::from_ref(&view));
+        assert!(
+            text.contains(&format!("superseded by {by} (fresh start)")),
+            "{text}"
+        );
+        let status = with_recovery_text(&status_text(&r, None), &view);
+        assert!(status.contains(&format!("Superseded: by {by} (fresh start)\nStarted:")));
+    }
+
+    #[test]
+    fn read_derives_failed_only_for_a_dead_non_terminal_record_without_an_orderly_stop() {
+        use crate::dashboard::source::Liveness;
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::from_home(home.path());
+        let mut r = record();
+        r.last_liveness_at = Some("2026-12-30T09:00:15Z".to_owned());
+        let dead = RecoveryView::read(&paths, &r, Liveness::NotAlive);
+        assert!(dead.derived_failed);
+        assert_eq!(
+            dead.offline_since,
+            Some(time::macros::datetime!(2026-12-30 09:00:15 UTC))
+        );
+        assert!(!RecoveryView::read(&paths, &r, Liveness::Alive).derived_failed);
+        r.state = InstanceState::Stopped;
+        assert!(!RecoveryView::read(&paths, &r, Liveness::NotAlive).derived_failed);
+        r.state = InstanceState::Running;
+        r.orderly_stop = Some(crate::store::OrderlyStop {
+            at: "2026-12-30T09:00:15Z".to_owned(),
+            reason: "stopped".to_owned(),
+        });
+        assert!(!RecoveryView::read(&paths, &r, Liveness::NotAlive).derived_failed);
+        assert!(
+            !home.path().join("state").exists()
+                || std::fs::read_dir(home.path().join("state"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "reading writes nothing"
+        );
     }
 }

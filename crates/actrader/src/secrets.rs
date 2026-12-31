@@ -18,6 +18,12 @@ pub const STORE_KEY: &str = "ai_provider_api_key";
 /// The environment variable that may carry the credential when the store has none.
 pub const ENV_VAR: &str = "ACTRADER_AI_API_KEY";
 
+/// The key the secret store holds the notification webhook destination under (feature 013). The
+/// Operator writes it; the product never does.
+pub const NOTIFICATION_DESTINATION_KEY: &str = "notification_destination";
+/// The environment variable that may carry the destination when the store has none.
+pub const NOTIFICATION_DESTINATION_ENV_VAR: &str = "ACTRADER_NOTIFICATION_DESTINATION";
+
 /// Where the credential was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialSource {

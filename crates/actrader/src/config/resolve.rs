@@ -5,13 +5,15 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use super::ai::AiLayer;
+use super::ai::{self, AiLayer};
 use super::execution::{self, ExecKey};
 use super::file;
 use super::limits::{self, LimitKey, LimitValue, Syntax};
 use super::{
     Allocation, DashboardPort, ProfileName, ResolvedConfig, SettingsLayer, Source, Sourced,
 };
+use crate::agents::roles::{AgentRole, ModelTier};
+use crate::agents::strategy_profiles::StrategyProfile;
 use crate::domain::interval::Interval;
 use crate::domain::mode::{Exchange, Mode};
 use crate::domain::pair::Pair;
@@ -62,8 +64,11 @@ pub fn load_layers(paths: &Paths, profile: Option<&str>) -> (Vec<Layer>, Vec<App
             return (layers, errors);
         }
     };
+    // The name is matched exactly by listing the directory, so a file system that ignores case
+    // cannot let `Cautious` reach `cautious.toml`.
     let path = paths.profile_file(name.as_str());
-    match read_optional(&path) {
+    let exact = file::find_profile_exact(&paths.profiles_dir(), name.as_str());
+    match exact.map_or(Ok(None), |p| read_optional(&p)) {
         Ok(Some(text)) => {
             let source = Source::Profile {
                 name,
@@ -163,6 +168,9 @@ pub fn resolve(pair: Pair, interval: Interval, layers: &[Layer]) -> ResolvedConf
         if let Some(v) = s.event_move {
             config.event_move = stamp(v, &layer.source);
         }
+        if let Some(v) = s.strategy_profile {
+            config.strategy_profile = stamp(v, &layer.source);
+        }
         for (&key, &value) in &s.limits {
             config.limits[key as usize] = stamp(value, &layer.source);
         }
@@ -202,6 +210,11 @@ pub struct RawSettings {
     pub limits: Vec<String>,
     pub slippage: Option<String>,
     pub event_move: Option<String>,
+    pub strategy_profile: Option<String>,
+    /// `ROLE=TIER` strings from `--tier`.
+    pub tiers: Vec<String>,
+    /// The text of `--ai-daily-cap` (feature 012).
+    pub ai_daily_cap: Option<String>,
 }
 
 impl RawSettings {
@@ -230,7 +243,24 @@ impl RawSettings {
                     .iter()
                     .filter_map(|arg| parse_limit_arg(arg, source, &mut errors))
                     .collect(),
-                ai: AiLayer::default(),
+                ai: AiLayer {
+                    tiers: self
+                        .tiers
+                        .iter()
+                        .filter_map(|arg| parse_tier_arg(arg, source, &mut errors))
+                        .collect(),
+                    daily_spend_cap: self.ai_daily_cap.as_deref().and_then(|t| {
+                        let setting = ai::daily_cap_name(source);
+                        match ai::parse_daily_cap(setting, t) {
+                            Ok(cap) => Some(cap),
+                            Err(e) => {
+                                errors.push(refuse(setting, source, e));
+                                None
+                            }
+                        }
+                    }),
+                    ..AiLayer::default()
+                },
                 slippage: self
                     .slippage
                     .as_deref()
@@ -239,6 +269,15 @@ impl RawSettings {
                     .event_move
                     .as_deref()
                     .and_then(|t| parse_exec_param(ExecKey::EventMove, t, source, &mut errors)),
+                strategy_profile: self.strategy_profile.as_deref().and_then(|t| {
+                    match StrategyProfile::parse_named(t) {
+                        Ok(profile) => Some(profile),
+                        Err(e) => {
+                            errors.push(refuse("strategy_profile", source, e));
+                            None
+                        }
+                    }
+                }),
             };
         (layer, errors)
     }
@@ -296,6 +335,57 @@ pub fn process_environment_layers() -> (Vec<Layer>, Vec<AppError>) {
 }
 
 /// `KEY=VALUE` from `--limit`; later repeats of a key win when collected into the layer's map.
+/// One `--tier ROLE=TIER`: the role and the tier, or the problem naming the roles and tiers there
+/// are (feature 011, FR-027).
+fn parse_tier_arg(
+    arg: &str,
+    source: &Source,
+    errors: &mut Vec<AppError>,
+) -> Option<(AgentRole, ModelTier)> {
+    let roles = || {
+        AgentRole::ALL
+            .iter()
+            .map(|r| r.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let tiers = || ModelTier::ALL.map(ModelTier::as_str).join(", ");
+    let Some((name, text)) = arg.split_once('=') else {
+        errors.push(refuse(
+            "tier",
+            source,
+            ValueError::new(
+                format!("tier \"{arg}\" is not written as ROLE=TIER"),
+                format!("write --tier ROLE=TIER with ROLE one of {}", roles()),
+            ),
+        ));
+        return None;
+    };
+    let Some(role) = AgentRole::ALL.into_iter().find(|r| r.as_str() == name) else {
+        errors.push(refuse(
+            "tier",
+            source,
+            ValueError::new(
+                format!("tier role \"{name}\" is not recognised"),
+                format!("use one of {}", roles()),
+            ),
+        ));
+        return None;
+    };
+    let Some(tier) = ModelTier::parse(text) else {
+        errors.push(refuse(
+            &format!("tier.{name}"),
+            source,
+            ValueError::new(
+                format!("tier \"{text}\" is not a model tier for the {name} role"),
+                format!("use one of {}", tiers()),
+            ),
+        ));
+        return None;
+    };
+    Some((role, tier))
+}
+
 fn parse_limit_arg(
     arg: &str,
     source: &Source,
@@ -365,6 +455,25 @@ pub fn value_errors(config: &ResolvedConfig) -> Vec<AppError> {
     ] {
         if let Err(e) = execution::check_bounds(key, param.value) {
             errors.push(refuse(key.key(), &param.source, e));
+        }
+    }
+    // The cap may not exceed the allocation resolved alongside it (feature 012, FR-008).
+    if let Some(cap) = &config.ai.daily_spend_cap {
+        let allocation = config.allocation.value.get();
+        if cap.value > allocation {
+            let name = ai::daily_cap_name(&cap.source);
+            errors.push(
+                refuse(
+                    name,
+                    &cap.source,
+                    ai::daily_cap_error(
+                        name,
+                        &cap.value.normalize().to_string(),
+                        &format!("it is above the allocation {}", allocation.normalize()),
+                    ),
+                )
+                .with_setting("allocation", config.allocation.source.label()),
+            );
         }
     }
     errors
@@ -810,5 +919,215 @@ mod tests {
         let (layers, errors) = load_layers(&paths, Some("../x"));
         assert!(layers.is_empty());
         assert!(render_all(&errors).contains("setting: profile (from command line)"));
+    }
+
+    // ---- the daily spend cap (feature 012, T008) ----
+
+    fn cap_layer(text: &str) -> SettingsLayer {
+        SettingsLayer {
+            ai: AiLayer {
+                daily_spend_cap: Some(text.parse().unwrap()),
+                ..AiLayer::default()
+            },
+            ..SettingsLayer::default()
+        }
+    }
+
+    fn cap_from_file(text: &str) -> (Option<String>, Vec<AppError>) {
+        let (_tmp, paths) = home_with(Some(text), &[]);
+        let (layers, errors) = load_layers(&paths, None);
+        let c = resolve(pair(), Interval::H1, &layers);
+        (
+            c.ai.daily_spend_cap.as_ref().map(|c| c.value.to_string()),
+            errors.into_iter().chain(validation_errors(&c)).collect(),
+        )
+    }
+
+    #[test]
+    fn no_cap_given_leaves_it_unset() {
+        let c = resolve(pair(), Interval::H1, &[]);
+        assert_eq!(c.ai.daily_spend_cap, None);
+        assert!(validation_errors(&c).is_empty());
+    }
+
+    #[test]
+    fn the_cap_follows_layer_precedence_and_stamps_its_source() {
+        let layers = [
+            Layer::new(account(), cap_layer("2")),
+            Layer::new(profile(), cap_layer("3.5")),
+        ];
+        let c = resolve(pair(), Interval::H1, &layers);
+        let cap = c.ai.daily_spend_cap.as_ref().unwrap();
+        assert_eq!(cap.value.to_string(), "3.5");
+        assert_eq!(cap.source, profile());
+
+        let mut with_cli = layers.to_vec();
+        with_cli.push(Layer::new(Source::CommandLine, cap_layer("4")));
+        let c = resolve(pair(), Interval::H1, &with_cli);
+        let cap = c.ai.daily_spend_cap.as_ref().unwrap();
+        assert_eq!(cap.value.to_string(), "4");
+        assert_eq!(cap.source.label(), "command line");
+
+        // a higher layer silent about the cap leaves the lower one's value and source
+        let silent = [
+            Layer::new(account(), cap_layer("2")),
+            Layer::new(Source::CommandLine, with_risk("0.5")),
+        ];
+        let c = resolve(pair(), Interval::H1, &silent);
+        assert_eq!(c.ai.daily_spend_cap.unwrap().source, account());
+    }
+
+    #[test]
+    fn the_cap_is_a_row_of_the_settings_view_only_when_set() {
+        let c = resolve(pair(), Interval::H1, &[]);
+        assert!(
+            c.ai.settings()
+                .iter()
+                .all(|r| r.key != "ai.daily_spend_cap")
+        );
+        let c = resolve(
+            pair(),
+            Interval::H1,
+            &[Layer::new(profile(), cap_layer("3.60"))],
+        );
+        let rows = c.ai.settings();
+        let row = rows.iter().find(|r| r.key == "ai.daily_spend_cap").unwrap();
+        assert_eq!(row.value, "3.6");
+        assert_eq!(row.source, profile());
+    }
+
+    #[test]
+    fn a_cap_in_the_account_file_is_read_as_string_or_integer() {
+        for (text, shown) in [("\"3.60\"", "3.60"), ("5", "5"), ("\"0.01\"", "0.01")] {
+            let (cap, errors) = cap_from_file(&format!("[ai]\ndaily_spend_cap = {text}\n"));
+            assert_eq!(cap.as_deref(), Some(shown));
+            assert!(errors.is_empty(), "{}", render_all(&errors));
+        }
+    }
+
+    #[test]
+    fn a_cap_at_the_allocation_is_accepted_and_one_above_is_refused() {
+        let mut s = cap_layer("1000");
+        let ok = resolve(pair(), Interval::H1, &[Layer::new(account(), s.clone())]);
+        assert!(validation_errors(&ok).is_empty());
+        s.ai.daily_spend_cap = Some("1000.01".parse().unwrap());
+        let c = resolve(pair(), Interval::H1, &[Layer::new(profile(), s)]);
+        let text = render_all(&validation_errors(&c));
+        assert!(text.contains("ai.daily_spend_cap"), "{text}");
+        assert!(text.contains("above the allocation 1000"), "{text}");
+        assert!(
+            text.contains(
+                "setting: ai.daily_spend_cap (from profile fast (/c/profiles/fast.toml))"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("setting: allocation (from default)"),
+            "{text}"
+        );
+        assert!(text.contains("done: no Instance was started"), "{text}");
+        assert!(text.contains("fix: use a positive amount"), "{text}");
+    }
+
+    #[test]
+    fn the_cap_is_checked_against_the_resolved_allocation_not_the_default() {
+        let mut s = cap_layer("200");
+        s.allocation = Some("250".parse().unwrap());
+        let c = resolve(pair(), Interval::H1, &[Layer::new(account(), s)]);
+        assert!(validation_errors(&c).is_empty());
+        let mut s = cap_layer("200");
+        s.allocation = Some("150".parse().unwrap());
+        let c = resolve(pair(), Interval::H1, &[Layer::new(account(), s)]);
+        let text = render_all(&validation_errors(&c));
+        assert!(text.contains("above the allocation 150"), "{text}");
+    }
+
+    #[test]
+    fn the_command_line_cap_is_refused_under_its_option_name() {
+        let raw = RawSettings {
+            ai_daily_cap: Some("5000".into()),
+            ..raw()
+        };
+        let (layer, errors) = raw.parse(&Source::CommandLine);
+        assert!(errors.is_empty());
+        let c = resolve(
+            pair(),
+            Interval::H1,
+            &[Layer::new(Source::CommandLine, layer)],
+        );
+        let text = render_all(&validation_errors(&c));
+        assert!(
+            text.contains("setting: --ai-daily-cap (from command line)"),
+            "{text}"
+        );
+        assert!(text.contains("above the allocation 1000"), "{text}");
+    }
+
+    #[test]
+    fn zero_negative_over_precise_and_malformed_caps_get_the_three_part_error() {
+        let cases = [
+            ("0", "not above zero"),
+            ("0.00", "not above zero"),
+            ("-1", "not above zero"),
+            ("1.234", "more than 2 decimal places"),
+            ("abc", "not a decimal number"),
+            ("", "not a decimal number"),
+            ("1e2", "not a decimal number"),
+            ("3.", "not a decimal number"),
+            (".5", "not a decimal number"),
+            ("--1", "not a decimal number"),
+        ];
+        for (text, why) in cases {
+            let raw = RawSettings {
+                ai_daily_cap: Some(text.into()),
+                ..raw()
+            };
+            let (layer, errors) = raw.parse(&Source::CommandLine);
+            assert_eq!(layer.ai.daily_spend_cap, None, "{text:?}");
+            assert_eq!(errors.len(), 1, "{text:?}");
+            let e = &errors[0];
+            assert_eq!(e.exit_code(), 2);
+            let d = e.detail();
+            assert!(d.what.contains("--ai-daily-cap"), "{}", e.render());
+            assert!(d.what.contains(why), "{text:?}: {}", e.render());
+            assert!(d.fix.contains("3.60"), "{}", e.render());
+            assert!(d.fix.contains("ai.daily_spend_cap"), "{}", e.render());
+            assert_eq!(d.done, NOT_STARTED);
+            assert_eq!(d.settings[0].label, "--ai-daily-cap");
+            assert_eq!(d.settings[0].source, "command line");
+        }
+    }
+
+    #[test]
+    fn file_caps_that_break_the_rule_name_the_key_and_the_file_source() {
+        for text in ["\"0\"", "-1", "\"1.234\"", "\"x\"", "1.5", "true"] {
+            let (cap, errors) = cap_from_file(&format!("[ai]\ndaily_spend_cap = {text}\n"));
+            assert_eq!(cap, None, "{text}");
+            assert_eq!(errors.len(), 1, "{text}: {}", render_all(&errors));
+            let rendered = errors[0].render();
+            assert!(
+                rendered.contains("setting: ai.daily_spend_cap (from account configuration"),
+                "{rendered}"
+            );
+        }
+        let (_, errors) = cap_from_file("[ai]\ndaily_spend_cap = \"2000\"\n");
+        assert!(render_all(&errors).contains("above the allocation"));
+    }
+
+    #[test]
+    fn the_thresholds_are_not_settings() {
+        for key in ["spend_warning_pct", "spend_halt_pct"] {
+            let (cap, errors) = cap_from_file(&format!("[ai]\n{key} = \"2\"\n"));
+            assert_eq!(cap, None);
+            let text = render_all(&errors);
+            assert!(
+                text.contains(&format!("unknown setting `ai.{key}`")),
+                "{text}"
+            );
+            assert!(
+                text.contains("daily_spend_cap"),
+                "accepted keys listed: {text}"
+            );
+        }
     }
 }

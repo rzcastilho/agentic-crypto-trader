@@ -41,8 +41,9 @@ impl RuleViolation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaceOutcome {
     Accepted,
-    /// The client id was already placed; nothing changed (FR-013).
-    Duplicate(OrderStatus),
+    /// The client id was already placed; the order as it stands is returned and nothing changed
+    /// (FR-013, feature 014 FR-007).
+    Existing(Box<Order>),
     Rejected(RuleViolation),
 }
 
@@ -55,10 +56,37 @@ pub enum CancelOutcome {
     NotFound,
 }
 
-/// Scripted venue rejections for tests; empty in production (research E12).
+/// Where in one order operation a scripted crash lands (data-model.md §4 "Persistence
+/// boundaries", feature 014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Boundary {
+    /// B0: before the `order_intent` is written; nothing is stored.
+    BeforeIntent,
+    /// B1: the intent is stored, the venue has not been called.
+    AfterIntent,
+    /// B2: the venue-log line is written, the outcome is not recorded.
+    AfterVenue,
+    /// B3: the outcome is recorded.
+    AfterOutcome,
+}
+
+/// The panic payload of a scripted crash: what the aborted task died of, for a test to read from
+/// the `JoinError`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InjectedCrash {
+    pub boundary: Boundary,
+    pub purpose: OrderPurpose,
+}
+
+/// Scripted venue rejections and crashes for tests; empty in production (research E12, R6).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FaultPlan {
     reject: Vec<(OrderPurpose, u32)>,
+    /// The point, and how many times it is passed over before the crash fires.
+    crash: Vec<(Boundary, OrderPurpose, u32)>,
+    /// Entries are placed without their Decision Record on the trail: for tests whose entries
+    /// carry synthetic record sequence numbers.
+    unchecked_decisions: bool,
 }
 
 impl FaultPlan {
@@ -70,6 +98,49 @@ impl FaultPlan {
     pub fn reject(mut self, purpose: OrderPurpose, times: u32) -> Self {
         self.reject.push((purpose, times));
         self
+    }
+
+    /// Skip the check that an entry's Decision Record is stored (FR-006); tests only.
+    pub fn without_decision_check(mut self) -> Self {
+        self.unchecked_decisions = true;
+        self
+    }
+
+    pub fn checks_decisions(&self) -> bool {
+        !self.unchecked_decisions
+    }
+
+    /// Abort the executor task the first time an operation with `purpose` reaches `boundary`
+    /// (FR-026): the process dying there, as far as the stored records can tell.
+    pub fn crash_at(self, boundary: Boundary, purpose: OrderPurpose) -> Self {
+        self.crash_after(boundary, purpose, 0)
+    }
+
+    /// As [`Self::crash_at`], but the point is passed over `skip` times first: the crash lands
+    /// on the `skip + 1`-th operation with `purpose` (an amended stop is the second stop
+    /// operation after the cancellation of the old one).
+    pub fn crash_after(mut self, boundary: Boundary, purpose: OrderPurpose, skip: u32) -> Self {
+        self.crash.push((boundary, purpose, skip));
+        self
+    }
+
+    /// Whether a crash is scripted for this point; a scripted crash fires once.
+    pub fn take_crash(&mut self, boundary: Boundary, purpose: OrderPurpose) -> bool {
+        match self
+            .crash
+            .iter()
+            .position(|c| (c.0, c.1) == (boundary, purpose))
+        {
+            Some(i) if self.crash[i].2 == 0 => {
+                self.crash.remove(i);
+                true
+            }
+            Some(i) => {
+                self.crash[i].2 -= 1;
+                false
+            }
+            None => false,
+        }
     }
 
     fn take(&mut self, purpose: OrderPurpose) -> bool {
@@ -99,7 +170,7 @@ impl PaperVenue {
     }
 
     /// Places an order, idempotently on its client id: a second call returns
-    /// `Duplicate(status)` and changes nothing. A rejected order is kept (status `rejected`) so a
+    /// `Existing(order)` and changes nothing. A rejected order is kept (status `rejected`) so a
     /// retry of the same id is a duplicate, never a second attempt.
     pub fn place(
         &mut self,
@@ -108,7 +179,7 @@ impl PaperVenue {
         at: OffsetDateTime,
     ) -> PlaceOutcome {
         if let Some(existing) = self.orders.get(&order.client_id) {
-            return PlaceOutcome::Duplicate(existing.status);
+            return PlaceOutcome::Existing(Box::new(existing.clone()));
         }
         let violation = if self.faults.take(order.purpose) {
             Some(RuleViolation::Fault(format!(
@@ -150,6 +221,37 @@ impl PaperVenue {
     /// The order for in-place bookkeeping (reservation, volume cursor); never changes its status.
     pub fn order_mut(&mut self, client_id: &ClientOrderId) -> Option<&mut Order> {
         self.orders.get_mut(client_id)
+    }
+
+    /// The fault plan, for the crash points the task checks (research R6).
+    pub fn faults_mut(&mut self) -> &mut FaultPlan {
+        &mut self.faults
+    }
+
+    /// Takes a just-placed order back out: the venue log could not record it, so the venue
+    /// never answered for it.
+    pub(super) fn forget(&mut self, client_id: &ClientOrderId) {
+        self.orders.remove(client_id);
+    }
+
+    /// Changes a resting order's quantity and, when given, its trigger price (a stop amendment).
+    /// `false` when the order is not resting.
+    pub fn amend(
+        &mut self,
+        client_id: &ClientOrderId,
+        new_quantity: Decimal,
+        new_trigger: Option<Decimal>,
+    ) -> bool {
+        match self.orders.get_mut(client_id) {
+            Some(order) if order.status.is_live() && new_quantity >= order.filled_quantity => {
+                order.quantity = new_quantity;
+                if let Some(trigger) = new_trigger {
+                    order.stop_price = Some(trigger);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Puts back an order known from the trail or the sidecar after a restart, as it was.
@@ -313,7 +415,7 @@ mod tests {
         venue.place(o.clone(), &rules(), T0);
         let after_first = venue.lookup(&id).unwrap().clone();
         let again = venue.place(o, &rules(), T0 + time::Duration::seconds(5));
-        assert_eq!(again, PlaceOutcome::Duplicate(OrderStatus::Open));
+        assert!(matches!(&again, PlaceOutcome::Existing(o) if o.status == OrderStatus::Open));
         assert_eq!(venue.lookup(&id).unwrap(), &after_first);
         assert_eq!(venue.orders().count(), 1);
     }
@@ -325,10 +427,10 @@ mod tests {
         let id = o.client_id.clone();
         venue.place(o.clone(), &rules(), T0);
         venue.apply_fill(&id, dec("1"), T0).unwrap();
-        assert_eq!(
+        assert!(matches!(
             venue.place(o, &rules(), T0),
-            PlaceOutcome::Duplicate(OrderStatus::Filled)
-        );
+            PlaceOutcome::Existing(existing) if existing.status == OrderStatus::Filled
+        ));
         assert_eq!(venue.lookup(&id).unwrap().filled_quantity, dec("1"));
     }
 
@@ -399,10 +501,10 @@ mod tests {
             );
             assert_eq!(venue.lookup(&id).unwrap().status, OrderStatus::Rejected);
             assert_eq!(venue.open_orders().count(), 0);
-            assert_eq!(
+            assert!(matches!(
                 venue.place(o, &rules(), T0),
-                PlaceOutcome::Duplicate(OrderStatus::Rejected)
-            );
+                PlaceOutcome::Existing(existing) if existing.status == OrderStatus::Rejected
+            ));
         }
     }
 
@@ -424,6 +526,29 @@ mod tests {
             PlaceOutcome::Rejected(_)
         ));
         assert_eq!(venue.place(stop(4), &rules(), T0), PlaceOutcome::Accepted);
+    }
+
+    #[test]
+    fn a_scripted_crash_fires_once_at_its_boundary_and_purpose() {
+        let mut plan = FaultPlan::none().crash_at(Boundary::AfterVenue, OrderPurpose::Exit);
+        assert!(!plan.take_crash(Boundary::AfterIntent, OrderPurpose::Exit));
+        assert!(!plan.take_crash(Boundary::AfterVenue, OrderPurpose::Entry));
+        assert!(plan.take_crash(Boundary::AfterVenue, OrderPurpose::Exit));
+        assert!(!plan.take_crash(Boundary::AfterVenue, OrderPurpose::Exit));
+    }
+
+    #[test]
+    fn amend_resizes_a_resting_stop_and_refuses_a_terminal_one() {
+        let mut venue = PaperVenue::new(FaultPlan::none());
+        let o = order(1, OrderPurpose::ProtectiveStop, "95", "1");
+        let id = o.client_id.clone();
+        venue.place(o, &rules(), T0);
+        assert!(venue.amend(&id, dec("0.6"), Some(dec("96"))));
+        let amended = venue.lookup(&id).unwrap();
+        assert_eq!(amended.quantity, dec("0.6"));
+        assert_eq!(amended.stop_price, Some(dec("96")));
+        venue.cancel(&id, T0);
+        assert!(!venue.amend(&id, dec("0.5"), None));
     }
 
     #[test]

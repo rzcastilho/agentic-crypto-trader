@@ -87,6 +87,9 @@ fn production_code(path: &Path) -> String {
 fn the_credential_is_read_out_in_exactly_one_place_the_anthropic_adapter() {
     let sites: Vec<String> = all_sources()
         .iter()
+        // The notification webhook destination (feature 013) is its own secret, read only by the
+        // notification channel; it is not the AI credential.
+        .filter(|file| !file.display().to_string().contains("/notify/"))
         .flat_map(|file| {
             let calls = production_code(file).matches("expose_secret()").count();
             std::iter::repeat_n(file.display().to_string(), calls)
@@ -164,5 +167,35 @@ fn only_the_adapter_and_the_start_wiring_name_the_claude_code_provider() {
             !production_code(&file).contains("ClaudeCodeProvider"),
             "{path} reaches the provider around the gateway"
         );
+    }
+}
+
+// ---- 009: the Operator decides, no model does ----------------------------------------------
+
+#[test]
+fn the_approval_module_imports_nothing_from_the_gateway_the_agents_or_a_provider() {
+    let mut files = Vec::new();
+    rust_files(&crate_src().join("approval"), &mut files);
+    assert!(files.len() >= 7, "scanned {files:?}");
+    let forbidden = [
+        "gateway",
+        "crate::agents",
+        "agents::",
+        "ModelProvider",
+        "AnthropicProvider",
+        "ClaudeCodeProvider",
+        "ProviderRequest",
+        "AiCredential",
+        "reqwest",
+    ];
+    for file in files {
+        let text = code(&file);
+        for word in forbidden {
+            assert!(
+                !text.contains(word),
+                "{} must not mention `{word}`",
+                file.display()
+            );
+        }
     }
 }

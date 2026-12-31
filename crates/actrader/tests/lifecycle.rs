@@ -129,7 +129,8 @@ fn list_shows_a_running_instance_with_its_address_newest_first() {
     assert_eq!(items[0]["mode"], "paper");
     assert_eq!(items[0]["state"], "Running");
     assert_eq!(items[0]["dashboard_address"], b.url.as_str());
-    assert_eq!(items[0].as_object().unwrap().len(), 6);
+    // The six of 001, and `superseded_by`, `offline_since`, `derived_failed` (feature 014).
+    assert_eq!(items[0].as_object().unwrap().len(), 9);
     assert_eq!(v["errors"], serde_json::json!([]));
     assert_eq!(stderr(&out), "");
 }
@@ -171,13 +172,19 @@ fn status_reports_state_times_and_settings_with_sources() {
     assert_eq!(i["stopped_at"], Value::Null);
     assert_eq!(i["dashboard_address"], s.url.as_str());
     let settings = i["settings"].as_array().unwrap();
-    assert_eq!(settings.len(), 32);
+    assert_eq!(settings.len(), 33);
     let alloc = settings.iter().find(|s| s["key"] == "allocation").unwrap();
     assert_eq!(alloc["source"]["kind"], "command_line");
     // `market` (feature 002), `audit` (feature 003), `ai_credential` and `agent_warnings`
     // (feature 004), `active_halts` (feature 005), `paper` (feature 006) and `ai_availability`
-    // (feature 008) are the additive top-level keys; `instance` is unchanged.
-    assert_eq!(v.as_object().unwrap().len(), 8);
+    // (feature 008), `autonomy_threshold` (feature 009), and `kill` and `halts` (feature 010) are
+    // the additive top-level keys, `ai_spend` (feature 012), `alerts`, `notifications` and `health` (feature 013);
+    // `instance` is unchanged.
+    // Feature 014 adds `liveness`, `offline`, `offline_periods`, `recovery` and `superseded_by`.
+    assert_eq!(v.as_object().unwrap().len(), 20);
+    assert_eq!(v["kill"], Value::Null);
+    assert_eq!(v["halts"], serde_json::json!([]));
+    assert_eq!(v["autonomy_threshold"]["value"], "unlimited");
     assert_eq!(v["ai_availability"], Value::Null);
     assert_eq!(v["paper"]["venue"], "internal_simulator");
     assert_eq!(v["active_halts"], serde_json::json!([]));
@@ -265,7 +272,7 @@ fn killed_instance_is_failed_persisted_and_stop_reports_it() {
             .lines()
             .nth(1)
             .unwrap()
-            .ends_with("Failed  -")
+            .contains("Failed  stopped unexpectedly, offline since")
     );
     let status = json(&run(&home, &["status", &s.id, "--json"]));
     assert_eq!(status["instance"]["state_reason"], CRASH);
@@ -339,7 +346,15 @@ fn sigterm_stops_gracefully_with_the_signal_reason() {
 #[test]
 fn five_instances_are_independent_of_each_other() {
     let home = Home::new();
-    let mut all: Vec<Started> = (0..5).map(|_| home.start(&["BTC/USDT", "1h"])).collect();
+    // One start per (exchange, pair, interval, mode): the same key would resume, not add (014).
+    let keys = [
+        ["BTC/USDT", "1h"],
+        ["BTC/USDT", "15m"],
+        ["BTC/USDT", "5m"],
+        ["ETH/USDT", "1h"],
+        ["ETH/USDT", "15m"],
+    ];
+    let mut all: Vec<Started> = keys.iter().map(|key| home.start(key)).collect();
     assert_eq!(code(&run(&home, &["stop", &all[0].id])), 0);
     kill_9(&mut all[1]);
 
@@ -369,7 +384,7 @@ fn unreadable_and_newer_records_are_reported_without_failing_list() {
     let dir = instances_dir(&home);
     std::fs::write(dir.join("garbage.json"), b"{ not json").unwrap();
     let mut newer = record(&home, &s.id);
-    newer["schema_version"] = Value::from(2);
+    newer["schema_version"] = Value::from(3);
     std::fs::write(
         dir.join("0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6b.json"),
         serde_json::to_vec(&newer).unwrap(),
@@ -381,7 +396,7 @@ fn unreadable_and_newer_records_are_reported_without_failing_list() {
     assert!(stdout(&out).contains(&s.id));
     let err = stderr(&out);
     assert!(err.contains("garbage.json"), "{err}");
-    assert!(err.contains("schema_version 2"), "{err}");
+    assert!(err.contains("schema_version 3"), "{err}");
 
     let v = json(&run(&home, &["list", "--json"]));
     assert_eq!(v["instances"].as_array().unwrap().len(), 1);

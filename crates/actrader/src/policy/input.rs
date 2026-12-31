@@ -59,6 +59,21 @@ pub enum ActionType {
     PartialExit,
     FullExit,
     StopAdjust,
+    /// The Operator closes the whole position (feature 010); the evaluation phase is
+    /// `operator_action`.
+    ManualClose,
+    /// The Operator cancels a resting entry order (feature 010).
+    CancelEntry,
+    /// The Operator tightens the stop to `stop_price` (feature 010).
+    TightenStop,
+    /// The kill switch cancels an order or an Approval Request (feature 010).
+    KillCancel,
+    /// The kill switch sells `quantity` of the position (feature 010); phase `kill_switch`.
+    KillSell,
+    /// Re-places the stop at `stop_price` and the target at `target_price` for `quantity`, after
+    /// a failed kill or close sale (feature 010). `quantity` is never above the remaining
+    /// position.
+    RestoreProtection,
     Unknown(String),
 }
 
@@ -69,13 +84,27 @@ impl ActionType {
             Self::PartialExit => "partial_exit",
             Self::FullExit => "full_exit",
             Self::StopAdjust => "stop_adjust",
+            Self::ManualClose => "manual_close",
+            Self::CancelEntry => "cancel_entry",
+            Self::TightenStop => "tighten_stop",
+            Self::KillCancel => "kill_cancel",
+            Self::KillSell => "kill_sell",
+            Self::RestoreProtection => "restore_protection",
             Self::Unknown(name) => name,
         }
     }
 
     pub fn class(&self) -> ActionClass {
         match self {
-            Self::PartialExit | Self::FullExit | Self::StopAdjust => ActionClass::Reducing,
+            Self::PartialExit
+            | Self::FullExit
+            | Self::StopAdjust
+            | Self::ManualClose
+            | Self::CancelEntry
+            | Self::TightenStop
+            | Self::KillCancel
+            | Self::KillSell
+            | Self::RestoreProtection => ActionClass::Reducing,
             Self::Entry | Self::Unknown(_) => ActionClass::Entry,
         }
     }
@@ -88,6 +117,12 @@ impl From<String> for ActionType {
             "partial_exit" => Self::PartialExit,
             "full_exit" => Self::FullExit,
             "stop_adjust" => Self::StopAdjust,
+            "manual_close" => Self::ManualClose,
+            "cancel_entry" => Self::CancelEntry,
+            "tighten_stop" => Self::TightenStop,
+            "kill_cancel" => Self::KillCancel,
+            "kill_sell" => Self::KillSell,
+            "restore_protection" => Self::RestoreProtection,
             _ => Self::Unknown(name),
         }
     }
@@ -162,11 +197,18 @@ impl Action {
     }
 }
 
-/// The evaluation phase. Only the initial one exists in this feature.
+/// The evaluation phase. `ReCheckOnApproval` is the re-evaluation of a parked entry when the
+/// Operator approves it (feature 009); it appears only in `approval` trail entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Initial,
+    ReCheckOnApproval,
+    /// An Operator control outside a candle cycle: manual close, cancel entry, tighten stop
+    /// (feature 010).
+    OperatorAction,
+    /// The kill switch's own actions: cancels, sales and re-protection (feature 010).
+    KillSwitch,
 }
 
 /// The subset of the exchange's trading rules the engine reads.

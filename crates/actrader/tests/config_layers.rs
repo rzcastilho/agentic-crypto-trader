@@ -17,6 +17,12 @@ fn write_account(home: &Home, text: &str) -> PathBuf {
     let dir = config_dir(home);
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
+    // An Anthropic start needs every tier priced (012): add prices unless the test sets them.
+    let text = if text.contains("ai.price") {
+        text.to_owned()
+    } else {
+        format!("{text}\n{}", common::DEFAULT_PRICES)
+    };
     fs::write(&path, text).unwrap();
     path
 }
@@ -140,7 +146,7 @@ fn profile_beats_account_and_command_line_beats_profile() {
 
     let s = home.start(&[
         "BTC/USDT",
-        "1h",
+        "15m",
         "--profile",
         "careful",
         "--allocation",
@@ -161,7 +167,7 @@ fn profile_beats_account_and_command_line_beats_profile() {
     drop(s);
 
     // Without the profile the account layer shows through again.
-    let s = home.start(&["BTC/USDT", "1h"]);
+    let s = home.start(&["BTC/USDT", "5m"]);
     let line = row(&s.summary, "allocation");
     assert!(line.contains("500"), "{line}");
     assert!(
@@ -175,9 +181,9 @@ fn profile_beats_account_and_command_line_beats_profile() {
     );
     drop(s);
 
-    // And without the account file the default does.
-    fs::remove_file(&account).unwrap();
-    let s = home.start(&["BTC/USDT", "1h"]);
+    // And without the account's allocation the default does (the account still prices the tiers).
+    fs::write(&account, common::DEFAULT_PRICES).unwrap();
+    let s = home.start(&["BTC/USDT", "30m"]);
     let line = row(&s.summary, "allocation");
     assert!(line.contains("1000") && line.ends_with("default"), "{line}");
 }
@@ -307,4 +313,205 @@ fn problems_in_several_layers_are_reported_together() {
     let e = refused(&home, &["BTC/USDT", "1h", "--profile", "bad"]);
     assert!(e.contains("unknown setting `colour`"), "{e}");
     assert!(e.contains("risk per trade 5%"), "{e}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature 011: `SettingsInForce₀` is built from resolution, each value with its source.
+// ---------------------------------------------------------------------------------------------
+
+mod settings_in_force {
+    use std::path::PathBuf;
+
+    use actrader::agents::roles::{AgentRole, ModelTier};
+    use actrader::agents::strategy_profiles::StrategyProfile;
+    use actrader::config::limits::{INSTANCE_KEYS, LimitKey};
+    use actrader::config::resolve::{Layer, resolve};
+    use actrader::config::settings::{SettingKey, SettingValue, SettingsInForce};
+    use actrader::config::{ProfileName, SettingsLayer, Source, file};
+    use actrader::domain::interval::Interval;
+    use time::macros::datetime;
+
+    fn profile_source() -> (Source, PathBuf) {
+        let path = PathBuf::from("/c/profiles/bold.toml");
+        let name = "bold".parse::<ProfileName>().unwrap();
+        (
+            Source::Profile {
+                name,
+                path: path.clone(),
+            },
+            path,
+        )
+    }
+
+    fn profile_layer(text: &str) -> Layer {
+        let (source, path) = profile_source();
+        let (settings, errors) = file::parse(text, &source, &path);
+        assert!(errors.is_empty(), "{errors:?}");
+        Layer::new(source, settings)
+    }
+
+    fn start() -> time::OffsetDateTime {
+        datetime!(2026-12-30 10:00:00 UTC)
+    }
+
+    #[test]
+    fn defaults_give_every_setting_the_default_source() {
+        let config = resolve("BTC/USDT".parse().unwrap(), Interval::H1, &[]);
+        let now = SettingsInForce::from_resolved(&config, start());
+        assert_eq!(now.in_force_from, start());
+        // all thirteen limits: the ten per-Instance ones and the three account-level ones
+        assert_eq!(now.limits.len(), 13);
+        assert!(now.limits.values().all(|l| l.source == Source::Default));
+        for key in INSTANCE_KEYS {
+            assert!(now.limits.contains_key(&key), "{key:?}");
+        }
+        for key in [
+            LimitKey::PairExposure,
+            LimitKey::AccountDailyLoss,
+            LimitKey::AccountDrawdown,
+        ] {
+            assert!(now.limits.contains_key(&key), "{key:?}");
+        }
+        assert_eq!(now.strategy.value, StrategyProfile::TrendFollowing);
+        assert_eq!(now.strategy.source, Source::Default);
+        assert_eq!(now.tiers.len(), 4);
+        for role in AgentRole::ALL {
+            assert_eq!(now.tiers[&role].value, role.default_tier());
+            assert_eq!(now.tiers[&role].source, Source::Default);
+        }
+        assert_eq!(now.policy_limits().entries_per_day, 4);
+    }
+
+    #[test]
+    fn file_profile_and_command_line_values_keep_their_own_sources() {
+        let (profile, _) = profile_source();
+        let file_layer = profile_layer(
+            "strategy_profile = \"breakout\"\n[limits]\nrisk_per_trade = \"1.5%\"\n\
+             spread_limit = \"0.5%\"\n[ai.tier]\nmarket_analyst = \"advanced\"\n",
+        );
+        let mut cli = SettingsLayer::default();
+        cli.limits
+            .insert(LimitKey::SpreadLimit, "0.3".parse().unwrap());
+        let config = resolve(
+            "BTC/USDT".parse().unwrap(),
+            Interval::H1,
+            &[file_layer, Layer::new(Source::CommandLine, cli)],
+        );
+        let now = SettingsInForce::from_resolved(&config, start());
+
+        assert_eq!(now.strategy.value, StrategyProfile::Breakout);
+        assert_eq!(now.strategy.source, profile);
+        let risk = SettingKey::Limit(LimitKey::RiskPerTrade);
+        assert_eq!(now.value(risk), SettingValue::Limit("1.5".parse().unwrap()));
+        assert_eq!(now.source(risk), profile);
+        let spread = SettingKey::Limit(LimitKey::SpreadLimit);
+        assert_eq!(
+            now.value(spread),
+            SettingValue::Limit("0.3".parse().unwrap())
+        );
+        assert_eq!(now.source(spread), Source::CommandLine);
+        let tier = SettingKey::Tier(AgentRole::MarketAnalyst);
+        assert_eq!(now.value(tier), SettingValue::Tier(ModelTier::Advanced));
+        assert_eq!(now.source(tier), profile);
+        assert_eq!(
+            now.source(SettingKey::Tier(AgentRole::Strategist)),
+            Source::Default
+        );
+    }
+
+    #[test]
+    fn an_unknown_strategy_profile_names_the_setting_the_source_and_the_four_names() {
+        let (source, path) = profile_source();
+        let (_, errors) = file::parse("strategy_profile = \"momentum\"\n", &source, &path);
+        assert_eq!(errors.len(), 1);
+        let text = errors[0].render();
+        assert!(
+            text.contains("strategy_profile") && text.contains("profile bold"),
+            "{text}"
+        );
+        for name in [
+            "trend_following",
+            "mean_reversion",
+            "breakout",
+            "discretionary",
+        ] {
+            assert!(text.contains(name), "{text}");
+        }
+    }
+}
+
+#[test]
+fn profile_and_command_line_values_are_labelled_and_a_looser_limit_names_its_cost() {
+    let home = Home::new();
+    let profile = write_profile(
+        &home,
+        "cautious",
+        "strategy_profile = \"breakout\"\n[limits]\nrisk_per_trade = \"0.5%\"\nspread_limit = \"0.1%\"\n",
+    );
+    let s = home.start(&[
+        "BTC/USDT",
+        "1h",
+        "--allocation",
+        "1000",
+        "--profile",
+        "cautious",
+        "--limit",
+        "risk_per_trade=0.3",
+    ]);
+    let risk = row(&s.summary, "risk per trade");
+    assert!(risk.ends_with("command line"), "{risk}");
+    let spread = row(&s.summary, "spread limit");
+    assert!(
+        spread.ends_with(&format!("profile cautious ({})", profile.display())),
+        "{spread}"
+    );
+    let strategy = row(&s.summary, "strategy profile");
+    assert!(strategy.contains("breakout"), "{strategy}");
+    assert!(strategy.contains("profile cautious"), "{strategy}");
+    assert!(!s.summary.contains("looser than default"), "{}", s.summary);
+
+    // A limit looser than its default says what that costs, in the quote currency.
+    let loose = home.start(&[
+        "BTC/USDT",
+        "15m",
+        "--allocation",
+        "1000",
+        "--limit",
+        "risk_per_trade=1.5",
+    ]);
+    let line = row(&loose.summary, "risk per trade");
+    assert!(line.contains("looser than default \u{2014} "), "{line}");
+    assert!(line.contains("15 USDT"), "{line}");
+}
+
+#[test]
+fn profile_values_out_of_bounds_or_unknown_are_refused_naming_setting_bound_and_profile() {
+    let home = Home::new();
+    let path = write_profile(&home, "bad", "[limits]\nrisk_per_trade = \"5%\"\n");
+    let e = refused(&home, &["BTC/USDT", "1h", "--profile", "bad"]);
+    assert!(e.contains("use a value from 0.1% to 2%"), "{e}");
+    assert!(
+        e.contains(&format!(
+            "setting: risk per trade (from profile bad ({}))",
+            path.display()
+        )),
+        "{e}"
+    );
+    write_profile(&home, "typo", "strategy_profile = \"momentum\"\n");
+    let e = refused(&home, &["BTC/USDT", "1h", "--profile", "typo"]);
+    assert!(
+        e.contains("setting: strategy_profile (from profile typo"),
+        "{e}"
+    );
+    write_profile(&home, "colour", "colour = \"red\"\n");
+    let e = refused(&home, &["BTC/USDT", "1h", "--profile", "colour"]);
+    assert!(e.contains("unknown setting `colour`"), "{e}");
+}
+
+#[test]
+fn a_profile_name_is_matched_exactly() {
+    let home = Home::new();
+    write_profile(&home, "cautious", "allocation = \"500\"\n");
+    let e = refused(&home, &["BTC/USDT", "1h", "--profile", "Cautious"]);
+    assert!(e.contains("does not exist"), "{e}");
 }

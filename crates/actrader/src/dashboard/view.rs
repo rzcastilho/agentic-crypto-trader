@@ -8,14 +8,24 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::approval_view::{
+    HistoryRow, RequestView, ThresholdView, history, request_view, threshold_view,
+};
 use super::chart::{ChartModel, LineIn, LineKind, MarkerIn, MarkerKind};
 use super::risk_panel::{self, RiskPanelEntry};
+use crate::approval::fold::ApprovalFold;
+use crate::approval::threshold::ThresholdState;
 use crate::audit::ai_availability_file::{Reported, UNKNOWN_DETAIL};
 use crate::audit::execution_entry::{ExecOrigin, ExitType, OrderSide, PositionStatus};
 use crate::audit::records::RecordIndex;
+use crate::audit::spend_entry::CycleMode;
 use crate::audit::trades::{TradePosition, Trades};
 use crate::clock::format_rfc3339;
 use crate::config::limits::LimitKey;
+use crate::control::banner::{self, Banner, BannerInput};
+use crate::control::flatten::FlattenState;
+use crate::control::fold::ControlFold;
+use crate::control::request::{KillChoice, KillStatus, Origin};
 use crate::domain::interval::Interval;
 use crate::domain::state::InstanceState;
 use crate::market::snapshot::{FeedStateView, MarketView};
@@ -134,7 +144,7 @@ pub struct HaltBanner {
 /// Said under every halt.
 pub const EXITS_KEEP_WORKING: &str = "Exits and protective stops keep working.";
 
-fn halts(state: Option<&InstanceRiskState>) -> Vec<HaltBanner> {
+pub fn halts(state: Option<&InstanceRiskState>) -> Vec<HaltBanner> {
     state.map_or_else(Vec::new, |state| {
         state
             .active_halts
@@ -144,6 +154,9 @@ fn halts(state: Option<&InstanceRiskState>) -> Vec<HaltBanner> {
                 cause: match halt.rule {
                     HaltRule::InstanceDailyLoss => "daily loss limit reached",
                     HaltRule::InstanceDrawdown => "drawdown limit reached",
+                    HaltRule::AiSpendDailyCap => "AI daily spend cap reached",
+                    HaltRule::AiSpend30Day => "AI spend over 5 % of the allocation in 30 days",
+                    HaltRule::Unreconciled { .. } => "state unsure after a restart or failed write",
                 }
                 .to_owned(),
                 measured: format!("{}%", halt.measured),
@@ -247,6 +260,45 @@ pub struct NoActionNote {
     pub latest_record: String,
 }
 
+/// How the latest cycle was run when it ran reduced (feature 012, FR-019, FR-020): a quiet one
+/// asked the Market Analyst alone; an escalated one went on to a full cycle, and says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CycleModeNote {
+    /// `reduced` or `reduced_escalated`.
+    pub mode: String,
+    pub text: String,
+    /// Why a reduced cycle went on as a full one; absent for a quiet reduced cycle.
+    pub escalation_reason: Option<String>,
+}
+
+impl CycleModeNote {
+    /// The note for a cycle that ran in `mode`; `None` for every mode but the reduced ones, so a
+    /// full cycle is left unmarked.
+    pub fn of(mode: CycleMode, escalation_reason: Option<&str>) -> Option<Self> {
+        let (label, text) = match mode {
+            CycleMode::Reduced => (
+                "reduced",
+                "The latest cycle was reduced: the market was quiet, so only the Market Analyst ran.",
+            ),
+            CycleMode::ReducedEscalated => (
+                "reduced_escalated",
+                "The latest cycle started reduced and went on as a full cycle.",
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            mode: label.to_owned(),
+            text: text.to_owned(),
+            escalation_reason: escalation_reason.map(str::to_owned),
+        })
+    }
+}
+
+fn cycle_mode_note(inputs: &Inputs<'_>) -> Option<CycleModeNote> {
+    let (mode, why) = inputs.cycle_mode?;
+    CycleModeNote::of(mode, why)
+}
+
 /// A stopped Instance's final state (FR-025).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FinalState {
@@ -330,9 +382,18 @@ pub struct InstanceViewState {
     pub connection: Connection,
     pub integrity: Integrity,
     pub halts: Vec<HaltBanner>,
+    /// The daily AI spend cap holds entries (feature 012); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_pause: Option<risk_panel::SpendPause>,
+    /// The 30-day AI spend warning is raised (feature 012); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_warning: Option<risk_panel::SpendWarning>,
     pub ai_unavailable: Option<AiBanner>,
     pub first_cycle: Option<FirstCycle>,
     pub no_action_note: Option<NoActionNote>,
+    /// The latest cycle ran reduced (feature 012); absent for a full cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_mode_note: Option<CycleModeNote>,
     pub position: PositionPanel,
     pub orders: Vec<OpenOrderRow>,
     pub capital: CapitalPanel,
@@ -340,6 +401,292 @@ pub struct InstanceViewState {
     pub trades: TradesPage,
     pub chart: ChartModel,
     pub final_state: Option<FinalState>,
+    /// The Instance's own clock, for the countdown of a request (feature 009).
+    pub instance_now: String,
+    /// The request waiting for the Operator, if any.
+    pub approval: Option<RequestView>,
+    /// The requests that are no longer waiting, newest first.
+    pub approval_history: Vec<HistoryRow>,
+    /// The autonomy threshold in force and whether its control may be used.
+    pub threshold: ThresholdView,
+    /// The kill in force: who, when, the choice and how far a flatten got (feature 010).
+    pub killed: Option<KilledView>,
+    /// Why the Instance is Halted or Killed, what it measures now and what resumes it; absent in
+    /// every other state (feature 010, data-model.md §7).
+    pub banner: Option<Banner>,
+    /// The Operator Actions on the trail, newest first (feature 010).
+    pub operator_actions: Vec<OperatorActionRow>,
+    /// Which manual position controls may be used now, and why not (feature 010, user story 4).
+    pub controls: ControlsView,
+}
+
+/// One manual control: usable, or the reason it is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ControlState {
+    pub enabled: bool,
+    /// Why the control is off; empty when it is on.
+    pub reason: String,
+}
+
+impl ControlState {
+    fn on() -> Self {
+        Self {
+            enabled: true,
+            reason: String::new(),
+        }
+    }
+
+    fn off(reason: &str) -> Self {
+        Self {
+            enabled: false,
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+/// The four manual controls of the position and the entry order they act on (user story 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ControlsView {
+    pub close: ControlState,
+    pub cancel_entry: ControlState,
+    pub tighten_stop: ControlState,
+    pub request_cycle: ControlState,
+    /// The resting entry order the cancel acts on, if one rests.
+    pub entry_order_id: Option<String>,
+    /// The stop in force, for the tighten dialog.
+    pub current_stop: Option<String>,
+}
+
+/// What each manual control may do given the lifecycle state, the position and the resting
+/// orders. The desk decides again when the control arrives; this only says why a button is off.
+fn controls(
+    state: InstanceState,
+    position: &PositionPanel,
+    orders: &[OpenOrderRow],
+) -> ControlsView {
+    let (held, stop) = match position {
+        PositionPanel::Open { stop, .. } => (true, stop.clone()),
+        PositionPanel::None { .. } => (false, None),
+    };
+    let entry = orders
+        .iter()
+        .find(|o| o.purpose == "entry")
+        .map(|o| o.order_id.clone());
+    let live = matches!(
+        state,
+        InstanceState::Running | InstanceState::Halted | InstanceState::Killed
+    );
+    let gate = |reason: &str, ok: bool, why: &str| {
+        if !live {
+            ControlState::off("The Instance is not running.")
+        } else if ok {
+            ControlState::on()
+        } else {
+            ControlState::off(&format!("{reason}{why}"))
+        }
+    };
+    let killed = state == InstanceState::Killed;
+    let close = if killed {
+        ControlState::off("The Instance is Killed; resume it or let the flatten finish.")
+    } else {
+        gate("", held, "No position is open.")
+    };
+    let tighten = if killed {
+        ControlState::off("The Instance is Killed; its stop stays as it is.")
+    } else {
+        gate(
+            "",
+            held,
+            "No position is open, so there is no stop to tighten.",
+        )
+    };
+    let cancel = gate(
+        "",
+        entry.is_some(),
+        "No entry order is resting. Reject the approval request instead, if one waits.",
+    );
+    let cycle = match state {
+        InstanceState::Running => ControlState::on(),
+        InstanceState::Halted if held => ControlState::on(),
+        InstanceState::Halted => {
+            ControlState::off("Halted with no position: a cycle could do nothing.")
+        }
+        InstanceState::Killed => ControlState::off("The Instance is Killed and runs no cycles."),
+        _ => ControlState::off("The Instance is not running."),
+    };
+    ControlsView {
+        close,
+        cancel_entry: cancel,
+        tighten_stop: tighten,
+        request_cycle: cycle,
+        entry_order_id: entry,
+        current_stop: stop,
+    }
+}
+
+/// One Operator Action as the history shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OperatorActionRow {
+    pub at: String,
+    pub action_type: String,
+    pub origin: String,
+    pub outcome: String,
+    /// What the refusal said, when the action was refused.
+    pub reason: Option<String>,
+    pub state_before: String,
+    pub state_after: String,
+    /// `Kill switch` for a kill, `Operator-initiated` for a control on the position or a cycle,
+    /// empty for a resume (feature 010, user story 4).
+    pub mark: &'static str,
+}
+
+/// The mark an Operator Action carries in the history.
+fn action_mark(action_type: &str) -> &'static str {
+    match action_type {
+        "kill" => "Kill switch",
+        "close_position" | "cancel_entry" | "tighten_stop" | "request_cycle" => {
+            "Operator-initiated"
+        }
+        _ => "",
+    }
+}
+
+/// How many Operator Actions the page keeps.
+const OPERATOR_ACTIONS_SHOWN: usize = 20;
+
+fn word<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn operator_actions(fold: Option<&ControlFold>) -> Vec<OperatorActionRow> {
+    fold.map_or_else(Vec::new, |fold| {
+        fold.history
+            .iter()
+            .rev()
+            .take(OPERATOR_ACTIONS_SHOWN)
+            .map(|entry| OperatorActionRow {
+                at: format_rfc3339(entry.at),
+                mark: action_mark(&word(&entry.action_type)),
+                action_type: word(&entry.action_type),
+                origin: match &entry.origin {
+                    Origin::Dashboard { session } => format!("dashboard, session {session}"),
+                    Origin::CommandLine => "command line".to_owned(),
+                },
+                outcome: word(&entry.outcome),
+                reason: entry.refusal.as_ref().map(|r| r.message.clone()),
+                state_before: entry.before.state.as_str().to_owned(),
+                state_after: entry.after.state.as_str().to_owned(),
+            })
+            .collect()
+    })
+}
+
+fn banner(inputs: &Inputs<'_>, position: &PositionPanel, open_orders: usize) -> Option<Banner> {
+    let summary = inputs.risk_state.map(InstanceRiskState::summary);
+    let halts = inputs.risk_state.map_or(&[][..], |s| &s.active_halts[..]);
+    let position_qty = match position {
+        PositionPanel::Open { quantity, .. } => quantity.parse().unwrap_or_default(),
+        PositionPanel::None { .. } => Decimal::ZERO,
+    };
+    let kill = inputs.control.and_then(|fold| fold.kill.as_ref()).map(|k| {
+        let (flatten, residual) = match &k.flatten {
+            None => ("none: the positions were kept".to_owned(), None),
+            Some(FlattenState::Confirmed { residual }) => ("confirmed".to_owned(), *residual),
+            Some(other) => (format!("unconfirmed: {other:?}"), None),
+        };
+        KillStatus {
+            choice: k.choice,
+            origin: k.origin.clone(),
+            at: k.at,
+            flatten,
+            residual,
+        }
+    });
+    banner::derive(&BannerInput {
+        state: inputs.record.state,
+        halts,
+        summary: summary.as_ref(),
+        audit_unwritable: false,
+        kill: kill.as_ref(),
+        position_qty,
+        open_orders,
+        now: inputs.now,
+    })
+}
+
+/// A kill in force as the page shows it (contracts/dashboard-control-http.md, view state).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KilledView {
+    /// `keep_positions` or `flatten`.
+    pub choice: &'static str,
+    pub at: String,
+    /// `dashboard, session <id>` or `command line`.
+    pub origin: String,
+    /// `none: the positions were kept`, `confirmed`, or what is still unconfirmed.
+    pub flatten: String,
+    /// What a confirmed flatten left below the minimum order size.
+    pub residual: Option<String>,
+    /// A flatten that is not confirmed yet: the position is not sold.
+    pub unconfirmed: bool,
+}
+
+fn killed(fold: Option<&ControlFold>) -> Option<KilledView> {
+    let kill = fold?.kill.as_ref()?;
+    let (flatten, residual, unconfirmed) = match &kill.flatten {
+        None => ("none: the positions were kept".to_owned(), None, false),
+        Some(FlattenState::Confirmed { residual }) => (
+            "confirmed".to_owned(),
+            residual.map(|r| r.to_string()),
+            false,
+        ),
+        Some(other) => (format!("unconfirmed: {other:?}"), None, true),
+    };
+    Some(KilledView {
+        choice: match kill.choice {
+            KillChoice::KeepPositions => "keep_positions",
+            KillChoice::Flatten => "flatten",
+        },
+        at: format_rfc3339(kill.at),
+        origin: match &kill.origin {
+            Origin::Dashboard { session } => format!("dashboard, session {session}"),
+            Origin::CommandLine => "command line".to_owned(),
+        },
+        flatten,
+        residual,
+        unconfirmed,
+    })
+}
+
+/// Whether the Instance's process is still running, halted or not: a request nobody decided
+/// before it ended is "ended without a decision" (FR-022).
+fn instance_alive(state: InstanceState) -> bool {
+    matches!(state, InstanceState::Running | InstanceState::Halted)
+}
+
+/// The threshold control's value and whether it may be used: not once the Instance has stopped,
+/// and not before the trading rules say how many decimals a value may have (US2.8).
+fn threshold(inputs: &Inputs<'_>) -> ThresholdView {
+    let state = inputs.approval.map_or_else(
+        || ThresholdState::new(inputs.record.mode),
+        |fold| fold.threshold.clone(),
+    );
+    let decimals = inputs
+        .market
+        .map(|view| view.rules.price_increment.normalize().scale());
+    let reason = if inputs.mode_label == "final" || inputs.record.state != InstanceState::Running {
+        Some("The Instance is not running, so the threshold cannot be changed.".to_owned())
+    } else if decimals.is_none() {
+        Some(
+            "The pair's trading rules are not loaded yet, so the allowed decimal places are unknown."
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    threshold_view(&state, inputs.record.pair.quote(), decimals, reason)
 }
 
 /// Everything [`build`] reads.
@@ -359,10 +706,16 @@ pub struct Inputs<'a> {
     pub ai: Option<&'a Reported>,
     /// The latest policy evaluation on the trail, for the per-action limits.
     pub latest: Option<&'a PolicyEvaluation>,
+    /// How the latest cycle ran against the AI spend controls, and why it escalated.
+    pub cycle_mode: Option<(CycleMode, Option<&'a str>)>,
     /// The limit in force for each key (the Instance's own settings).
     pub limit_of: &'a dyn Fn(LimitKey) -> Decimal,
     /// The latest audit-trail verification result (research D13).
     pub integrity: Integrity,
+    /// What the `approval` entries of the trail say; `None` when they were not read.
+    pub approval: Option<&'a ApprovalFold>,
+    /// What the `operator_action` entries of the trail say; `None` when they were not read.
+    pub control: Option<&'a ControlFold>,
 }
 
 fn exit_rule(exit: ExitType) -> &'static str {
@@ -682,6 +1035,8 @@ fn trades_page(trades: &Trades, page: usize, index: Option<&RecordIndex>) -> Tra
 /// but `version` and `generated_at`) differs from the previous state.
 pub fn build(inputs: &Inputs<'_>, previous: Option<&InstanceViewState>) -> InstanceViewState {
     let position = position_panel(inputs.paper, inputs.trades, inputs.index);
+    let order_rows = orders(inputs.paper);
+    let view_controls = controls(inputs.record.state, &position, &order_rows);
     let mut state = InstanceViewState {
         format: FORMAT,
         version: 0,
@@ -691,12 +1046,15 @@ pub fn build(inputs: &Inputs<'_>, previous: Option<&InstanceViewState>) -> Insta
         connection: connection(inputs.market),
         integrity: inputs.integrity.clone(),
         halts: halts(inputs.risk_state),
+        spend_pause: risk_panel::spend_pause(inputs.risk_state, inputs.now),
+        spend_warning: risk_panel::spend_warning(inputs.risk_state),
         ai_unavailable: ai_banner(inputs.ai),
         first_cycle: first_cycle(inputs),
         no_action_note: no_action_note(inputs),
+        cycle_mode_note: cycle_mode_note(inputs),
         final_state: final_state(inputs, &position),
         position,
-        orders: orders(inputs.paper),
+        orders: order_rows,
         capital: capital(inputs.paper, inputs.trades, inputs.now),
         risk: risk_panel::entries(&risk_panel::Inputs {
             limit_of: inputs.limit_of,
@@ -706,7 +1064,25 @@ pub fn build(inputs: &Inputs<'_>, previous: Option<&InstanceViewState>) -> Insta
         }),
         trades: trades_page(inputs.trades, inputs.trades_page, inputs.index),
         chart: inputs.chart.clone(),
+        instance_now: format_rfc3339(inputs.now),
+        // A request of an Instance that is no longer running waits for no one: it moves to the
+        // history as "ended without a decision" and the panel offers no control (FR-022).
+        approval: inputs
+            .approval
+            .filter(|_| instance_alive(inputs.record.state))
+            .and_then(ApprovalFold::pending)
+            .map(|outcome| request_view(outcome, inputs.market)),
+        approval_history: inputs
+            .approval
+            .map(|fold| history(fold, instance_alive(inputs.record.state)))
+            .unwrap_or_default(),
+        threshold: threshold(inputs),
+        killed: killed(inputs.control),
+        banner: None,
+        operator_actions: operator_actions(inputs.control),
+        controls: view_controls,
     };
+    state.banner = banner(inputs, &state.position, state.orders.len());
     state.version = match previous {
         None => 1,
         Some(prev) => {
@@ -718,6 +1094,8 @@ pub fn build(inputs: &Inputs<'_>, previous: Option<&InstanceViewState>) -> Insta
             {
                 old.server_now.clone_from(&new.server_now);
             }
+            // Likewise the Instance's clock.
+            same.instance_now.clone_from(&state.instance_now);
             if same == state {
                 prev.version
             } else {
@@ -759,6 +1137,11 @@ mod tests {
             pid: 1,
             started_at: "2026-12-21T10:00:00Z".to_owned(),
             stopped_at: None,
+            settings_snapshot: None,
+            superseded_by: None,
+            orderly_stop: None,
+            last_liveness_at: None,
+            recovery: None,
         }
     }
 
@@ -821,6 +1204,7 @@ mod tests {
             risk_state: None,
             ai: None,
             latest: None,
+            cycle_mode: None,
             limit_of: &default_limit,
             record,
             market: None,
@@ -832,6 +1216,8 @@ mod tests {
             mode_label: "live",
             now: NOW,
             integrity: Integrity::ok(),
+            approval: None,
+            control: None,
         }
     }
 
@@ -1136,5 +1522,76 @@ mod tests {
         assert_eq!(rows[0].result.as_deref(), Some("-10.00"));
         assert_eq!(rows[0].exit_time.as_deref(), Some("2026-12-21T09:30:00Z"));
         assert!(rows[0].entry_record.is_none(), "no record index, no link");
+    }
+
+    fn open_position() -> PositionPanel {
+        PositionPanel::Open {
+            quantity: "0.5".to_owned(),
+            average_entry: "100".to_owned(),
+            current_value: "50".to_owned(),
+            unrealized: "0".to_owned(),
+            unrealized_pct: "0".to_owned(),
+            stop: Some("95".to_owned()),
+            target: None,
+            distance_to_stop: "5".to_owned(),
+            distance_to_stop_pct: "5".to_owned(),
+            distance_to_target: "0".to_owned(),
+            distance_to_target_pct: "0".to_owned(),
+            valued_at: "now".to_owned(),
+            entry_record: None,
+        }
+    }
+
+    fn entry_order() -> OpenOrderRow {
+        OpenOrderRow {
+            order_id: "o-1".to_owned(),
+            purpose: "entry".to_owned(),
+            side: "buy".to_owned(),
+            price: "100".to_owned(),
+            quantity: "1".to_owned(),
+            filled_quantity: "0".to_owned(),
+            status: "open".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_running_instance_with_a_position_and_a_resting_entry_offers_all_four_controls() {
+        let view = controls(InstanceState::Running, &open_position(), &[entry_order()]);
+        assert!(view.close.enabled && view.tighten_stop.enabled);
+        assert!(view.cancel_entry.enabled && view.request_cycle.enabled);
+        assert_eq!(view.entry_order_id.as_deref(), Some("o-1"));
+        assert_eq!(view.current_stop.as_deref(), Some("95"));
+    }
+
+    #[test]
+    fn controls_that_cannot_work_say_why() {
+        let flat = PositionPanel::None {
+            text: "No position".to_owned(),
+        };
+        let view = controls(InstanceState::Running, &flat, &[]);
+        assert!(!view.close.enabled && view.close.reason.contains("No position"));
+        assert!(!view.tighten_stop.enabled);
+        assert!(!view.cancel_entry.enabled && view.cancel_entry.reason.contains("Reject"));
+        assert!(view.request_cycle.enabled);
+
+        let killed = controls(InstanceState::Killed, &open_position(), &[]);
+        assert!(!killed.close.enabled && !killed.tighten_stop.enabled);
+        assert!(!killed.request_cycle.enabled && killed.request_cycle.reason.contains("Killed"));
+
+        let halted_flat = controls(InstanceState::Halted, &flat, &[]);
+        assert!(!halted_flat.request_cycle.enabled);
+        let halted_held = controls(InstanceState::Halted, &open_position(), &[]);
+        assert!(halted_held.close.enabled && halted_held.request_cycle.enabled);
+
+        let stopped = controls(InstanceState::Stopped, &open_position(), &[entry_order()]);
+        assert!(!stopped.close.enabled && !stopped.cancel_entry.enabled);
+    }
+
+    #[test]
+    fn the_history_marks_kills_and_manual_controls_but_not_resumes() {
+        assert_eq!(action_mark("kill"), "Kill switch");
+        assert_eq!(action_mark("close_position"), "Operator-initiated");
+        assert_eq!(action_mark("tighten_stop"), "Operator-initiated");
+        assert_eq!(action_mark("resume_killed"), "");
     }
 }
