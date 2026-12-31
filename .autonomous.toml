@@ -24,7 +24,8 @@ path_dirs = ["/opt/cargo/bin"]
 [[volume]]
 name = "cargo-target"
 path = "/opt/cargo-target"
-env = { CARGO_TARGET_DIR = "/opt/cargo-target" }
+# Line tables only: panics keep file and line, test binaries link faster and take less disk.
+env = { CARGO_TARGET_DIR = "/opt/cargo-target", CARGO_PROFILE_DEV_DEBUG = "line-tables-only" }
 
 [run]
 plan_stack = [
