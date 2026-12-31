@@ -21,6 +21,12 @@ use crate::audit::oplog::Oplog;
 use crate::audit::trail::TrailError;
 use crate::clock::Clock;
 use crate::config::ResolvedConfig;
+use crate::control::desk::{
+    ControlDesk, ControlEnv, DeskConfig as ControlDeskConfig, DeskHandle as ControlDeskHandle,
+};
+use crate::control::fold::ControlFold;
+use crate::control::request::ControlStatus;
+use crate::control::validate::{ControlFacts, DailyHaltFacts};
 use crate::dashboard;
 use crate::dashboard::activity::{ActivityKind, ActivityLog, ActivitySink};
 use crate::dashboard::guard::{Guard, OsSecretSource, SessionSecret};
@@ -174,6 +180,11 @@ pub struct Started {
     /// The approval desk: holds the pending Approval Request and the autonomy threshold, and takes
     /// the Operator's commands. Ended on stop, which releases the trail it shares.
     desk: Option<(DeskHandle, DeskTask)>,
+    /// The control desk: serialises every Operator control (kill, close, cancel, tighten). Ended
+    /// on stop, like the approval desk, which releases the trail it shares.
+    control: Option<(ControlDeskHandle, DeskTask)>,
+    /// Requests from the CLI inbox the desk is working on, so a poll does not queue them twice.
+    control_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     /// What the dashboard says about the trail.
     audit: SharedAudit,
     /// Compacts old bid/ask observations at start and every 24 hours; aborted on stop.
@@ -198,6 +209,11 @@ impl Started {
     /// The handle on this Instance's approval desk.
     pub fn desk(&self) -> Option<&DeskHandle> {
         self.desk.as_ref().map(|(handle, _)| handle)
+    }
+
+    /// The handle on this Instance's control desk (dashboard routes and the CLI inbox use it).
+    pub fn control(&self) -> Option<&ControlDeskHandle> {
+        self.control.as_ref().map(|(handle, _)| handle)
     }
 
     /// The Instance's record store directory (shown in the startup summary).
@@ -240,6 +256,7 @@ impl Started {
                         return StopCause::Operator;
                     }
                     self.forward_resume_request();
+                    self.forward_control_requests();
                 }
                 _ = int.recv() => return StopCause::Signal,
                 _ = term.recv() => return StopCause::Signal,
@@ -266,6 +283,50 @@ impl Started {
                 return StopCause::Operator;
             }
             self.forward_resume_request();
+            self.forward_control_requests();
+        }
+    }
+
+    /// Hand every request waiting in the CLI inbox to the control desk, once each. The answer is
+    /// written, and only then is the request removed, so a crash between the two leaves both and
+    /// the desk answers the repeat from its remembered outcome (research R12).
+    fn forward_control_requests(&self) {
+        use crate::control::inbox::{self, Pending};
+        let Some((desk, _)) = &self.control else {
+            return;
+        };
+        for pending in self.owned.pending_control_requests() {
+            let Pending::Request(request) = pending else {
+                // A file the desk cannot read as a control is not an Operator Action: drop it.
+                if let Pending::Rejected { file, .. } = pending {
+                    let _ = inbox::discard(&file);
+                }
+                continue;
+            };
+            let id = request.request_id;
+            if !self
+                .control_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id)
+            {
+                continue;
+            }
+            let desk = desk.clone();
+            let owned = Arc::clone(&self.owned);
+            let in_flight = Arc::clone(&self.control_in_flight);
+            tokio::spawn(async move {
+                if let Some(answer) = desk.submit(request).await {
+                    let dir = owned.control_dir();
+                    if inbox::write_answer(dir, &answer).is_ok() {
+                        let _ = inbox::remove_request(dir, id);
+                    }
+                }
+                in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            });
         }
     }
 
@@ -298,6 +359,9 @@ impl Started {
         }
         // The desk shares the trail writer with the cycle runner: end it before the trail is released.
         if let Some((_, task)) = self.desk {
+            task.finish().await;
+        }
+        if let Some((_, task)) = self.control {
             task.finish().await;
         }
         // After the cycle, so that what its last request learnt is written.
@@ -562,6 +626,15 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
     // The dashboard holds the desk's handle from the start; the desk itself needs the trail the
     // cycle runner owns, so it starts below and takes what was queued meanwhile.
     let (desk_handle, desk_inbox) = DeskHandle::channel();
+    // The same for the control desk: the routes hold its handle, the desk starts below.
+    let (control_handle, control_inbox) = ControlDesk::channel();
+    let control_routes = dashboard::control::ControlRoutes::new(
+        control_handle.clone(),
+        Arc::new(RandomTokenSource),
+        Arc::clone(&deps.ids),
+        Arc::clone(&deps.clock),
+    );
+    let live_text_routes = control_routes.clone();
     match serve(
         &owned,
         listener,
@@ -572,6 +645,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
         Arc::clone(&deps.clock),
         activity,
         desk_handle.clone(),
+        control_routes,
     ) {
         Ok((shutdown, server)) => {
             let mut driver_config = DriverConfig::new(
@@ -582,6 +656,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             );
             driver_config.load_timeout = deps.market_load_timeout;
             let recheck = LiveRecheck::new().with_market(Arc::clone(&sink));
+            let market_view = Arc::clone(&sink);
             driver_config.sink = Some(sink);
             driver_config.dispatch = Some(oplog.dispatch());
             // Closes and ticks go to the execution task, which forwards closes to the cycle runner.
@@ -698,7 +773,12 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 Some(activity_sink),
             );
             // Approved entries go from the cycle runner to the Executor (feature 006, US1).
-            let runner = runner.with_execution(execution.0.clone());
+            let kill_signal = Arc::new(crate::audit::cycle::KillSignal::default());
+            let cycle_gate = Arc::new(crate::audit::cycle::CycleGate::default());
+            let runner = runner
+                .with_execution(execution.0.clone())
+                .with_kill_signal(Arc::clone(&kill_signal))
+                .with_cycle_gate(Arc::clone(&cycle_gate));
             let recheck = recheck.with_executor_risk(Arc::clone(execution.0.risk()));
             let runner = runner.with_approval_desk(desk_handle.clone(), recheck.clone());
             let execution = Some(execution);
@@ -715,12 +795,119 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                     execution: execution.as_ref().map(|(handle, _)| handle.clone()),
                 },
             );
+            let control_env = InstanceControlEnv {
+                owned: Arc::clone(&owned),
+                oplog: oplog.clone(),
+                clock: Arc::clone(&deps.clock),
+                market: market_view,
+                risk: execution
+                    .as_ref()
+                    .map(|(handle, _)| Arc::clone(handle.risk()))
+                    .unwrap_or_else(|| {
+                        Arc::new(std::sync::Mutex::new(runner.risk_state().clone()))
+                    }),
+                limits: crate::policy::input::PolicyLimits::from_resolved(config),
+                interval,
+                base_asset: config.pair.value.base().to_owned(),
+                quote_asset: config.pair.value.quote().to_owned(),
+                resumes: std::sync::OnceLock::new(),
+                cycle_gate,
+                cycle_requests: std::sync::OnceLock::new(),
+            };
+            let control_env = Arc::new(control_env);
+            let control_fold = execution.as_ref().map(|_| {
+                crate::control::fold::fold_trail(&deps.paths.trail_file(&owned.snapshot().id))
+                    .unwrap_or_default()
+            });
+            // A kill is in force until the Operator resumes: a restart does not lift it (FR-011).
+            if let (Some((handle, _)), Some(fold)) = (&execution, &control_fold)
+                && fold.kill.is_some()
+            {
+                handle.set_killed(true).await;
+                if let Err(error) = transition(
+                    &owned,
+                    &oplog,
+                    InstanceState::Killed,
+                    "the kill is still in force: resume it to trade again",
+                ) {
+                    eprint!("{}", error.render());
+                }
+            }
+            let control = execution
+                .as_ref()
+                .zip(control_fold)
+                .map(|((handle, _), fold)| {
+                    kill_signal.set(fold.kill.is_some());
+                    let control_task = ControlDesk::spawn_on(
+                        ControlDeskConfig {
+                            instance_id: owned.snapshot().id,
+                            clock: Arc::clone(&deps.clock),
+                            ids: Arc::clone(&deps.ids),
+                            trail: runner.shared_trail(),
+                            execution: handle.clone(),
+                            env: control_env.clone(),
+                            approvals: Some(desk_handle.clone()),
+                            kill: Some(Arc::clone(&kill_signal)),
+                            fold,
+                        },
+                        control_inbox,
+                    );
+                    let (env, handle, approvals) = (
+                        Arc::clone(&control_env),
+                        handle.clone(),
+                        desk_handle.clone(),
+                    );
+                    live_text_routes.set_live_text(Arc::new(move |action| {
+                        let (env, handle, approvals) =
+                            (Arc::clone(&env), handle.clone(), approvals.clone());
+                        Box::pin(async move {
+                            use crate::control::confirm;
+                            use crate::control::request::ControlAction;
+                            if matches!(action, ControlAction::Kill { .. }) {
+                                return dashboard::control::describe(&action);
+                            }
+                            let threshold = {
+                                use crate::approval::threshold::AutonomyThreshold;
+                                match approvals.snapshot().await {
+                                    Ok(snapshot) => match snapshot.threshold.current {
+                                        AutonomyThreshold::Limit(value) => Some(value),
+                                        AutonomyThreshold::Unlimited => None,
+                                    },
+                                    Err(_) => None,
+                                }
+                            };
+                            let position = handle.snapshot().await;
+                            let figures = env.confirm_figures(&position, threshold);
+                            match action {
+                                ControlAction::ResumeKilled { .. } => {
+                                    confirm::resume_killed_text(&figures)
+                                }
+                                ControlAction::ClosePosition => confirm::close_text(&figures),
+                                ControlAction::CancelEntry { order_id } => {
+                                    confirm::cancel_entry_text(&figures, order_id)
+                                }
+                                ControlAction::TightenStop { new_stop } => {
+                                    confirm::tighten_stop_text(&figures, new_stop)
+                                }
+                                ControlAction::RequestCycle => {
+                                    confirm::request_cycle_text(&figures)
+                                }
+                                other => dashboard::control::describe(&other),
+                            }
+                        })
+                    }));
+                    (control_handle, DeskTask(control_task))
+                });
             let cycle = Some(CycleTask::spawn_with_events(
                 runner,
                 closed,
                 events_in,
                 move |error| halt(&halting, &halting_log, error),
             ));
+            if let Some(cycle) = &cycle {
+                let _ = control_env.resumes.set(cycle.resume_sender());
+                let _ = control_env.cycle_requests.set(cycle.request_sender());
+            }
             let retention = spawn_retention(market_dir, interval, Arc::clone(&deps.clock), &oplog);
             let desk = Some((desk_handle, DeskTask(desk_task)));
             Ok(Started {
@@ -732,6 +919,8 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 cycle,
                 execution,
                 desk,
+                control,
+                control_in_flight: Arc::default(),
                 audit: audit_head,
                 retention,
                 availability,
@@ -748,6 +937,298 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 "fix the cause above and start again",
             ))
         }
+    }
+}
+
+/// What the control desk reads of the Instance: lifecycle state, the book and rules, the risk
+/// state with its halts, the limits (feature 010).
+struct InstanceControlEnv {
+    owned: Arc<OwnedInstance>,
+    oplog: Oplog,
+    clock: Arc<dyn Clock>,
+    market: SharedMarket,
+    risk: crate::execution::task::RiskStateHandle,
+    limits: crate::policy::input::PolicyLimits,
+    interval: crate::domain::interval::Interval,
+    base_asset: String,
+    quote_asset: String,
+    /// Where an Operator resume goes: the cycle runner owns the risk state's halts and applies it
+    /// at its next risk evaluation. Set once the runner's task exists.
+    resumes: std::sync::OnceLock<
+        tokio::sync::mpsc::UnboundedSender<crate::policy::risk_state::PeakChoice>,
+    >,
+    /// Whether a decision cycle runs now (a requested cycle is refused while one does).
+    cycle_gate: Arc<crate::audit::cycle::CycleGate>,
+    /// Where a requested cycle goes: the cycle runner's task. Set once it exists.
+    cycle_requests: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<()>>,
+}
+
+impl InstanceControlEnv {
+    /// The figures a confirmation restates, read from the Instance's own records now.
+    fn confirm_figures(
+        &self,
+        position: &crate::execution::position::PositionSnapshot,
+        threshold: Option<rust_decimal::Decimal>,
+    ) -> crate::control::confirm::ConfirmFigures {
+        use crate::control::confirm::{ConfirmFigures, LimitFigures, OpenOrderFigure, OrderRole};
+        let view = self.view();
+        let held = position.position.as_ref();
+        let peak = self
+            .risk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peak_equity;
+        let mut open_orders: Vec<OpenOrderFigure> = position
+            .entry_orders
+            .iter()
+            .map(|id| OpenOrderFigure {
+                id: *id,
+                role: OrderRole::Entry,
+                quantity: rust_decimal::Decimal::ZERO,
+                filled: rust_decimal::Decimal::ZERO,
+                price: None,
+            })
+            .collect();
+        if let Some(p) = held {
+            for (role, price) in [
+                (OrderRole::Stop, Some(p.stop_price)),
+                (OrderRole::Target, p.target_price),
+            ] {
+                if price.is_some() {
+                    open_orders.push(OpenOrderFigure {
+                        id: uuid::Uuid::nil(),
+                        role,
+                        quantity: p.quantity,
+                        filled: rust_decimal::Decimal::ZERO,
+                        price,
+                    });
+                }
+            }
+        }
+        ConfirmFigures {
+            position_qty: held.map_or_default(|p| p.quantity),
+            base_asset: self.base_asset.clone(),
+            quote_asset: self.quote_asset.clone(),
+            avg_entry: held.map(|p| p.average_entry),
+            stop: held.map(|p| p.stop_price),
+            target: held.and_then(|p| p.target_price),
+            best_bid: view.as_ref().and_then(|v| v.book.as_ref().map(|b| b.bid)),
+            taker_fee_rate: view.as_ref().map_or_default(|v| v.rules.fees.taker),
+            open_orders,
+            pending_approval: None,
+            limits: LimitFigures {
+                per_trade_risk: self.limits.risk_per_trade,
+                daily_loss: self.limits.instance_daily_loss,
+                drawdown: self.limits.instance_drawdown,
+                entries_per_day: self.limits.entries_per_day,
+            },
+            autonomy_threshold: threshold,
+            daily_loss_measured: rust_decimal::Decimal::ZERO,
+            drawdown_measured: rust_decimal::Decimal::ZERO,
+            peak,
+            equity: peak,
+            page_stale: !view.is_some_and(|v| v.current),
+        }
+    }
+
+    fn view(&self) -> Option<MarketView> {
+        self.market
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn halts(&self) -> Vec<crate::policy::risk_state::Halt> {
+        self.risk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_halts
+            .clone()
+    }
+}
+
+impl ControlEnv for InstanceControlEnv {
+    fn facts(
+        &self,
+        position: &crate::execution::position::PositionSnapshot,
+        fold: &ControlFold,
+    ) -> ControlFacts {
+        use crate::policy::risk_state::HaltRule;
+        let view = self.view();
+        let halts = self.halts();
+        let state = self.owned.snapshot().state;
+        let drawdown = halts.iter().find(|h| h.rule == HaltRule::InstanceDrawdown);
+        let daily = halts.iter().find(|h| h.rule == HaltRule::InstanceDailyLoss);
+        let percent = |text: &str| text.parse().unwrap_or_default();
+        ControlFacts {
+            state,
+            position_qty: position.position.as_ref().map_or_default(|p| p.quantity),
+            min_quantity: view.as_ref().map_or_default(|v| v.rules.min_order_size),
+            position_closed_at: None,
+            flatten_in_progress: fold.kill.as_ref().is_some_and(|k| k.flatten_in_progress()),
+            close_in_progress: false,
+            resting_entry_orders: position.entry_orders.clone(),
+            best_bid: view.as_ref().and_then(|v| v.book.as_ref().map(|b| b.bid)),
+            current_stop: position.position.as_ref().map(|p| p.stop_price),
+            price_increment: view.as_ref().map_or_default(|v| v.rules.price_increment),
+            cycle_running: self.cycle_gate.is_running(),
+            // Halted with no policy halt: the trail could not be written.
+            audit_halt_active: state == InstanceState::Halted && halts.is_empty(),
+            daily_halt_active: daily.is_some(),
+            daily_halt: daily.map(|h| DailyHaltFacts {
+                measured: h.measured.clone(),
+                limit: h.limit.clone(),
+                resets: "automatic at the next daily reset (00:00 universal time)".to_owned(),
+            }),
+            drawdown_halt_active: drawdown.is_some(),
+            drawdown_measured: drawdown.map_or_default(|h| percent(&h.measured)),
+            drawdown_limit: drawdown.map_or_default(|h| percent(&h.limit)),
+        }
+    }
+
+    fn values(
+        &self,
+        position: &crate::execution::position::PositionSnapshot,
+    ) -> crate::audit::record::ActionValues {
+        crate::audit::record::ActionValues {
+            state: self.owned.snapshot().state,
+            position_qty: Some(position.position.as_ref().map_or_default(|p| p.quantity)),
+            stop: position.position.as_ref().map(|p| p.stop_price),
+            peak: Some(
+                self.risk
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .peak_equity,
+            ),
+            threshold: "not recorded here".to_owned(),
+        }
+    }
+
+    fn status(
+        &self,
+        position: &crate::execution::position::PositionSnapshot,
+        fold: &ControlFold,
+    ) -> ControlStatus {
+        use crate::control::fold::FlattenState;
+        ControlStatus {
+            state: self.owned.snapshot().state,
+            kill: fold
+                .kill
+                .as_ref()
+                .map(|k| crate::control::request::KillStatus {
+                    choice: k.choice,
+                    origin: k.origin.clone(),
+                    at: k.at,
+                    flatten: match &k.flatten {
+                        None => "none: the positions were kept".to_owned(),
+                        Some(FlattenState::Confirmed { .. }) => "confirmed".to_owned(),
+                        Some(other) => format!("unconfirmed: {other:?}"),
+                    },
+                    residual: match &k.flatten {
+                        Some(FlattenState::Confirmed { residual }) => *residual,
+                        _ => None,
+                    },
+                }),
+            position_qty: position.position.as_ref().map(|p| p.quantity),
+            open_orders: position.entry_orders.clone(),
+            halts: self
+                .halts()
+                .into_iter()
+                .map(|h| crate::control::request::HaltStatus {
+                    rule: format!("{:?}", h.rule),
+                    measured: Some(h.measured),
+                    limit: Some(h.limit),
+                })
+                .collect(),
+        }
+    }
+
+    fn resumed_values(
+        &self,
+        position: &crate::execution::position::PositionSnapshot,
+        _fold: &ControlFold,
+        peak: crate::control::request::PeakFlag,
+    ) -> crate::audit::record::ActionValues {
+        use crate::policy::risk_state::HaltRule;
+        let mut values = self.values(position);
+        let daily = self
+            .halts()
+            .iter()
+            .any(|h| h.rule == HaltRule::InstanceDailyLoss);
+        values.state = if daily {
+            InstanceState::Halted
+        } else {
+            InstanceState::Running
+        };
+        if peak == crate::control::request::PeakFlag::ResetPeak {
+            values.peak = Some(
+                self.risk
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .summary()
+                    .equity,
+            );
+        }
+        values
+    }
+
+    fn resume_drawdown(&self, peak: crate::control::request::PeakFlag) {
+        use crate::control::request::PeakFlag;
+        use crate::policy::risk_state::PeakChoice;
+        let choice = match peak {
+            PeakFlag::ResetPeak => PeakChoice::Reset,
+            PeakFlag::KeepPeak => PeakChoice::Keep,
+        };
+        if let Some(resumes) = self.resumes.get() {
+            let _ = resumes.send(choice);
+        }
+    }
+
+    fn evaluation_input(
+        &self,
+        action: crate::policy::input::Action,
+        phase: crate::policy::input::Phase,
+        cycle_id: uuid::Uuid,
+    ) -> crate::policy::input::EvaluationInput {
+        let view = self.view();
+        crate::policy::input::EvaluationInput {
+            cycle_id,
+            phase,
+            evaluated_at: self.clock.now(),
+            action,
+            limits: self.limits.clone(),
+            rules: view
+                .as_ref()
+                .map(audit::policy_inputs::exchange_rules_of)
+                .unwrap_or_else(|| crate::policy::input::ExchangeRules {
+                    min_quantity: rust_decimal::Decimal::ZERO,
+                    quantity_increment: rust_decimal::Decimal::ZERO,
+                    min_order_value: rust_decimal::Decimal::ZERO,
+                    taker_fee: rust_decimal::Decimal::ZERO,
+                }),
+            health: crate::policy::input::HealthInputs {
+                best_bid: view.and_then(|v| v.book.map(|b| b.bid)),
+                ..Default::default()
+            },
+            risk: self.risk.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            interval: self.interval,
+        }
+    }
+
+    fn transition(&self, to: InstanceState, reason: &str) {
+        if let Err(error) = transition(&self.owned, &self.oplog, to, reason) {
+            eprint!("{}", error.render());
+        }
+    }
+
+    fn request_cycle(&self) -> bool {
+        self.cycle_requests
+            .get()
+            .is_some_and(|requests| requests.send(()).is_ok())
+    }
+
+    fn trail_unwritable(&self, error: &TrailError) {
+        halt(&self.owned, &self.oplog, error);
     }
 }
 
@@ -873,6 +1354,7 @@ fn serve(
     clock: Arc<dyn Clock>,
     activity: ActivityLog,
     desk: DeskHandle,
+    control: dashboard::control::ControlRoutes,
 ) -> Result<Serving, String> {
     if let Some(cause) = fault {
         return Err(cause.to_owned());
@@ -889,7 +1371,7 @@ fn serve(
         Some(desk),
     );
     let guard = Guard::new(port, SessionSecret::generate(&OsSecretSource));
-    let app = dashboard::router(source, guard);
+    let app = dashboard::router_with_control(source, guard, Some(control));
     let (tx, rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(listener, app)

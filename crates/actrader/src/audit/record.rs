@@ -12,6 +12,10 @@ use rust_decimal::Decimal;
 use super::RECORD_FORMAT_V1;
 pub use super::approval_entry::*;
 pub use super::execution_entry::*;
+pub use super::operator_action::{
+    ActionValues, KillDetail, OPERATOR_ACTION_ENTRY_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION,
+    OperatorActionEntry, OperatorDecisionRef, Refusal,
+};
 use crate::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
 use crate::approval::request::RequestId;
 use crate::gateway::usage::{ModelUsage, UsageOutcome};
@@ -94,6 +98,22 @@ pub enum Trigger {
     Scheduled,
     /// A price-move event cycle (feature 006, FR-023); written from format 4.
     Event,
+    /// An Operator-requested cycle (feature 010); written from format 7.
+    Requested,
+    /// An Operator action: manual close, cancel entry, tighten stop (feature 010, format 7).
+    Operator,
+    /// The kill switch's own record (feature 010, format 7).
+    KillSwitch,
+}
+
+/// Who caused a Decision Record (format 7, feature 010). Absent in formats 1-6, read as `agents`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Initiator {
+    #[default]
+    Agents,
+    Operator,
+    KillSwitch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +424,8 @@ pub enum AbandonReason {
     CycleDeadlineReached,
     ProviderFailure,
     RequestRefusedSecretInContent,
+    /// The Operator's kill switch abandoned the cycle (format 7, feature 010).
+    Kill,
 }
 
 /// The one reason of a v1 record read through the v2 view; never stored in a v2 record.
@@ -420,6 +442,8 @@ pub enum LegacyReason {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalReason {
     AwaitingApproval,
+    /// The pending request was cancelled by the kill switch (format 7, feature 010).
+    KillSwitch,
 }
 
 /// A reason from any of the closed sets; the sets share no value, so the text alone says
@@ -836,6 +860,10 @@ pub const RECORD_FORMAT_V5: u32 = 5;
 /// `approval_request_id`, and the discard reasons `approval_request_pending` and
 /// `approval_request_not_recorded`. Same in-memory type.
 pub const RECORD_FORMAT_V6: u32 = 6;
+/// Format 6 plus the Operator control fields (feature 010): `initiator`, the triggers
+/// `requested`, `operator` and `kill_switch`, the abandon reason `kill` and the approval reason
+/// `kill_switch`. Same in-memory type.
+pub const RECORD_FORMAT_V7: u32 = 7;
 
 /// Which outcomes a cycle may produce (`DecisionRecordV4.allowed_outcomes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -871,7 +899,8 @@ pub const FORMAT_6_DISCARD_REASONS: [&str; 2] =
     ["approval_request_pending", "approval_request_not_recorded"];
 
 /// Discard reasons written in an `execution/action_discarded` entry, at execution.
-pub const EXECUTION_DISCARD_REASONS: [&str; 2] = ["insufficient_cash", "nonconforming"];
+pub const EXECUTION_DISCARD_REASONS: [&str; 3] =
+    ["insufficient_cash", "nonconforming", "no_entry_order"];
 
 /// An outcome discarded before policy evaluation; the cycle's outcome is then `no_action`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -898,7 +927,12 @@ pub struct DecisionRecordV4 {
     pub discard: Option<Discard>,
     /// The Approval Request this entry waits on (format 6, outcome reason `awaiting_approval`).
     pub approval_request_id: Option<RequestId>,
+    /// Who caused this record (format 7); `agents` for every earlier format.
+    pub initiator: Initiator,
 }
+
+/// Stored from format 7 on; absent means `agents`.
+const INITIATOR_FIELD: &str = "initiator";
 
 /// Stored only when present, so a format 4 or 5 body is byte-for-byte what it was.
 const APPROVAL_REQUEST_ID_FIELD: &str = "approval_request_id";
@@ -915,23 +949,25 @@ impl DecisionRecordV4 {
             allowed_outcomes: AllowedOutcomes::All,
             discard: None,
             approval_request_id: None,
+            initiator: Initiator::Agents,
         }
     }
 
-    /// A record about to be written: format 6.
+    /// A record about to be written: format 7.
     pub fn new(
         mut base: DecisionRecordV3,
         event_reference_bid: Option<Decimal>,
         allowed_outcomes: AllowedOutcomes,
         discard: Option<Discard>,
     ) -> Self {
-        base.base.versions.record_format = RECORD_FORMAT_V6;
+        base.base.versions.record_format = RECORD_FORMAT_V7;
         Self {
             base,
             event_reference_bid,
             allowed_outcomes,
             discard,
             approval_request_id: None,
+            initiator: Initiator::Agents,
         }
     }
 
@@ -946,6 +982,13 @@ impl DecisionRecordV4 {
         self
     }
 
+    /// This record was caused by `initiator` (format 7).
+    #[must_use]
+    pub fn initiated_by(mut self, initiator: Initiator) -> Self {
+        self.initiator = initiator;
+        self
+    }
+
     /// A scheduled cycle's record: every outcome allowed, nothing discarded.
     pub fn scheduled(base: DecisionRecordV3) -> Self {
         Self::new(base, None, AllowedOutcomes::All, None)
@@ -955,13 +998,14 @@ impl DecisionRecordV4 {
     pub fn validate(&self) -> Result<(), RecordError> {
         if !matches!(
             self.base.base.versions.record_format,
-            RECORD_FORMAT_V4 | RECORD_FORMAT_V5 | RECORD_FORMAT_V6
+            RECORD_FORMAT_V4 | RECORD_FORMAT_V5 | RECORD_FORMAT_V6 | RECORD_FORMAT_V7
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 4, 5 or 6",
+                "must be 4, 5, 6 or 7",
             ));
         }
+        self.validate_format_7()?;
         self.validate_approval()?;
         self.base.base.validate()?;
         self.base.validate_policy_fields()?;
@@ -992,6 +1036,37 @@ impl DecisionRecordV4 {
                     "is written only in a format 6 or later record",
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// What exists from format 7 only: the `initiator`, the three new triggers, the `kill`
+    /// abandon reason and the `kill_switch` approval reason.
+    fn validate_format_7(&self) -> Result<(), RecordError> {
+        if self.base.base.versions.record_format >= RECORD_FORMAT_V7 {
+            return Ok(());
+        }
+        let newer = |field: &'static str| {
+            Err(RecordError::new(
+                field,
+                "is written only in a format 7 or later record",
+            ))
+        };
+        if self.initiator != Initiator::Agents {
+            return newer(INITIATOR_FIELD);
+        }
+        if matches!(
+            self.base.base.trigger,
+            Trigger::Requested | Trigger::Operator | Trigger::KillSwitch
+        ) {
+            return newer("trigger");
+        }
+        if matches!(
+            self.base.base.outcome_reason.as_ref().map(|r| r.reason),
+            Some(Reason::Abandoned(AbandonReason::Kill))
+                | Some(Reason::Approval(ApprovalReason::KillSwitch))
+        ) {
+            return newer("outcome_reason");
         }
         Ok(())
     }
@@ -1031,6 +1106,12 @@ impl DecisionRecordV4 {
             "discard".into(),
             serde_json::to_value(&self.discard).map_err(fail)?,
         );
+        if self.base.base.versions.record_format >= RECORD_FORMAT_V7 {
+            object.insert(
+                INITIATOR_FIELD.into(),
+                serde_json::to_value(self.initiator).map_err(fail)?,
+            );
+        }
         if let Some(request) = self.approval_request_id {
             object.insert(
                 APPROVAL_REQUEST_ID_FIELD.into(),
@@ -1058,6 +1139,11 @@ impl DecisionRecordV4 {
             .remove(APPROVAL_REQUEST_ID_FIELD)
             .map(|v| serde_json::from_value::<RequestId>(v).map_err(fail))
             .transpose()?;
+        let initiator = object
+            .remove(INITIATOR_FIELD)
+            .map(|v| serde_json::from_value::<Initiator>(v).map_err(fail))
+            .transpose()?
+            .unwrap_or_default();
         let mut take = |name: &'static str| {
             object
                 .remove(name)
@@ -1076,6 +1162,7 @@ impl DecisionRecordV4 {
             allowed_outcomes,
             discard,
             approval_request_id,
+            initiator,
         };
         record.validate()?;
         Ok(record)
@@ -1190,10 +1277,11 @@ impl DecisionRecordV2 {
                 | RECORD_FORMAT_V4
                 | RECORD_FORMAT_V5
                 | RECORD_FORMAT_V6
+                | RECORD_FORMAT_V7
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 2, 3, 4, 5 or 6",
+                "must be 2, 3, 4, 5, 6 or 7",
             ));
         }
         self.validate_providers()?;

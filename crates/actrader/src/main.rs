@@ -15,7 +15,7 @@ use actrader::domain::state::InstanceState;
 use actrader::error::AppError;
 use actrader::exchange::{self, ConnectError};
 use actrader::gateway::claude_code;
-use actrader::ids::UuidV7Generator;
+use actrader::ids::{IdGenerator as _, UuidV7Generator};
 use actrader::instance::{self, Deps};
 use actrader::output;
 use actrader::paths::Paths;
@@ -74,6 +74,12 @@ fn run(cli: Cli) -> Result<(), AppError> {
             status(&paths, &store, &args.id, args.json)
         }
         Command::Stop(args) => stop(&store()?, &args.id),
+        Command::Kill(args) => {
+            let choice = args.choice()?;
+            let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+            let store = Store::new(paths.clone(), Arc::new(SystemClock));
+            kill(&paths, &store, &args, choice)
+        }
         Command::Resume(args) => {
             let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
             let store = Store::new(paths.clone(), Arc::new(SystemClock));
@@ -353,18 +359,21 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
         actrader::approval::fold::fold_trail(&paths.trail_file(&record.id), record.mode)
             .map(|fold| output::ThresholdLine::of(&fold.threshold, record.pair.quote()))
             .ok();
+    let kill = kill_view(paths, &record);
     print_stdout(&if json {
         let text = output::with_ai_json(&text, ai.as_ref());
-        match &threshold {
+        let text = match &threshold {
             Some(line) => output::with_threshold_json(&text, line),
             None => text,
-        }
+        };
+        output::with_kill_and_halts_json(&text, kill.as_ref(), &halts, true)
     } else {
         let text = output::with_ai_text(&text, ai.as_ref());
-        match &threshold {
+        let text = match &threshold {
             Some(line) => output::with_threshold_text(&text, line),
             None => text,
-        }
+        };
+        output::with_kill_text(&text, kill.as_ref())
     });
     Ok(())
 }
@@ -507,43 +516,289 @@ fn risk(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppErr
         risk_state: state.as_ref(),
         latest_evaluation: latest.as_ref(),
     };
+    let kill = kill_view(paths, &record);
+    let halts: Vec<output::HaltView> = state
+        .as_ref()
+        .map(|s| s.active_halts.iter().map(output::HaltView::of).collect())
+        .unwrap_or_default();
     print_stdout(&if json {
-        output::render_risk_json(&report)
+        output::with_kill_and_halts_json(
+            &output::render_risk_json(&report),
+            kill.as_ref(),
+            &halts,
+            false,
+        )
     } else {
-        output::render_risk_human(&report)
+        output::with_kill_risk_text(&output::render_risk_human(&report), kill.as_ref())
     });
     Ok(())
 }
 
-/// `resume`: validate the flags (exit 2), the Instance (3), that it is running with a drawdown
-/// halt (1), then write the request the running Instance applies at its next risk evaluation.
+/// The kill in force, folded from the Instance's trail; `None` when it is not killed (feature 010).
+fn kill_view(paths: &Paths, record: &actrader::store::Record) -> Option<output::KillView> {
+    if record.state != actrader::domain::state::InstanceState::Killed {
+        return None;
+    }
+    actrader::control::fold::fold_trail(&paths.trail_file(&record.id))
+        .ok()?
+        .kill
+        .as_ref()
+        .map(output::KillView::of)
+}
+
+/// `kill`: restate the effect, ask (or take `--yes`), write the request into the Instance's inbox
+/// and wait for its answer (contracts/cli.md). The choice is already validated (exit 2).
+fn kill(
+    paths: &Paths,
+    store: &Store,
+    args: &cli::KillArgs,
+    choice: actrader::control::request::KillChoice,
+) -> Result<(), AppError> {
+    use actrader::control::confirm;
+    use actrader::control::request::{ControlAction, KillChoice};
+    let id = cli::parse_id(&args.id)?;
+    let record = store.get(&id)?;
+    if record.state.is_terminal() {
+        return Err(output::control_not_running(&record));
+    }
+    let figures = confirm_figures(paths, store, &record);
+    let restated = confirm::kill_text(&figures, choice == KillChoice::Flatten);
+    send_control(
+        paths,
+        &record,
+        ControlAction::Kill { choice },
+        restated,
+        args.yes,
+        args.json,
+    )
+}
+
+/// The figures a command-line confirmation restates, read from the Instance's sidecars: the
+/// simulated position and orders, and the last published book. Nothing here asks an agent.
+fn confirm_figures(
+    paths: &Paths,
+    store: &Store,
+    record: &actrader::store::Record,
+) -> actrader::control::confirm::ConfirmFigures {
+    use actrader::control::confirm::{ConfirmFigures, LimitFigures, OpenOrderFigure, OrderRole};
+    use actrader::execution::OrderPurpose;
+    use rust_decimal::Decimal;
+    let market = store.market(record);
+    let bid = market
+        .as_ref()
+        .and_then(|view| view.book.as_ref())
+        .map(|book| book.bid);
+    let paper = output::PaperView::read(&paths.records_dir(&record.id), bid, record.state);
+    let held = paper.as_ref().and_then(|p| p.position.as_ref());
+    let open_orders = paper
+        .iter()
+        .flat_map(|p| p.open_orders.iter())
+        .filter(|o| o.status.is_live())
+        .filter_map(|o| {
+            let role = match o.purpose {
+                OrderPurpose::Entry => OrderRole::Entry,
+                OrderPurpose::ProtectiveStop => OrderRole::Stop,
+                OrderPurpose::ProfitTarget => OrderRole::Target,
+                _ => return None,
+            };
+            Some(OpenOrderFigure {
+                id: o.order_id,
+                role,
+                quantity: o.quantity,
+                filled: o.filled_quantity,
+                price: o.limit_price.or(o.stop_price),
+            })
+        })
+        .collect();
+    ConfirmFigures {
+        position_qty: held.map_or(Decimal::ZERO, |p| p.quantity),
+        base_asset: record.pair.base().to_owned(),
+        quote_asset: record.pair.quote().to_owned(),
+        avg_entry: held.map(|p| p.average_entry),
+        stop: held.map(|p| p.stop_price),
+        target: held.and_then(|p| p.target_price),
+        best_bid: bid,
+        taker_fee_rate: market
+            .as_ref()
+            .map_or(Decimal::ZERO, |view| view.rules.fees.taker),
+        open_orders,
+        pending_approval: None,
+        limits: LimitFigures {
+            per_trade_risk: Decimal::ZERO,
+            daily_loss: Decimal::ZERO,
+            drawdown: Decimal::ZERO,
+            entries_per_day: 0,
+        },
+        autonomy_threshold: None,
+        daily_loss_measured: Decimal::ZERO,
+        drawdown_measured: Decimal::ZERO,
+        peak: Decimal::ZERO,
+        equity: Decimal::ZERO,
+        page_stale: !market.as_ref().is_some_and(|view| view.current),
+    }
+}
+
+/// How long the command waits for the Instance's answer: 10 s unless a test shortens it.
+fn control_wait() -> std::time::Duration {
+    std::env::var("ACTRADER_CONTROL_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis,
+        )
+}
+
+/// Whether a typed reply is the word `yes` (any case, surrounding space ignored).
+fn is_yes(reply: &str) -> bool {
+    reply.trim().eq_ignore_ascii_case("yes")
+}
+
+/// Ask on a terminal: restate the effect, then read one line. Without a terminal and without
+/// `--yes` nothing is asked and nothing is changed.
+fn confirm_on_terminal(restated: &str, yes: bool) -> Result<(), AppError> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(AppError::runtime(
+            "confirmation required",
+            "nothing was changed",
+            "re-run with --yes or from a terminal",
+        ));
+    }
+    print_stdout(&format!("{restated}\nType yes to confirm: "));
+    let mut reply = String::new();
+    let _ = std::io::stdin().read_line(&mut reply);
+    if is_yes(&reply) {
+        Ok(())
+    } else {
+        Err(AppError::runtime(
+            "not confirmed",
+            "nothing was changed",
+            "run the command again and type yes to confirm",
+        ))
+    }
+}
+
+/// Write one control request into the Instance's inbox and wait for its answer: `done` and
+/// `no_change` exit 0, `refused` exits 1 with what / did / next, no answer in time exits 3.
+fn send_control(
+    paths: &Paths,
+    record: &actrader::store::Record,
+    action: actrader::control::request::ControlAction,
+    restated: String,
+    yes: bool,
+    json: bool,
+) -> Result<(), AppError> {
+    use actrader::control::inbox;
+    use actrader::control::request::{CONTROL_REQUEST_FORMAT, ControlRequest, Origin, Outcome};
+    confirm_on_terminal(&restated, yes)?;
+    let request_id = *UuidV7Generator.next_id().as_uuid();
+    let request = ControlRequest {
+        format: CONTROL_REQUEST_FORMAT,
+        request_id,
+        origin: Origin::CommandLine,
+        requested_at: SystemClock.now(),
+        action,
+        confirmation_text: restated.clone(),
+        confirmed: true,
+    };
+    let io_error = |what: &str, e: std::io::Error| {
+        AppError::runtime(
+            format!(
+                "cannot {what} the control inbox of Instance {}: {e}",
+                record.id
+            ),
+            "nothing was changed",
+            "check that you own the state directory",
+        )
+    };
+    let dir = paths.control_dir(&record.id);
+    inbox::write_request(&dir, &request).map_err(|e| io_error("write to", e))?;
+    let deadline = std::time::Instant::now() + control_wait();
+    let answer = loop {
+        match inbox::read_answer(&dir, request_id) {
+            Ok(Some(answer)) => break answer,
+            Ok(None) => {}
+            Err(e) => return Err(io_error("read from", e)),
+        }
+        if std::time::Instant::now() >= deadline {
+            if json {
+                print_stdout(&output::control_pending_json(request_id, record.state));
+            }
+            return Err(output::control_no_answer(&record.id));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let _ = inbox::remove_answer(&dir, request_id);
+    let paper = output::PaperView::read(&paths.records_dir(&record.id), None, answer.status.state);
+    let position = output::ControlPosition::of(paper.as_ref().and_then(|p| p.position.as_ref()));
+    print_stdout(&if json {
+        output::control_answer_json(&answer, &position)
+    } else if answer.outcome == Outcome::Refused {
+        String::new()
+    } else {
+        output::control_answer_text(&answer, &restated, &position)
+    });
+    match (answer.outcome, &answer.reason) {
+        (Outcome::Refused, Some(reason)) => Err(output::control_refusal(reason)),
+        _ => Ok(()),
+    }
+}
+
+/// `resume`: validate the flags (exit 2), the Instance (3), then either resume a Killed Instance
+/// through its inbox, or, for a drawdown halt, write the request the running Instance applies.
 fn resume(paths: &Paths, store: &Store, args: &cli::ResumeArgs) -> Result<(), AppError> {
     use actrader::policy::risk_state::{HaltRule, PeakChoice};
     let usage = |problem: &str, fix: &str| AppError::invalid(problem, "nothing was changed", fix);
     if !args.acknowledge {
         return Err(usage(
-            "--acknowledge is required to resume after a drawdown halt",
-            "add --acknowledge to confirm you have read the halt",
+            "--acknowledge is required to resume after a drawdown halt or a kill",
+            "add --acknowledge to confirm you have read the halt or the kill",
         ));
     }
-    let peak = match (args.reset_peak, args.keep_peak) {
-        (true, true) => {
+    if args.reset_peak && args.keep_peak {
+        return Err(usage(
+            "--reset-peak and --keep-peak cannot be used together",
+            "choose one of --reset-peak or --keep-peak",
+        ));
+    }
+    let id = cli::parse_id(&args.id)?;
+    let known = store.get(&id);
+    let killed = known
+        .as_ref()
+        .is_ok_and(|r| r.state == InstanceState::Killed);
+    if killed {
+        let record = known?;
+        if args.reset_peak || args.keep_peak {
             return Err(usage(
-                "--reset-peak and --keep-peak cannot be used together",
-                "choose one of --reset-peak or --keep-peak",
+                "the Instance is Killed: resume from Killed first, then resume the drawdown halt with a peak choice",
+                "run `actrader resume <id> --acknowledge` without a peak flag",
             ));
         }
+        let restated =
+            actrader::control::confirm::resume_killed_text(&confirm_figures(paths, store, &record));
+        return send_control(
+            paths,
+            &record,
+            actrader::control::request::ControlAction::ResumeKilled { acknowledged: true },
+            restated,
+            args.yes,
+            args.json,
+        );
+    }
+    let peak = match (args.reset_peak, args.keep_peak) {
         (false, false) => {
             return Err(usage(
                 "one of --reset-peak or --keep-peak is required",
                 "add --reset-peak or --keep-peak",
             ));
         }
-        (true, false) => PeakChoice::Reset,
+        (true, _) => PeakChoice::Reset,
         (false, true) => PeakChoice::Keep,
     };
-    let id = cli::parse_id(&args.id)?;
-    let record = store.get(&id)?;
+    let record = known?;
     let not_running = || {
         AppError::runtime(
             format!("Instance {id} is not running"),
@@ -667,4 +922,19 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
     let record = started.stop(cause).await?;
     print_stdout(&stop_line_of(&record));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_yes;
+
+    #[test]
+    fn only_the_word_yes_confirms() {
+        for reply in ["yes", "YES\n", "  Yes  \n"] {
+            assert!(is_yes(reply), "{reply:?}");
+        }
+        for reply in ["", "y", "no", "yes please", "yess", "\n"] {
+            assert!(!is_yes(reply), "{reply:?}");
+        }
+    }
 }

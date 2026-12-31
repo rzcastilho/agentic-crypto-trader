@@ -294,6 +294,59 @@
     });
   }
 
+  // The halt and kill banner (feature 010): why the Instance is Halted or Killed, what it measures
+  // now and what resumes it. Text nodes only; hidden in every other state.
+  function renderBanner(state) {
+    var section = document.getElementById('banner');
+    if (!section) { return; }
+    section.replaceChildren();
+    var b = state.banner;
+    section.hidden = !b;
+    if (!b) { return; }
+    b.halts.forEach(function (h) {
+      var div = el('div', null, 'banner-halt');
+      div.setAttribute('data-rule', RULE_NAME.test(h.rule_id) ? h.rule_id : 'unknown');
+      div.appendChild(el('strong', h.rule_name + '.'));
+      div.appendChild(document.createTextNode(
+        ' Measured ' + h.measured + ' % against a limit of ' + h.limit + ' %, tripped ' +
+        h.tripped_at + '. ' + h.resume_condition.text));
+      section.appendChild(div);
+    });
+    if (b.killed) {
+      var k = el('div', null, 'banner-killed');
+      k.appendChild(el('strong', 'Killed'));
+      k.appendChild(document.createTextNode(
+        ' (' + b.killed.choice + ') ' + b.killed.at + ', from ' + b.killed.origin +
+        '. Flatten: ' + b.killed.flatten + '.'));
+      section.appendChild(k);
+    }
+  }
+
+  // The Operator Action history, newest first; text nodes only.
+  function applyOperatorActions(state) {
+    var list = document.getElementById('operator-actions-list');
+    if (!list) { return; }
+    list.replaceChildren();
+    state.operator_actions.forEach(function (a) {
+      var text = a.at + ' — ' + a.action_type + ' from ' + a.origin + ': ' + a.outcome +
+        ' (' + a.state_before + ' → ' + a.state_after + ')' + (a.reason ? ' — ' + a.reason : '');
+      var item = el('li');
+      if (a.mark) { item.appendChild(el('strong', a.mark, 'action-mark')); item.appendChild(document.createTextNode(' ')); }
+      item.appendChild(document.createTextNode(text));
+      list.appendChild(item);
+    });
+  }
+
+  // The drawdown resume dialog's section follows the banner; the button waits for a peak choice.
+  function applyResumeDrawdown(state) {
+    var section = document.getElementById('resume-drawdown');
+    if (!section) { return; }
+    var needed = !!state.banner && state.banner.halts.some(function (h) { return h.rule_id === 'instance-drawdown'; });
+    section.hidden = !needed;
+    var button = document.getElementById('resume-drawdown-button');
+    if (button) { button.disabled = !needed || !peakChoice(); }
+  }
+
   // The AI availability banner, filled and emptied as the state changes; text nodes only.
   function applyAi(state) {
     var section = document.getElementById('ai-unavailable');
@@ -388,6 +441,8 @@
   function apply(state) {
     document.documentElement.setAttribute('data-version', String(state.version));
     applyHalts(state);
+    renderBanner(state);
+    applyOperatorActions(state);
     applyAi(state);
     if (document.getElementById('decision-record')) {
       applyRecord(state);
@@ -403,6 +458,10 @@
     applyFirstCycle(state);
     applyApproval(state);
     applyThreshold(state);
+    applyKilled(state);
+    applyManualControls(state);
+    applyResumeKilled(state);
+    applyResumeDrawdown(state);
   }
 
   // The banner says since when the shown state is stale; the figures say they are the last known
@@ -423,6 +482,7 @@
     }
     var buttons = document.querySelectorAll('button');
     for (var i = 0; i < buttons.length; i++) { buttons[i].disabled = disconnected; }
+    if (manualState) { applyManualControls(manualState); }
   }
 
   function formatLeft(ms) {
@@ -665,6 +725,32 @@
     });
   }
 
+  // Shows the kill in force, and how far a flatten got, from the pushed view state.
+  function applyKilled(state) {
+    var node = document.getElementById('kill-state');
+    if (!node) { return; }
+    var k = state.killed;
+    if (!k) { node.textContent = 'Not killed.'; return; }
+    var text = 'Killed (' + k.choice + ') ' + k.at + ', from ' + k.origin + '. Flatten: ' + k.flatten + '.';
+    if (k.residual) { text += ' Residual left: ' + k.residual + '.'; }
+    if (k.unconfirmed) { text += ' The position is not confirmed sold yet.'; }
+    node.textContent = text;
+  }
+
+  // The resume button works only on a kill whose flatten is confirmed (or that kept positions);
+  // otherwise it says why it does not.
+  function applyResumeKilled(state) {
+    var button = document.getElementById('resume-button');
+    var reason = document.getElementById('resume-reason');
+    if (!button || !reason) { return; }
+    var k = state.killed;
+    var why = '';
+    if (!k) { why = 'The Instance is not killed, so there is nothing to resume.'; }
+    else if (k.unconfirmed) { why = 'Flatten still in progress: the position is not yet sold.'; }
+    button.disabled = why !== '';
+    reason.textContent = why;
+  }
+
   function postThreshold(value, token) {
     var meta = document.querySelector('meta[name="actrader-session"]');
     var result = document.getElementById('threshold-result');
@@ -769,6 +855,330 @@
       var result = document.getElementById('threshold-result');
       if (result) { result.textContent = 'Nothing was changed.'; }
     });
+  }
+  // The kill switch (feature 010). The confirmation text comes from the server and goes in through
+  // textContent; Dismiss sends nothing. A kill works on a stale or disconnected page: the page
+  // says so in the dialog instead of blocking it.
+  var pendingKill = null;
+
+  function killChoice() {
+    var picked = document.querySelector('input[name="kill-choice"]:checked');
+    return picked ? picked.value : 'keep_positions';
+  }
+
+  function killResult(text) {
+    var result = document.getElementById('kill-result');
+    if (result) { result.textContent = text; }
+  }
+
+  function postControl(route, payload) {
+    var meta = document.querySelector('meta[name="actrader-session"]');
+    if (!meta) { return Promise.reject(new Error('no session')); }
+    return fetch('/api/control/' + route, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Actrader-Session': meta.getAttribute('content') },
+      body: JSON.stringify(payload)
+    }).then(function (response) {
+      return response.json().then(function (body) { return { status: response.status, body: body }; });
+    });
+  }
+
+  function previewKill() {
+    var choice = killChoice();
+    killResult('');
+    postControl('kill/preview', { choice: choice }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        killResult((b.what || 'The kill could not be prepared.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+        return;
+      }
+      pendingKill = { choice: choice, token: b.confirm_token };
+      document.getElementById('kill-confirm-text').textContent = b.text;
+      document.getElementById('kill-confirm-stale').hidden = !b.stale_warning;
+      document.getElementById('kill-confirm').hidden = false;
+    }).catch(function () {
+      killResult('The kill could not be sent. Nothing was changed.');
+    });
+  }
+
+  function confirmKill() {
+    if (!pendingKill) { return; }
+    var sent = pendingKill;
+    pendingKill = null;
+    document.getElementById('kill-confirm').hidden = true;
+    postControl('kill', { choice: sent.choice, confirm_token: sent.token }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        killResult((b.what || 'The kill was not carried out.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+      } else if (b.outcome === 'done') {
+        killResult('Killed. No entry will be placed and no cycle will run.');
+      } else if (b.outcome === 'no_change') {
+        killResult('The Instance was already killed; nothing changed.');
+      } else {
+        var r = b.reason || {};
+        killResult((r.what || 'The kill was refused.') + ' ' + (r.did || '') + ' ' + (r.next || ''));
+      }
+    }).catch(function () {
+      killResult('The kill could not be sent. Nothing was changed.');
+    });
+  }
+
+  function dismissKill() {
+    pendingKill = null;
+    document.getElementById('kill-confirm').hidden = true;
+    killResult('Nothing was changed.');
+  }
+
+  // The resume from Killed. The text comes from the server and goes in through textContent;
+  // Dismiss sends nothing.
+  var pendingResume = null;
+
+  function resumeResult(text) {
+    var result = document.getElementById('resume-result');
+    if (result) { result.textContent = text; }
+  }
+
+  function previewResume() {
+    resumeResult('');
+    postControl('resume/preview', { kind: 'killed' }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        resumeResult((b.what || 'The resume could not be prepared.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+        return;
+      }
+      pendingResume = { token: b.confirm_token };
+      document.getElementById('resume-confirm-text').textContent = b.text;
+      document.getElementById('resume-confirm-stale').hidden = !b.stale_warning;
+      document.getElementById('resume-confirm').hidden = false;
+    }).catch(function () {
+      resumeResult('The resume could not be sent. Nothing was changed.');
+    });
+  }
+
+  function confirmResume() {
+    if (!pendingResume) { return; }
+    var sent = pendingResume;
+    pendingResume = null;
+    document.getElementById('resume-confirm').hidden = true;
+    postControl('resume', { kind: 'killed', confirm_token: sent.token }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        resumeResult((b.what || 'The resume was not carried out.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+      } else if (b.outcome === 'done') {
+        resumeResult('Resumed. Nothing was placed; cycles restart at the next candle close.');
+      } else {
+        var r = b.reason || {};
+        resumeResult((r.what || 'The resume was refused.') + ' ' + (r.did || '') + ' ' + (r.next || ''));
+      }
+    }).catch(function () {
+      resumeResult('The resume could not be sent. Nothing was changed.');
+    });
+  }
+
+  function dismissResume() {
+    pendingResume = null;
+    document.getElementById('resume-confirm').hidden = true;
+    resumeResult('Nothing was changed.');
+  }
+
+  // The resume after a drawdown halt. No peak option is preselected; the Operator picks one, the
+  // server writes the confirmation text, and Dismiss sends nothing.
+  var pendingDrawdown = null;
+
+  function peakChoice() {
+    var picked = document.querySelector('input[name="resume-peak"]:checked');
+    return picked ? picked.value : null;
+  }
+
+  function drawdownResult(text) {
+    var result = document.getElementById('resume-drawdown-result');
+    if (result) { result.textContent = text; }
+  }
+
+  function previewDrawdown() {
+    var peak = peakChoice();
+    if (!peak) { drawdownResult('Choose what happens to the peak first.'); return; }
+    drawdownResult('');
+    postControl('resume/preview', { kind: 'drawdown', peak: peak }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        drawdownResult((b.what || 'The resume could not be prepared.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+        return;
+      }
+      pendingDrawdown = { peak: peak, token: b.confirm_token };
+      document.getElementById('resume-drawdown-text').textContent = b.text;
+      document.getElementById('resume-drawdown-confirm').hidden = false;
+    }).catch(function () {
+      drawdownResult('The resume could not be sent. Nothing was changed.');
+    });
+  }
+
+  function confirmDrawdown() {
+    if (!pendingDrawdown) { return; }
+    var sent = pendingDrawdown;
+    pendingDrawdown = null;
+    document.getElementById('resume-drawdown-confirm').hidden = true;
+    postControl('resume', { kind: 'drawdown', peak: sent.peak, confirm_token: sent.token }).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        drawdownResult((b.what || 'The resume was not carried out.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+      } else if (b.outcome === 'done') {
+        drawdownResult('Resumed after the drawdown halt.');
+      } else {
+        var r = b.reason || {};
+        drawdownResult((r.what || 'The resume was refused.') + ' ' + (r.did || '') + ' ' + (r.next || ''));
+      }
+    }).catch(function () {
+      drawdownResult('The resume could not be sent. Nothing was changed.');
+    });
+  }
+
+  function dismissDrawdown() {
+    pendingDrawdown = null;
+    document.getElementById('resume-drawdown-confirm').hidden = true;
+    drawdownResult('Nothing was changed.');
+  }
+
+  var drawdownButton = document.getElementById('resume-drawdown-button');
+  if (drawdownButton) {
+    drawdownButton.addEventListener('click', previewDrawdown);
+    document.getElementById('resume-drawdown-yes').addEventListener('click', confirmDrawdown);
+    document.getElementById('resume-drawdown-no').addEventListener('click', dismissDrawdown);
+    Array.prototype.forEach.call(document.querySelectorAll('input[name="resume-peak"]'), function (r) {
+      r.addEventListener('change', function () { drawdownButton.disabled = !peakChoice(); });
+    });
+  }
+
+  var resumeButton = document.getElementById('resume-button');
+  if (resumeButton) {
+    resumeButton.addEventListener('click', previewResume);
+    document.getElementById('resume-confirm-yes').addEventListener('click', confirmResume);
+    document.getElementById('resume-confirm-no').addEventListener('click', dismissResume);
+  }
+  var killButton = document.getElementById('kill-button');
+  if (killButton) {
+    killButton.addEventListener('click', previewKill);
+    document.getElementById('kill-confirm-yes').addEventListener('click', confirmKill);
+    document.getElementById('kill-confirm-no').addEventListener('click', dismissKill);
+  }
+
+  // The manual position controls (feature 010, user story 4): close at market, cancel the resting
+  // entry, tighten the stop, request a cycle. Each is off when the desk would refuse it (the view
+  // state says why), and all four are off while the page is stale or disconnected. The
+  // confirmation text comes from the server and goes in through textContent.
+  var manualState = null;
+  var pendingManual = null;
+  var MANUAL = {
+    close: { key: 'close', route: 'close' },
+    cancel: { key: 'cancel_entry', route: 'cancel-entry' },
+    tighten: { key: 'tighten_stop', route: 'tighten-stop' },
+    cycle: { key: 'request_cycle', route: 'request-cycle' }
+  };
+
+  function manualLocked(state) {
+    var banner = document.getElementById('disconnected');
+    return (banner && !banner.hidden) || (state && state.connection && state.connection.stale);
+  }
+
+  function applyManualControls(state) {
+    manualState = state;
+    var c = state.controls;
+    if (!c) { return; }
+    var locked = manualLocked(state);
+    Object.keys(MANUAL).forEach(function (id) {
+      var button = document.getElementById('manual-' + id);
+      var reason = document.getElementById('manual-' + id + '-reason');
+      if (!button) { return; }
+      var control = c[MANUAL[id].key];
+      var why = control.enabled ? '' : control.reason;
+      if (control.enabled && locked) { why = 'The page is stale or disconnected.'; }
+      button.disabled = why !== '';
+      if (reason) { reason.textContent = why; }
+    });
+    var input = document.getElementById('manual-tighten-input');
+    if (input) {
+      input.disabled = !c.tighten_stop.enabled || !!locked;
+      if (c.current_stop) { input.placeholder = c.current_stop; }
+    }
+  }
+
+  function manualResult(text) {
+    var result = document.getElementById('manual-result');
+    if (result) { result.textContent = text; }
+  }
+
+  function manualParams(id) {
+    if (id === 'cancel') {
+      var order = manualState && manualState.controls && manualState.controls.entry_order_id;
+      return order ? { order_id: order } : null;
+    }
+    if (id === 'tighten') {
+      var input = document.getElementById('manual-tighten-input');
+      var value = input ? input.value.trim() : '';
+      return value === '' ? null : { new_stop: value };
+    }
+    return {};
+  }
+
+  function previewManual(id) {
+    manualResult('');
+    var params = manualParams(id);
+    if (!params) {
+      manualResult(id === 'tighten' ? 'Enter the new stop price first.' : 'There is no entry order to cancel.');
+      return;
+    }
+    postControl(MANUAL[id].route + '/preview', params).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        manualResult((b.what || 'The control could not be prepared.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+        return;
+      }
+      pendingManual = { id: id, params: params, token: b.confirm_token };
+      document.getElementById('manual-confirm-text').textContent = b.text;
+      document.getElementById('manual-confirm').hidden = false;
+    }).catch(function () {
+      manualResult('The control could not be sent. Nothing was changed.');
+    });
+  }
+
+  function confirmManual() {
+    if (!pendingManual) { return; }
+    var sent = pendingManual;
+    pendingManual = null;
+    document.getElementById('manual-confirm').hidden = true;
+    var payload = { confirm_token: sent.token };
+    Object.keys(sent.params).forEach(function (k) { payload[k] = sent.params[k]; });
+    postControl(MANUAL[sent.id].route, payload).then(function (outcome) {
+      var b = outcome.body || {};
+      if (outcome.status !== 200) {
+        manualResult((b.what || 'The control was not carried out.') + ' ' + (b.did || '') + ' ' + (b.next || ''));
+      } else if (b.outcome === 'done') {
+        manualResult('Done.');
+      } else if (b.outcome === 'no_change') {
+        manualResult('Nothing needed changing.');
+      } else {
+        var r = b.reason || {};
+        manualResult((r.what || 'The control was refused.') + ' ' + (r.did || '') + ' ' + (r.next || ''));
+      }
+    }).catch(function () {
+      manualResult('The control could not be sent. Nothing was changed.');
+    });
+  }
+
+  function dismissManual() {
+    pendingManual = null;
+    document.getElementById('manual-confirm').hidden = true;
+    manualResult('Nothing was changed.');
+  }
+
+  Object.keys(MANUAL).forEach(function (id) {
+    var button = document.getElementById('manual-' + id);
+    if (button) { button.addEventListener('click', function () { previewManual(id); }); }
+  });
+  var manualYes = document.getElementById('manual-confirm-yes');
+  if (manualYes) {
+    manualYes.addEventListener('click', confirmManual);
+    document.getElementById('manual-confirm-no').addEventListener('click', dismissManual);
   }
   connect();
 })();

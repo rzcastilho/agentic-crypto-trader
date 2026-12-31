@@ -188,12 +188,12 @@ fn an_envelope_that_disagrees_with_its_body_is_unreadable() {
 fn format_7_is_an_unsupported_version() {
     let rig = Rig::new();
     rig.writer().append_decision_v4(&rig.v5(0)).unwrap();
-    modify_line(&rig.trail, 0, |l| l.replacen("\"v\":5", "\"v\":7", 1));
+    modify_line(&rig.trail, 0, |l| l.replacen("\"v\":5", "\"v\":8", 1));
     let report = verify(&rig.instance, &rig.trail, &rig.checkpoint, None);
     assert_eq!(report.result, VerifyResult::Fail, "{report:#?}");
     let failure = report.failure.unwrap();
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
-    assert_eq!(failure.format_version, Some(7));
+    assert_eq!(failure.format_version, Some(8));
 }
 
 #[test]

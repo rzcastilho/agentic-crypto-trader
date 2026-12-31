@@ -21,7 +21,8 @@ use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
 use super::record::{
     APPROVAL_ENVELOPE_VERSION, ApprovalEntry, Correction, DecisionRecord, DecisionRecordV2,
     DecisionRecordV3, DecisionRecordV4, EXECUTION_ENVELOPE_VERSION, ExecutionEntry,
-    RECORD_FORMAT_V2, RECORD_FORMAT_V3, RECORD_FORMAT_V6, RecordError, RiskEventEntry,
+    OPERATOR_ACTION_ENVELOPE_VERSION, OperatorActionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3,
+    RECORD_FORMAT_V6, RECORD_FORMAT_V7, RecordError, RiskEventEntry,
 };
 use super::verify::record_id_at;
 use crate::clock::Clock;
@@ -432,10 +433,13 @@ impl TrailWriter {
         &mut self,
         record: &DecisionRecordV4,
     ) -> Result<(Appended, AppendReceipt), TrailError> {
-        if record.base.base.versions.record_format != RECORD_FORMAT_V6 {
+        if !matches!(
+            record.base.base.versions.record_format,
+            RECORD_FORMAT_V6 | RECORD_FORMAT_V7
+        ) {
             return Err(TrailError::Rejected(RecordError {
                 field: "versions.record_format",
-                message: "must be 6".into(),
+                message: "must be 6 or 7".into(),
             }));
         }
         self.append_decision_v4(record)
@@ -450,6 +454,23 @@ impl TrailWriter {
     ) -> Result<(Appended, AppendReceipt), TrailError> {
         let json = entry.to_json().map_err(TrailError::Rejected)?;
         let appended = self.append_entry(APPROVAL_ENVELOPE_VERSION, EntryKind::Approval, json)?;
+        let receipt = AppendReceipt::from_append(appended.seq);
+        Ok((appended, receipt))
+    }
+
+    /// Append one `operator_action` entry (`v = 1`). Durable (and checkpointed) on return; the
+    /// Operator's control acts only after this succeeds (record-before-act, FR-010). On error
+    /// nothing more is accepted.
+    pub fn append_operator_action(
+        &mut self,
+        entry: &OperatorActionEntry,
+    ) -> Result<(Appended, AppendReceipt), TrailError> {
+        let json = entry.to_json().map_err(TrailError::Rejected)?;
+        let appended = self.append_entry(
+            OPERATOR_ACTION_ENVELOPE_VERSION,
+            EntryKind::OperatorAction,
+            json,
+        )?;
         let receipt = AppendReceipt::from_append(appended.seq);
         Ok((appended, receipt))
     }
@@ -664,7 +685,8 @@ fn read_head(file: &File, path: &Path) -> Result<ChainHead, TrailError> {
         EntryKind::Correction
         | EntryKind::RiskEvent
         | EntryKind::Execution
-        | EntryKind::Approval => None,
+        | EntryKind::Approval
+        | EntryKind::OperatorAction => None,
     };
     Ok(ChainHead {
         count: envelope.seq,

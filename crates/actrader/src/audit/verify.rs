@@ -153,6 +153,9 @@ pub struct VerificationReport {
     /// schema is unchanged.
     #[serde(skip)]
     pub approval_entries: u64,
+    /// How many were `operator_action` entries (feature 010). Not part of the JSON report.
+    #[serde(skip)]
+    pub operator_action_entries: u64,
     pub first_entry_at: Option<String>,
     pub last_entry_at: Option<String>,
     pub notes: Vec<Note>,
@@ -283,6 +286,7 @@ pub fn verify(
         },
         entries_checked: tally.entries,
         approval_entries: tally.approvals,
+        operator_action_entries: tally.operator_actions,
         first_entry_at: tally.first_at,
         last_entry_at: tally.last_at,
         notes: tally.notes,
@@ -294,6 +298,7 @@ pub fn verify(
 struct Tally {
     entries: u64,
     approvals: u64,
+    operator_actions: u64,
     first_at: Option<String>,
     last_at: Option<String>,
     notes: Vec<Note>,
@@ -396,7 +401,10 @@ fn run(
         // A `risk_event`, `execution` or `approval` entry is always `v = 1` and may follow a newer decision.
         let versionless = matches!(
             envelope.kind,
-            EntryKind::RiskEvent | EntryKind::Execution | EntryKind::Approval
+            EntryKind::RiskEvent
+                | EntryKind::Execution
+                | EntryKind::Approval
+                | EntryKind::OperatorAction
         );
         if !versionless && envelope.v < newest_version {
             return Err(Box::new(Failure::at(
@@ -470,6 +478,9 @@ fn run(
         tally.entries = position;
         if envelope.kind == EntryKind::Approval {
             tally.approvals += 1;
+        }
+        if envelope.kind == EntryKind::OperatorAction {
+            tally.operator_actions += 1;
         }
         tally
             .first_at

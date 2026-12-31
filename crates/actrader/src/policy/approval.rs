@@ -77,6 +77,11 @@ pub struct Approval {
 impl Approval {
     /// The approval for an approved evaluation whose record is durably stored; `None` for a
     /// rejected one.
+    ///
+    /// Operator and kill-switch evaluations (phases `operator_action` and `kill_switch`) are
+    /// bound the same way, under the control cycle id: one approval per order command, so every
+    /// retried sale and every re-protection is evaluated afresh and gets its own (feature 010,
+    /// research R3/R4).
     pub fn issue(eval: &PolicyEvaluation, _appended: &AppendReceipt) -> Option<Self> {
         (eval.verdict == Verdict::Approved).then(|| Self {
             cycle_id: eval.cycle_id,

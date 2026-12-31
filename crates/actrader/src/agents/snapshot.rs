@@ -381,6 +381,7 @@ mod tests {
                 unrealized: dec("-0.12"),
             }),
             pending_entry: false,
+            entry_orders: Vec::new(),
             cash_free: dec("939.88"),
         });
         assert!(snapshot.position_open());
@@ -391,6 +392,7 @@ mod tests {
         snapshot.show_position(&PositionSnapshot {
             position: None,
             pending_entry: false,
+            entry_orders: Vec::new(),
             cash_free: dec("1000"),
         });
         assert!(!snapshot.position_open());

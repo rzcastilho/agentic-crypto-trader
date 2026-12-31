@@ -480,6 +480,8 @@ pub struct HaltView {
     pub since: String,
     pub resume: crate::policy::risk_state::ResumeCondition,
     pub resume_text: String,
+    /// `daily_reset` or `needs_resume_peak_choice` (feature 010).
+    pub resume_condition: &'static str,
 }
 
 impl HaltView {
@@ -491,6 +493,10 @@ impl HaltView {
             since: crate::clock::format_rfc3339(halt.since),
             resume: halt.resume,
             resume_text: halt.resume.text().to_owned(),
+            resume_condition: match halt.resume {
+                crate::policy::risk_state::ResumeCondition::DailyReset => "daily_reset",
+                crate::policy::risk_state::ResumeCondition::Operator => "needs_resume_peak_choice",
+            },
         }
     }
 }
@@ -658,6 +664,113 @@ pub fn with_threshold_json(status: &str, threshold: &ThresholdLine) -> String {
         serde_json::from_str(status).expect("status is a JSON document");
     value["autonomy_threshold"] = threshold.json();
     document(&value)
+}
+
+/// What a kill in force did, as `status` and `risk` show it (feature 010, contracts/cli.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KillView {
+    /// `keep_positions` or `flatten`.
+    pub choice: &'static str,
+    pub at: String,
+    /// `command line` or `dashboard, session <id>`.
+    pub origin: String,
+    /// `none: the positions were kept`, `confirmed`, or `unconfirmed: …`.
+    pub flatten: String,
+    pub residual: Option<String>,
+}
+
+impl KillView {
+    pub fn of(kill: &crate::control::fold::KillProgress) -> Self {
+        use crate::control::fold::FlattenState;
+        use crate::control::request::{KillChoice, Origin};
+        let (flatten, residual) = match &kill.flatten {
+            None => ("none: the positions were kept".to_owned(), None),
+            Some(FlattenState::Confirmed { residual }) => (
+                "confirmed".to_owned(),
+                residual.map(|r| r.normalize().to_string()),
+            ),
+            Some(other) => (format!("unconfirmed: {other:?}"), None),
+        };
+        Self {
+            choice: match kill.choice {
+                KillChoice::KeepPositions => "keep_positions",
+                KillChoice::Flatten => "flatten",
+            },
+            at: crate::clock::format_rfc3339(kill.at),
+            origin: match &kill.origin {
+                Origin::Dashboard { session } => format!("dashboard, session {session}"),
+                Origin::CommandLine => "command line".to_owned(),
+            },
+            flatten,
+            residual,
+        }
+    }
+
+    /// `Killed — <choice> by <origin> at <time>; flatten <…>; residual <qty>`.
+    pub fn line(&self) -> String {
+        let mut line = format!(
+            "Killed — {} by {} at {}; flatten {}",
+            self.choice, self.origin, self.at, self.flatten
+        );
+        if let Some(residual) = &self.residual {
+            let _ = write!(line, "; residual {residual}");
+        }
+        line
+    }
+}
+
+/// `status` with the `Killed — …` line after the state, nothing without a kill.
+pub fn with_kill_text(status: &str, kill: Option<&KillView>) -> String {
+    let Some(kill) = kill else {
+        return status.to_owned();
+    };
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}\nStarted:   ", kill.line()),
+        1,
+    )
+}
+
+/// `risk` with the `Killed — …` line under the heading, nothing without a kill.
+pub fn with_kill_risk_text(risk: &str, kill: Option<&KillView>) -> String {
+    let Some(kill) = kill else {
+        return risk.to_owned();
+    };
+    match risk.split_once('\n') {
+        Some((head, rest)) => format!("{head}\n{}\n{rest}", kill.line()),
+        None => format!("{risk}\n{}\n", kill.line()),
+    }
+}
+
+/// `status --json` / `risk --json` with the additive top-level `kill` (`null` unless killed) and
+/// `halts` (rule, measured, limit and resume condition of each halt in force).
+pub fn with_kill_and_halts_json(
+    document_text: &str,
+    kill: Option<&KillView>,
+    halts: &[HaltView],
+    pretty: bool,
+) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(document_text).expect("the document is JSON");
+    value["kill"] = kill.map_or(serde_json::Value::Null, |k| {
+        serde_json::to_value(k).unwrap_or_default()
+    });
+    value["halts"] = halts
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "rule": h.rule.as_str(),
+                "measured": h.measured,
+                "limit": h.limit,
+                "resume_condition": h.resume_condition,
+            })
+        })
+        .collect();
+    if pretty {
+        document(&value)
+    } else {
+        format!("{value}\n")
+    }
 }
 
 /// `status --json` with the additive top-level `ai_availability`, `null` with nothing to report.
@@ -1233,6 +1346,9 @@ pub fn record_show_v4_text(
         (Trigger::Event, Some(bid)) => format!("event (reference bid {})", bid.normalize()),
         (Trigger::Event, None) => "event".to_owned(),
         (Trigger::Scheduled, _) => "scheduled".to_owned(),
+        (Trigger::Requested, _) => "requested by the Operator".to_owned(),
+        (Trigger::Operator, _) => "operator action".to_owned(),
+        (Trigger::KillSwitch, _) => "kill switch".to_owned(),
     };
     let _ = writeln!(out, "Trigger:    {trigger}");
     let allowed = match stored.allowed_outcomes {
@@ -2361,6 +2477,281 @@ pub fn trades_json(instance: &str, trades: &crate::audit::trades::Trades) -> Str
         "positions": positions,
         "discarded_actions": discarded,
     }))
+}
+
+// --- kill and resume from the command line (feature 010, contracts/cli.md) ---
+
+/// The position the Instance holds after a control, for the JSON document and the text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ControlPosition {
+    pub quantity: rust_decimal::Decimal,
+    pub average_entry: Option<rust_decimal::Decimal>,
+    pub stop: Option<rust_decimal::Decimal>,
+    pub target: Option<rust_decimal::Decimal>,
+}
+
+impl ControlPosition {
+    pub fn of(position: Option<&crate::execution::Position>) -> Self {
+        position.map_or_else(Self::default, |p| Self {
+            quantity: p.quantity,
+            average_entry: Some(p.average_entry),
+            stop: Some(p.stop_price),
+            target: p.target_price,
+        })
+    }
+}
+
+fn decimal_text(value: rust_decimal::Decimal) -> String {
+    value.normalize().to_string()
+}
+
+fn origin_text(origin: &crate::control::request::Origin) -> String {
+    match origin {
+        crate::control::request::Origin::Dashboard { session } => {
+            format!("dashboard, session {session}")
+        }
+        crate::control::request::Origin::CommandLine => "command line".to_owned(),
+    }
+}
+
+fn kill_choice_text(choice: crate::control::request::KillChoice) -> &'static str {
+    match choice {
+        crate::control::request::KillChoice::KeepPositions => "keep_positions",
+        crate::control::request::KillChoice::Flatten => "flatten",
+    }
+}
+
+fn outcome_text(outcome: crate::control::request::Outcome) -> &'static str {
+    use crate::control::request::Outcome;
+    match outcome {
+        Outcome::Done => "done",
+        Outcome::NoChange => "no_change",
+        Outcome::Refused => "refused",
+    }
+}
+
+fn control_status_json(
+    status: &crate::control::request::ControlStatus,
+    position: &ControlPosition,
+) -> serde_json::Value {
+    let kill = status.kill.as_ref().map(|k| {
+        serde_json::json!({
+            "choice": kill_choice_text(k.choice),
+            "at": format_rfc3339(k.at),
+            "origin": match &k.origin {
+                crate::control::request::Origin::Dashboard { .. } => "dashboard",
+                crate::control::request::Origin::CommandLine => "command_line",
+            },
+            "flatten": k.flatten,
+            "unconfirmed": serde_json::Value::Null,
+            "residual": k.residual.map(decimal_text),
+        })
+    });
+    serde_json::json!({
+        "state": status.state.to_string(),
+        "kill": kill,
+        "position": {
+            "quantity": decimal_text(status.position_qty.unwrap_or(position.quantity)),
+            "average_entry": position.average_entry.map(decimal_text),
+            "stop": position.stop.map(decimal_text),
+            "target": position.target.map(decimal_text),
+        },
+        "open_orders": status.open_orders.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "halts": status.halts.iter().map(|h| serde_json::json!({
+            "rule": h.rule,
+            "measured": h.measured,
+            "limit": h.limit,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `kill --json` / `resume --json` for an answered request: exactly one document.
+pub fn control_answer_json(
+    answer: &crate::control::request::ControlAnswer,
+    position: &ControlPosition,
+) -> String {
+    document(&serde_json::json!({
+        "request_id": answer.request_id.to_string(),
+        "outcome": outcome_text(answer.outcome),
+        "reason": answer.reason,
+        "status": control_status_json(&answer.status, position),
+    }))
+}
+
+/// `kill --json` / `resume --json` when no answer came in time: the request stays queued.
+pub fn control_pending_json(request_id: uuid::Uuid, state: InstanceState) -> String {
+    document(&serde_json::json!({
+        "request_id": request_id.to_string(),
+        "outcome": "pending",
+        "reason": serde_json::Value::Null,
+        "status": { "state": state.to_string() },
+    }))
+}
+
+/// The human text of an answered request. `restated` is the effect the Operator confirmed.
+pub fn control_answer_text(
+    answer: &crate::control::request::ControlAnswer,
+    restated: &str,
+    position: &ControlPosition,
+) -> String {
+    use crate::control::request::Outcome;
+    let status = &answer.status;
+    let mut out = String::new();
+    match (answer.outcome, &status.kill) {
+        (Outcome::NoChange, Some(kill)) => {
+            let _ = writeln!(
+                out,
+                "already Killed ({}, {}, {}); nothing was changed",
+                kill_choice_text(kill.choice),
+                format_rfc3339(kill.at),
+                origin_text(&kill.origin)
+            );
+        }
+        (Outcome::NoChange, None) => {
+            let _ = writeln!(out, "nothing was changed");
+        }
+        _ => {
+            let _ = writeln!(out, "{restated}");
+            let _ = writeln!(out, "done");
+        }
+    }
+    let _ = writeln!(out, "state: {}", status.state);
+    if let Some(kill) = &status.kill {
+        let _ = write!(
+            out,
+            "Killed — {} by {} at {}; flatten {}",
+            kill_choice_text(kill.choice),
+            origin_text(&kill.origin),
+            format_rfc3339(kill.at),
+            kill.flatten
+        );
+        if let Some(residual) = kill.residual {
+            let _ = write!(out, "; residual {}", decimal_text(residual));
+        }
+        out.push('\n');
+    }
+    let quantity = status.position_qty.unwrap_or(position.quantity);
+    if quantity.is_zero() {
+        let _ = writeln!(out, "position: none");
+    } else {
+        let price =
+            |v: Option<rust_decimal::Decimal>| v.map_or_else(|| "none".to_owned(), decimal_text);
+        let _ = writeln!(
+            out,
+            "position: {} (average entry {}, stop {}, target {})",
+            decimal_text(quantity),
+            price(position.average_entry),
+            price(position.stop),
+            price(position.target)
+        );
+    }
+    let _ = writeln!(out, "open orders: {}", status.open_orders.len());
+    for halt in &status.halts {
+        let _ = writeln!(
+            out,
+            "halt {}: measured {}, limit {}",
+            halt.rule,
+            halt.measured.as_deref().unwrap_or("-"),
+            halt.limit.as_deref().unwrap_or("-")
+        );
+    }
+    out
+}
+
+/// A refused control: what happened, what the system did, what to do (exit 1).
+pub fn control_refusal(reason: &crate::control::request::RefusalReason) -> AppError {
+    AppError::runtime(reason.what.clone(), reason.did.clone(), reason.next.clone())
+}
+
+/// The control targets an Instance that has ended (exit 1).
+pub fn control_not_running(record: &Record) -> AppError {
+    AppError::runtime(
+        format!(
+            "{} is not running ({}: {})",
+            record.id, record.state, record.state_reason
+        ),
+        "nothing was cancelled or sold",
+        "in paper mode an ended Instance's position cannot be changed; start a new Instance",
+    )
+}
+
+/// No answer within the wait (exit 3): the request stays queued.
+pub fn control_no_answer(id: &InstanceId) -> AppError {
+    AppError::not_found(
+        "no answer yet",
+        "the request stays queued and will be applied once when the Instance reads it",
+        format!("check 'actrader status {id}'"),
+    )
+}
+
+#[cfg(test)]
+mod kill_view_tests {
+    use super::*;
+    use crate::control::fold::{FlattenState, KillProgress};
+    use crate::control::request::{KillChoice, Origin};
+    use crate::policy::risk_state::{Halt, HaltRule, ResumeCondition};
+    use time::macros::datetime;
+
+    fn kill() -> KillView {
+        KillView::of(&KillProgress {
+            choice: KillChoice::Flatten,
+            origin: Origin::CommandLine,
+            at: datetime!(2026-12-28 10:15:03 UTC),
+            flatten: Some(FlattenState::Confirmed {
+                residual: Some("0.00001".parse().unwrap()),
+            }),
+            cancelled: Vec::new(),
+        })
+    }
+
+    fn halt() -> HaltView {
+        HaltView::of(&Halt {
+            rule: HaltRule::InstanceDrawdown,
+            measured: "9.2".to_owned(),
+            limit: "8".to_owned(),
+            since: datetime!(2026-12-28 09:00:00 UTC),
+            resume: ResumeCondition::Operator,
+        })
+    }
+
+    #[test]
+    fn the_kill_line_names_choice_origin_time_flatten_and_residual() {
+        assert_eq!(
+            kill().line(),
+            "Killed — flatten by command line at 2026-12-28T10:15:03Z; flatten confirmed; residual 0.00001"
+        );
+    }
+
+    #[test]
+    fn status_text_gains_the_kill_line_only_when_killed() {
+        let status = "Instance x\nState:     Killed (r) since t\nStarted:   s\n";
+        assert!(with_kill_text(status, Some(&kill())).contains("\nKilled — flatten by"));
+        assert_eq!(with_kill_text(status, None), status);
+        let risk = with_kill_risk_text("Instance x  Killed\nLimits\n", Some(&kill()));
+        assert!(risk.starts_with("Instance x  Killed\nKilled — "), "{risk}");
+    }
+
+    #[test]
+    fn json_gains_kill_and_halts_with_the_resume_condition() {
+        let text =
+            with_kill_and_halts_json("{\"state\":\"Killed\"}", Some(&kill()), &[halt()], false);
+        assert!(text.ends_with('\n') && !text[..text.len() - 1].contains('\n'));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["kill"]["choice"], "flatten");
+        assert_eq!(v["kill"]["origin"], "command line");
+        assert_eq!(v["kill"]["residual"], "0.00001");
+        assert_eq!(v["halts"][0]["rule"], "instance-drawdown");
+        assert_eq!(v["halts"][0]["measured"], "9.2");
+        assert_eq!(v["halts"][0]["limit"], "8");
+        assert_eq!(
+            v["halts"][0]["resume_condition"],
+            "needs_resume_peak_choice"
+        );
+        let none = with_kill_and_halts_json("{}", None, &[], true);
+        let v: serde_json::Value = serde_json::from_str(&none).unwrap();
+        assert!(v["kill"].is_null());
+        assert_eq!(v["halts"], serde_json::json!([]));
+    }
 }
 
 #[cfg(test)]

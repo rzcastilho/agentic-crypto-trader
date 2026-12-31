@@ -8,6 +8,7 @@ use crate::config::resolve::{
     process_environment_layers, resolve, value_errors,
 };
 use crate::config::{DashboardPort, ResolvedConfig, Source};
+use crate::control::request::KillChoice;
 use crate::domain::interval::Interval;
 use crate::domain::pair::Pair;
 use crate::error::{AppError, ValueError};
@@ -35,7 +36,9 @@ pub enum Command {
     Status(StatusArgs),
     /// Stop a running Instance; stopping one that has ended is not an error
     Stop(StopArgs),
-    /// Resume a halted Instance after a drawdown halt, with the Operator's acknowledgement
+    /// Kill a running Instance: no new entries, keeping or selling the position
+    Kill(KillArgs),
+    /// Resume a Killed or drawdown-halted Instance, with the Operator's acknowledgement
     Resume(ResumeArgs),
     /// Show an Instance's limits, risk state, halts and what the guardrails do not cover
     Risk(RiskArgs),
@@ -140,10 +143,43 @@ pub struct VerifyArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct KillArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+    /// Keep any open position, with its stop and target in place
+    #[arg(long)]
+    pub keep_positions: bool,
+    /// Sell any open position at market and cancel its stop and target
+    #[arg(long)]
+    pub flatten: bool,
+    /// Do not ask for confirmation (required without a terminal)
+    #[arg(long)]
+    pub yes: bool,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl KillArgs {
+    /// The position choice: exactly one of the two flags, else a usage error (exit 2).
+    pub fn choice(&self) -> Result<KillChoice, AppError> {
+        match (self.keep_positions, self.flatten) {
+            (true, false) => Ok(KillChoice::KeepPositions),
+            (false, true) => Ok(KillChoice::Flatten),
+            _ => Err(AppError::invalid(
+                "exactly one of --keep-positions or --flatten is required",
+                "nothing was changed",
+                "add --keep-positions to leave the position open, or --flatten to sell it",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct ResumeArgs {
     /// Instance identifier, as shown by `actrader list`
     pub id: String,
-    /// Confirm that the drawdown halt has been read and understood (required)
+    /// Confirm that the halt or kill has been read and understood (required)
     #[arg(long)]
     pub acknowledge: bool,
     /// Start tracking the drawdown peak from the current equity
@@ -152,6 +188,12 @@ pub struct ResumeArgs {
     /// Keep the old peak; the halt trips again if equity falls below today's level
     #[arg(long)]
     pub keep_peak: bool,
+    /// Do not ask for confirmation (required without a terminal)
+    #[arg(long)]
+    pub yes: bool,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

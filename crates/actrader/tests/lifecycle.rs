@@ -176,9 +176,11 @@ fn status_reports_state_times_and_settings_with_sources() {
     assert_eq!(alloc["source"]["kind"], "command_line");
     // `market` (feature 002), `audit` (feature 003), `ai_credential` and `agent_warnings`
     // (feature 004), `active_halts` (feature 005), `paper` (feature 006) and `ai_availability`
-    // (feature 008) and `autonomy_threshold` (feature 009) are the additive top-level keys;
-    // `instance` is unchanged.
-    assert_eq!(v.as_object().unwrap().len(), 9);
+    // (feature 008), `autonomy_threshold` (feature 009), and `kill` and `halts` (feature 010) are
+    // the additive top-level keys; `instance` is unchanged.
+    assert_eq!(v.as_object().unwrap().len(), 11);
+    assert_eq!(v["kill"], Value::Null);
+    assert_eq!(v["halts"], serde_json::json!([]));
     assert_eq!(v["autonomy_threshold"]["value"], "unlimited");
     assert_eq!(v["ai_availability"], Value::Null);
     assert_eq!(v["paper"]["venue"], "internal_simulator");

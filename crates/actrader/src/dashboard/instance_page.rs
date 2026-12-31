@@ -749,6 +749,257 @@ fn activity(state: &InstanceViewState) -> String {
         .to_owned()
 }
 
+/// The kill switch (feature 010, user story 1): a choice between keeping the position and selling
+/// it, the confirmation text from the server in a dialog, and, once killed, what the kill did and
+/// how far a flatten got. A stored page shows the kill and has no control. Every text the script
+/// adds goes in through `textContent`.
+fn kill_switch(state: &InstanceViewState) -> String {
+    let live = state.mode_label == "live";
+    let mut out = format!(
+        "<section id=\"kill-switch\">\n<h2>{}</h2>\n<p id=\"kill-state\">",
+        help_term("kill-switch", "Kill switch")
+    );
+    match &state.killed {
+        Some(killed) => {
+            let _ = write!(
+                out,
+                "Killed ({}) {}, from {}. Flatten: ",
+                esc(killed.choice),
+                esc(&killed.at),
+                esc(&killed.origin)
+            );
+            field(&mut out, "kill-flatten", &killed.flatten);
+            if let Some(residual) = &killed.residual {
+                out.push_str(" Residual left: ");
+                field(&mut out, "kill-residual", residual);
+            }
+        }
+        None => out.push_str("Not killed."),
+    }
+    out.push_str("</p>\n");
+    if live {
+        out.push_str(
+            "<p id=\"kill-help\">Stops all trading on this Instance now: pending entries and \
+             Approval Requests are cancelled and no cycle runs. It works on a stale or \
+             disconnected page too.</p>\n",
+        );
+        let _ = writeln!(
+            out,
+            "<p id=\"kill-terms\">Terms: {}, {}, {}.</p>",
+            help_term("keep-positions", "keep positions"),
+            help_term("flatten", "flatten"),
+            help_term("dust", "dust"),
+        );
+        out.push_str(
+            "<fieldset id=\"kill-choice\"><legend>What happens to an open position</legend>\n\
+             <label><input type=\"radio\" name=\"kill-choice\" value=\"keep_positions\" checked> \
+             Keep it, with its stop and target</label>\n\
+             <label><input type=\"radio\" name=\"kill-choice\" value=\"flatten\"> \
+             Sell it at market</label>\n</fieldset>\n\
+             <button type=\"button\" id=\"kill-button\">Kill the Instance</button>\n\
+             <div id=\"kill-confirm\" role=\"alertdialog\" aria-labelledby=\"kill-confirm-text\" hidden>\n\
+             <p id=\"kill-confirm-text\"></p>\n\
+             <p id=\"kill-confirm-stale\" hidden>The page is stale or disconnected: the figures above may be out of date.</p>\n\
+             <button type=\"button\" id=\"kill-confirm-yes\">Confirm</button>\n\
+             <button type=\"button\" id=\"kill-confirm-no\">Dismiss</button>\n</div>\n\
+             <p id=\"kill-result\" role=\"status\"></p>\n",
+        );
+        out.push_str(&resume_killed(state));
+        out.push_str(&resume_drawdown(state));
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+/// The manual position controls (feature 010, user story 4): close at market, cancel the resting
+/// entry, tighten the stop, request a cycle. Each opens a confirmation dialog with the server's
+/// text; a control that cannot be used says why. A stored page shows none of them. The script
+/// fills the reasons and the enabled state from `controls` in the view state.
+fn manual_controls(state: &InstanceViewState) -> String {
+    if state.mode_label != "live" {
+        return String::new();
+    }
+    let controls = &state.controls;
+    let mut out = String::from("<section id=\"manual-controls\">\n<h2>Manual controls</h2>\n");
+    out.push_str(
+        "<p id=\"manual-help\">Each control restates its effect and waits for your \
+         confirmation. They are off while the page is stale or disconnected.</p>\n",
+    );
+    for (id, label, control) in [
+        ("close", "Close position at market", &controls.close),
+        ("cancel", "Cancel pending entry", &controls.cancel_entry),
+        ("cycle", "Request a decision cycle", &controls.request_cycle),
+    ] {
+        let _ = writeln!(
+            out,
+            "<div class=\"manual-control\"><button type=\"button\" id=\"manual-{id}\" data-manual=\"{id}\"{}>{label}</button> \
+             <span id=\"manual-{id}-reason\" class=\"manual-reason\">{}</span></div>",
+            if control.enabled { "" } else { " disabled" },
+            esc(&control.reason),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "<div class=\"manual-control\"><label for=\"manual-tighten-input\">New stop</label> \
+         <input type=\"text\" id=\"manual-tighten-input\" inputmode=\"decimal\" autocomplete=\"off\" placeholder=\"{}\"> \
+         <button type=\"button\" id=\"manual-tighten\" data-manual=\"tighten\"{}>Tighten stop</button> \
+         <span id=\"manual-tighten-reason\" class=\"manual-reason\">{}</span></div>",
+        esc(controls.current_stop.as_deref().unwrap_or("")),
+        if controls.tighten_stop.enabled {
+            ""
+        } else {
+            " disabled"
+        },
+        esc(&controls.tighten_stop.reason),
+    );
+    out.push_str(
+        "<div id=\"manual-confirm\" role=\"alertdialog\" aria-labelledby=\"manual-confirm-text\" hidden>\n\
+         <p id=\"manual-confirm-text\"></p>\n\
+         <button type=\"button\" id=\"manual-confirm-yes\">Confirm</button>\n\
+         <button type=\"button\" id=\"manual-confirm-no\">Dismiss</button>\n</div>\n\
+         <p id=\"manual-result\" role=\"status\"></p>\n</section>\n",
+    );
+    out
+}
+
+/// The halt and kill banner (feature 010, user story 3): why the Instance is Halted or Killed and
+/// what resumes it. Always rendered so the script can fill it when a halt trips; hidden while the
+/// Instance is neither Halted nor Killed. Every value is escaped plain text.
+pub fn banner(state: &InstanceViewState) -> String {
+    let mut out = String::from("<section id=\"banner\" role=\"alert\"");
+    let Some(banner) = &state.banner else {
+        out.push_str(" hidden></section>\n");
+        return out;
+    };
+    out.push_str(">\n");
+    for halt in &banner.halts {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner-halt\" data-rule=\"{}\"><strong>{}.</strong> Measured {} % against a \
+             limit of {} %, tripped {}. {}: {}</div>",
+            esc(&halt.rule_id),
+            esc(&halt.rule_name),
+            esc(&halt.measured),
+            esc(&halt.limit),
+            esc(&halt.tripped_at),
+            help_term("resume-condition", "Resume condition"),
+            esc(resume_condition_text(&halt.resume_condition)),
+        );
+    }
+    if let Some(killed) = &banner.killed {
+        let _ = writeln!(
+            out,
+            "<div class=\"banner-killed\"><strong>{}</strong> ({}) {}, from {}. Flatten: {}.</div>",
+            help_term("killed", "Killed"),
+            esc(killed.choice),
+            esc(&killed.at),
+            esc(&killed.origin),
+            esc(&killed.flatten),
+        );
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+fn resume_condition_text(condition: &crate::control::banner::ResumeConditionView) -> &str {
+    use crate::control::banner::ResumeConditionView as C;
+    match condition {
+        C::DailyReset { text, .. }
+        | C::NeedsResumePeakChoice { text }
+        | C::AuditUnwritable { text } => text,
+    }
+}
+
+/// The resume after a drawdown halt (feature 010, user story 3): the Operator must choose what
+/// happens to the peak; no option is preselected, and the button stays off until one is picked.
+fn resume_drawdown(state: &InstanceViewState) -> String {
+    let drawdown = state
+        .banner
+        .as_ref()
+        .is_some_and(|b| b.halts.iter().any(|h| h.rule_id == "instance-drawdown"));
+    format!(
+        "<div id=\"resume-drawdown\"{}>\n<h3>Resume after the drawdown halt</h3>\n\
+         <fieldset id=\"resume-peak\"><legend>Choose what happens to the {} (no default)</legend>\n\
+         <label><input type=\"radio\" name=\"resume-peak\" value=\"reset_peak\"> \
+         Reset the peak to current equity</label>\n\
+         <label><input type=\"radio\" name=\"resume-peak\" value=\"keep_peak\"> \
+         Keep the peak (refused while the drawdown is at or over the limit)</label>\n</fieldset>\n\
+         <button type=\"button\" id=\"resume-drawdown-button\" disabled>Resume after the halt</button>\n\
+         <div id=\"resume-drawdown-confirm\" role=\"alertdialog\" aria-labelledby=\"resume-drawdown-text\" hidden>\n\
+         <p id=\"resume-drawdown-text\"></p>\n\
+         <button type=\"button\" id=\"resume-drawdown-yes\">Confirm</button>\n\
+         <button type=\"button\" id=\"resume-drawdown-no\">Dismiss</button>\n</div>\n\
+         <p id=\"resume-drawdown-result\" role=\"status\"></p>\n</div>\n",
+        if drawdown { "" } else { " hidden" },
+        help_term("peak", "peak"),
+    )
+}
+
+/// The Operator Action history, newest first (feature 010); a stored page shows it too.
+pub fn operator_actions(state: &InstanceViewState) -> String {
+    let mut out = String::from(
+        "<section id=\"operator-actions\">\n<h2>Operator actions</h2>\n<ol id=\"operator-actions-list\">\n",
+    );
+    for row in &state.operator_actions {
+        out.push_str("<li>");
+        if !row.mark.is_empty() {
+            let _ = write!(
+                out,
+                "<strong class=\"action-mark\">{}</strong> ",
+                esc(row.mark)
+            );
+        }
+        let _ = write!(
+            out,
+            "{} — {} from {}: {} ({} → {})",
+            esc(&row.at),
+            esc(&row.action_type),
+            esc(&row.origin),
+            esc(&row.outcome),
+            esc(&row.state_before),
+            esc(&row.state_after),
+        );
+        if let Some(reason) = &row.reason {
+            let _ = write!(out, " — {}", esc(reason));
+        }
+        out.push_str("</li>\n");
+    }
+    out.push_str("</ol>\n</section>\n");
+    out
+}
+
+/// Why the resume from Killed is not available now; `None` when it is.
+fn resume_killed_blocked(state: &InstanceViewState) -> Option<&'static str> {
+    match &state.killed {
+        None => Some("The Instance is not killed, so there is nothing to resume."),
+        Some(killed) if killed.unconfirmed => {
+            Some("Flatten still in progress: the position is not yet sold.")
+        }
+        Some(_) => None,
+    }
+}
+
+/// The resume from Killed (feature 010, user story 2): a button that is disabled with its reason
+/// while it cannot work, and a dialog whose text the server writes from the current figures.
+fn resume_killed(state: &InstanceViewState) -> String {
+    let blocked = resume_killed_blocked(state);
+    format!(
+        "<div id=\"resume-killed\">\n<h3>Resume from Killed</h3>\n\
+         <p id=\"resume-help\">Lets the Instance trade again. It places nothing: cycles restart at \
+         the next candle close, and orders the kill cancelled do not come back.</p>\n\
+         <button type=\"button\" id=\"resume-button\"{}>Resume the Instance</button>\n\
+         <p id=\"resume-reason\">{}</p>\n\
+         <div id=\"resume-confirm\" role=\"alertdialog\" aria-labelledby=\"resume-confirm-text\" hidden>\n\
+         <p id=\"resume-confirm-text\"></p>\n\
+         <p id=\"resume-confirm-stale\" hidden>The page is stale or disconnected: the figures above may be out of date.</p>\n\
+         <button type=\"button\" id=\"resume-confirm-yes\">Confirm</button>\n\
+         <button type=\"button\" id=\"resume-confirm-no\">Dismiss</button>\n</div>\n\
+         <p id=\"resume-result\" role=\"status\"></p>\n</div>\n",
+        if blocked.is_some() { " disabled" } else { "" },
+        esc(blocked.unwrap_or("")),
+    )
+}
+
 /// The whole Instance view page for `state`.
 pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String {
     let title = format!(
@@ -765,6 +1016,10 @@ pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String 
     body.push_str(&approval(state));
     body.push_str(&approval_history(state));
     body.push_str(&threshold(state));
+    body.push_str(&banner(state));
+    body.push_str(&kill_switch(state));
+    body.push_str(&manual_controls(state));
+    body.push_str(&operator_actions(state));
     body.push_str(&halts(&state.halts));
     body.push_str(&ai_unavailable(state.ai_unavailable.as_ref()));
     body.push_str(&first_cycle(state));

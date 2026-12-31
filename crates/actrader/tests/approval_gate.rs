@@ -53,7 +53,7 @@ async fn an_entry_above_the_threshold_is_parked_with_no_order_and_no_first_pass_
     // The cycle ends as "awaiting approval", naming the request.
     assert_eq!(record["outcome"], "entry_proposed");
     assert_eq!(record["outcome_reason"]["reason"], "awaiting_approval");
-    assert_eq!(record["versions"]["record_format"], 6);
+    assert_eq!(record["versions"]["record_format"], 7);
     let request_id = record["approval_request_id"]
         .as_str()
         .expect("a request id");

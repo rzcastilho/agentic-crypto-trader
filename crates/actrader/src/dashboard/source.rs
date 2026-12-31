@@ -98,6 +98,14 @@ impl DashboardSource {
         }
     }
 
+    /// The live market view; `None` for a stored source, or before the first one.
+    pub fn market_view(&self) -> Option<MarketView> {
+        match self {
+            Self::Live { market, .. } => market.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            Self::Stored { .. } => None,
+        }
+    }
+
     /// The refresher's published state; `None` for a stored source, which has no live feed.
     /// The activity feed of a live source; `None` for a stored one (nothing is happening).
     pub fn activity(&self) -> Option<&ActivityLog> {
@@ -154,6 +162,7 @@ pub struct Gatherer {
     index: Option<RecordIndex>,
     trades: Option<(u64, Trades)>,
     approvals: Option<(u64, ApprovalFold)>,
+    control: Option<(u64, crate::control::fold::ControlFold)>,
     candles: Option<(u64, Vec<Candle>)>,
     evaluation: Option<(u64, Option<PolicyEvaluation>)>,
     integrity: Option<Verified>,
@@ -321,6 +330,14 @@ impl Gatherer {
                 .unwrap_or_else(|_| ApprovalFold::new(record.mode));
             self.approvals = Some((trail_len, folded));
         }
+        if self
+            .control
+            .as_ref()
+            .is_none_or(|(len, _)| *len != trail_len)
+        {
+            let folded = crate::control::fold::fold_trail(&trail).unwrap_or_default();
+            self.control = Some((trail_len, folded));
+        }
         let integrity = self.integrity(record, records_dir, &trail, trail_len, now, previous);
         let paper = PaperView::read(
             records_dir,
@@ -372,6 +389,7 @@ impl Gatherer {
                 limit_of: &|key| limits(key),
                 integrity,
                 approval: self.approvals.as_ref().map(|(_, fold)| fold),
+                control: self.control.as_ref().map(|(_, fold)| fold),
             },
             previous,
         )

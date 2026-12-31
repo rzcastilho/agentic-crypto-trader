@@ -275,10 +275,16 @@ impl HaltRule {
 }
 
 /// A resume that cannot be applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResumeError {
     #[error("no drawdown halt is active, so there is nothing to resume")]
     NoDrawdownHalt,
+    /// Keeping the peak would trip the halt again at once: the drawdown is still at or over the
+    /// limit (feature 010 FR-017). Reset the peak to current equity instead.
+    #[error(
+        "drawdown {measured} % is beyond the {limit} % limit; keeping the peak would halt again"
+    )]
+    KeepPeakBeyondLimit { measured: String, limit: String },
 }
 
 /// How a finished cycle moves the AI failure streak (research P12).
@@ -465,8 +471,8 @@ impl InstanceRiskState {
     }
 
     /// Apply the Operator's resume of a drawdown halt. A reset peak starts tracking from the
-    /// current equity; a kept peak stays, and the halt trips again only if equity falls below the
-    /// equity at resume.
+    /// current equity; a kept peak stays and is refused while the drawdown is at or over the limit,
+    /// so it never re-trips on the spot (feature 010 FR-017).
     pub fn apply_resume(
         &mut self,
         choice: PeakChoice,
@@ -479,8 +485,24 @@ impl InstanceRiskState {
         else {
             return Err(ResumeError::NoDrawdownHalt);
         };
-        let halt = self.active_halts.remove(index);
         let equity = self.equity();
+        if choice == PeakChoice::Keep {
+            let halt = &self.active_halts[index];
+            let drawdown = if self.peak_equity > Decimal::ZERO {
+                ((self.peak_equity - equity) / self.peak_equity * Decimal::ONE_HUNDRED)
+                    .max(Decimal::ZERO)
+            } else {
+                Decimal::ZERO
+            };
+            let limit = halt.limit.parse::<Decimal>().unwrap_or_default();
+            if drawdown >= limit {
+                return Err(ResumeError::KeepPeakBeyondLimit {
+                    measured: percent_text(drawdown),
+                    limit: halt.limit.clone(),
+                });
+            }
+        }
+        let halt = self.active_halts.remove(index);
         match choice {
             PeakChoice::Reset => {
                 self.peak_equity = equity;
@@ -709,8 +731,7 @@ mod tests {
         assert!(s.assess(NOON, Some(dec(700)), &wide).is_empty());
     }
 
-    #[test]
-    fn resume_keep_peak_trips_again_only_below_the_equity_at_resume() {
+    fn drawn_down_to_900() -> InstanceRiskState {
         let mut s = InstanceRiskState::fresh(Some(dec(1000)), datetime!(2026-06-01 10:00:00 UTC));
         s.position = Some(OpenPosition {
             quantity: dec(1),
@@ -719,36 +740,60 @@ mod tests {
             ..OpenPosition::default()
         });
         // Equity 900 on a peak of 1000 is a 10 % drawdown.
+        s.assess(NOON, Some(dec(900)), &wide_limits());
+        assert_eq!(s.active_halts.len(), 1);
+        s
+    }
+
+    fn wide_limits() -> PolicyLimits {
         let mut wide = limits();
         wide.instance_daily_loss = dec(50);
-        s.assess(NOON, Some(dec(900)), &wide);
-        assert_eq!(s.active_halts.len(), 1);
+        wide
+    }
+
+    #[test]
+    fn resume_keep_peak_is_refused_while_the_drawdown_is_at_or_over_the_limit() {
+        let mut s = drawn_down_to_900();
+        let before = s.clone();
+        assert_eq!(
+            s.apply_resume(PeakChoice::Keep, NOON),
+            Err(ResumeError::KeepPeakBeyondLimit {
+                measured: "10".to_owned(),
+                limit: "8".to_owned(),
+            })
+        );
+        assert_eq!(s, before, "a refused resume changes nothing");
+        // Exactly at the limit is refused too: 920 on a peak of 1000 is 8 %.
+        s.assess(NOON, Some(dec(920)), &wide_limits());
+        assert!(matches!(
+            s.apply_resume(PeakChoice::Keep, NOON),
+            Err(ResumeError::KeepPeakBeyondLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn resume_keep_peak_is_accepted_below_the_limit_and_trips_again_beyond_it() {
+        let mut s = drawn_down_to_900();
+        // Equity recovers to 950: a 5 % drawdown, below the 8 % limit.
+        s.assess(NOON, Some(dec(950)), &wide_limits());
         s.apply_resume(PeakChoice::Keep, NOON).unwrap();
         assert_eq!(s.peak_equity, dec(1000));
-        assert_eq!(s.equity_at_resume, Some(dec(900)));
-        // Still at 900: exempt. Below 900: trips again.
-        assert!(s.assess(NOON, Some(dec(900)), &wide).is_empty());
-        assert_eq!(s.assess(NOON, Some(dec(899)), &wide).len(), 1);
+        assert_eq!(s.equity_at_resume, Some(dec(950)));
+        assert!(s.active_halts.is_empty());
+        assert!(s.assess(NOON, Some(dec(950)), &wide_limits()).is_empty());
+        assert_eq!(s.assess(NOON, Some(dec(899)), &wide_limits()).len(), 1);
     }
 
     #[test]
     fn a_new_peak_after_a_keep_peak_resume_ends_the_exemption() {
-        let mut s = InstanceRiskState::fresh(Some(dec(1000)), datetime!(2026-06-01 10:00:00 UTC));
-        s.position = Some(OpenPosition {
-            quantity: dec(1),
-            cost_basis: dec(1000),
-            stop_price: dec(800),
-            ..OpenPosition::default()
-        });
-        let mut wide = limits();
-        wide.instance_daily_loss = dec(50);
-        s.assess(NOON, Some(dec(900)), &wide);
+        let mut s = drawn_down_to_900();
+        s.assess(NOON, Some(dec(950)), &wide_limits());
         s.apply_resume(PeakChoice::Keep, NOON).unwrap();
-        assert!(s.assess(NOON, Some(dec(1100)), &wide).is_empty());
+        assert!(s.assess(NOON, Some(dec(1100)), &wide_limits()).is_empty());
         assert_eq!(s.peak_equity, dec(1100));
         assert_eq!(s.equity_at_resume, None);
         // 1000 on a peak of 1100 is a 9.1 % drawdown.
-        let events = s.assess(NOON, Some(dec(1000)), &wide);
+        let events = s.assess(NOON, Some(dec(1000)), &wide_limits());
         assert_eq!(events.len(), 1);
         assert_eq!(s.active_halts[0].measured, "9.09");
     }

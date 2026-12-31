@@ -273,6 +273,18 @@ fn abandoned(reason: AbandonReason, detail: impl Into<String>) -> (Outcome, Opti
     )
 }
 
+/// The result of a cycle the Operator's kill switch abandoned while it ran (feature 010). What the
+/// agents answered before that is not kept: the kill is the reason, not their work.
+pub fn abandoned_by_kill() -> CycleResult {
+    finish(
+        abandoned(AbandonReason::Kill, "abandoned by kill"),
+        Ledger::default(),
+        None,
+        vec![],
+        vec![],
+    )
+}
+
 /// How a failed agent ends the cycle.
 fn ended_by(role: AgentRole, failure: Failure) -> (Outcome, Option<OutcomeReason>) {
     match failure {
