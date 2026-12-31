@@ -363,7 +363,6 @@ pub fn on_supervise(
 mod tests {
     use super::*;
     use crate::exchange::types::{Candle, FeeSchedule, FeeSource};
-    use crate::execution::client_id::CycleKey;
     use crate::execution::order::{FillDraft, NewOrder, Order, OrderKind, OrderStatus, Origin};
     use crate::policy::input::OrderMethod;
     use time::macros::datetime;
@@ -408,7 +407,7 @@ mod tests {
 
     fn venue_with(purpose: OrderPurpose, seed: u32) -> (PaperVenue, ClientOrderId) {
         let client_id =
-            ClientOrderId::derive("i", CycleKey::Cycle(Uuid::from_u128(1)), "d", purpose, seed);
+            ClientOrderId::derive("i", &format!("d:{}", purpose.as_str()), purpose, seed);
         let order = Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(1),
@@ -689,7 +688,12 @@ mod tests {
             let order = Order::new(
                 NewOrder {
                     order_id: Uuid::from_u128(u128::from(seed) + 100),
-                    client_id: ClientOrderId::derive("i", CycleKey::System, "p", purpose, seed),
+                    client_id: ClientOrderId::derive(
+                        "i",
+                        &format!("p:{}", purpose.as_str()),
+                        purpose,
+                        seed,
+                    ),
                     purpose,
                     kind,
                     entry_method: None,
@@ -762,7 +766,7 @@ mod tests {
 
     /// A pending partial-exit sell of `quantity`, as the exit story will place it.
     fn with_pending_exit(venue: &mut PaperVenue, quantity: &str) -> ClientOrderId {
-        let client_id = ClientOrderId::derive("i", CycleKey::System, "exit", OrderPurpose::Exit, 7);
+        let client_id = ClientOrderId::derive("i", "exit", OrderPurpose::Exit, 7);
         let order = Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(300),

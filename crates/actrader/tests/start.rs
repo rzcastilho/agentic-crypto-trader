@@ -141,7 +141,11 @@ fn two_instances_get_distinct_ids_and_ports_and_are_independent() {
 #[test]
 fn simultaneous_starts_never_share_an_id_or_a_port() {
     let home = Home::new();
-    let spawned: Vec<_> = (0..4).map(|_| home.spawn(&["BTC/USDT", "1h"])).collect();
+    // One key per start: the same key would resume or refuse, never add (feature 014, FR-002).
+    let spawned: Vec<_> = ["1h", "15m", "5m", "30m"]
+        .iter()
+        .map(|interval| home.spawn(&["BTC/USDT", interval]))
+        .collect();
     let started: Vec<_> = spawned.into_iter().map(common::Started::wait).collect();
     let ids: HashSet<_> = started.iter().map(|s| s.id.clone()).collect();
     let ports: HashSet<_> = started.iter().map(|s| s.address.port()).collect();

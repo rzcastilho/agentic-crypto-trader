@@ -42,6 +42,8 @@ pub enum Command {
     Kill(KillArgs),
     /// Resume a Killed or drawdown-halted Instance, with the Operator's acknowledgement
     Resume(ResumeArgs),
+    /// Re-run reconciliation on a running Instance; a consistent result clears an unsure halt
+    Reconcile(ReconcileArgs),
     /// Show an Instance's limits, risk state, halts and what the guardrails do not cover
     Risk(RiskArgs),
     /// Check an Instance's audit trail and report the first sign of tampering
@@ -239,6 +241,15 @@ pub struct ResumeArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ReconcileArgs {
+    /// Instance identifier, as shown by `actrader list`
+    pub id: String,
+    /// Print one JSON document instead of text
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct StopArgs {
     /// Instance identifier, as shown by `actrader list`
     pub id: String,
@@ -250,7 +261,7 @@ pub fn parse_id(text: &str) -> Result<InstanceId, AppError> {
         .map_err(|e: ValueError| AppError::invalid(e.problem, "nothing was changed", e.fix))
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct StartArgs {
     /// Trading pair as BASE/QUOTE, e.g. BTC/USDT
     pub pair: String,
@@ -292,6 +303,14 @@ pub struct StartArgs {
     /// Name of a profile in the account's `profiles` directory, layered over `config.toml`
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
+    /// Start a new Instance and simulated account even if an earlier one of the same pair,
+    /// interval and mode could be resumed (paper mode only); the earlier records stay readable
+    #[arg(long)]
+    pub fresh: bool,
+    /// What to do when --allocation, --profile or --strategy-profile differ from the earlier
+    /// Instance's settings: resume-previous (the requested values are not applied) or start-fresh
+    #[arg(long, value_enum, value_name = "VALUE")]
+    pub on_difference: Option<crate::recovery::choice::OnDifference>,
 }
 
 /// Map a clap parse failure to the three-part error shape (exit 2). Only option names and fixed
@@ -407,6 +426,8 @@ mod tests {
             tier: Vec::new(),
             ai_daily_cap: None,
             profile: None,
+            fresh: false,
+            on_difference: None,
         }
     }
 

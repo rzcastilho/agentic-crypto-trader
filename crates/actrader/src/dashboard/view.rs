@@ -156,6 +156,7 @@ pub fn halts(state: Option<&InstanceRiskState>) -> Vec<HaltBanner> {
                     HaltRule::InstanceDrawdown => "drawdown limit reached",
                     HaltRule::AiSpendDailyCap => "AI daily spend cap reached",
                     HaltRule::AiSpend30Day => "AI spend over 5 % of the allocation in 30 days",
+                    HaltRule::Unreconciled { .. } => "state unsure after a restart or failed write",
                 }
                 .to_owned(),
                 measured: format!("{}%", halt.measured),
@@ -1137,6 +1138,10 @@ mod tests {
             started_at: "2026-12-21T10:00:00Z".to_owned(),
             stopped_at: None,
             settings_snapshot: None,
+            superseded_by: None,
+            orderly_stop: None,
+            last_liveness_at: None,
+            recovery: None,
         }
     }
 

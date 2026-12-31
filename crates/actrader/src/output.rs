@@ -3380,6 +3380,363 @@ pub fn control_no_answer(id: &InstanceId) -> AppError {
     )
 }
 
+// ---- Restart and recovery (feature 014, contracts/cli.md) ---------------------------------
+
+/// The recovery summary as `start` prints it, before the usual startup summary: the four fixed
+/// lines, then the detail lines. Typed fields only; never a credential or a balance.
+pub fn recovery_summary(
+    summary: &crate::audit::record::RecoverySummary,
+    offline: Option<&crate::audit::record::OfflinePeriod>,
+) -> String {
+    crate::recovery::summary::render(summary, offline)
+}
+
+/// The reason `list` and `status` give for a derived Failed Instance.
+pub const STOPPED_UNEXPECTEDLY: &str = "stopped unexpectedly";
+
+/// The latest recovery summary as `status` shows it (`status --json` `recovery`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryBlock {
+    pub summary_id: String,
+    pub state_reached: InstanceState,
+    pub action_needed: Option<String>,
+    pub pending: Vec<String>,
+    pub unreconciled: Vec<String>,
+    pub dismissed: bool,
+}
+
+/// An offline period that has not ended yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenOffline {
+    pub since: time::OffsetDateTime,
+    pub reason: crate::audit::record::OfflineReason,
+}
+
+/// What `list` and `status` add for restart and recovery, read without writing anything: no
+/// crash is recorded, no lock is taken for good and nothing is created.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecoveryView {
+    /// A non-terminal state, a free lifecycle lock and no orderly stop: stopped unexpectedly.
+    pub derived_failed: bool,
+    /// The last time the Instance is known to have been alive.
+    pub last_liveness_at: Option<time::OffsetDateTime>,
+    /// Set for a derived Failed Instance: when it went offline.
+    pub offline_since: Option<time::OffsetDateTime>,
+    pub superseded_by: Option<InstanceId>,
+    /// An offline period still open: derived Failed, or a running Instance without connectivity
+    /// (set by the caller that knows it).
+    pub open_offline: Option<OpenOffline>,
+    pub offline_periods: Vec<crate::audit::record::OfflinePeriod>,
+    pub recovery: Option<RecoveryBlock>,
+}
+
+impl RecoveryView {
+    /// The light form `list` uses: liveness and supersession only, no trail is read. `liveness` is
+    /// what [`crate::store::Store::peek`] reports.
+    pub fn read(
+        paths: &crate::paths::Paths,
+        record: &Record,
+        liveness: crate::dashboard::source::Liveness,
+    ) -> Self {
+        use crate::dashboard::source::Liveness;
+        // A crash is shown as Failed "stopped unexpectedly" whether or not a reader has already
+        // recorded it (crash detection in `list` and `status` writes `Failed`, as in 001).
+        let derived_failed = (!record.state.is_terminal()
+            && liveness == Liveness::NotAlive
+            && record.orderly_stop.is_none())
+            || (record.state == InstanceState::Failed
+                && record.orderly_stop.is_none()
+                && record.state_reason == crate::store::CRASH_REASON);
+        let last = if derived_failed || record.state == InstanceState::Failed {
+            crate::recovery::liveness::last_liveness(
+                &paths.liveness_dir(&record.id),
+                record.last_liveness_at.as_deref(),
+                || trail_last_entry_at(&paths.trail_file(&record.id)),
+            )
+            .ok()
+            .flatten()
+            .map(|l| l.at)
+        } else {
+            record
+                .last_liveness_at
+                .as_deref()
+                .and_then(|t| crate::clock::parse_rfc3339(t).ok())
+        };
+        Self {
+            derived_failed,
+            last_liveness_at: last,
+            offline_since: if derived_failed { last } else { None },
+            superseded_by: record.superseded_by,
+            open_offline: if derived_failed {
+                last.map(|since| OpenOffline {
+                    since,
+                    reason: crate::audit::record::OfflineReason::InstanceNotRunning,
+                })
+            } else if record.state == InstanceState::Running {
+                // A living Instance without connectivity or after a sleep wrote it (FR-017).
+                crate::dashboard::recovery_view::read_open_offline(
+                    &paths.offline_open_file(&record.id),
+                )
+                .map(|(since, reason)| OpenOffline { since, reason })
+            } else {
+                None
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The full form `status` uses: also the offline periods and the latest recovery summary,
+    /// read from the Instance's trail.
+    pub fn with_history(mut self, paths: &crate::paths::Paths, record: &Record) -> Self {
+        let trail = paths.trail_file(&record.id);
+        self.offline_periods =
+            crate::recovery::summary::offline_periods(&trail).unwrap_or_default();
+        self.recovery =
+            crate::recovery::summary::latest(&trail)
+                .ok()
+                .flatten()
+                .map(|(summary, _)| RecoveryBlock {
+                    summary_id: summary.summary_id.to_string(),
+                    state_reached: summary.state_reached,
+                    action_needed: summary.action_needed,
+                    pending: summary.pending,
+                    unreconciled: summary.unreconciled,
+                    dismissed: record.recovery.as_ref().is_some_and(|r| r.dismissed),
+                });
+        self
+    }
+
+    /// `stopped unexpectedly, offline since 2026-12-30 09:00:15 UTC`.
+    fn failed_reason(&self) -> String {
+        match self.offline_since {
+            Some(at) => format!(
+                "{STOPPED_UNEXPECTEDLY}, offline since {}",
+                crate::recovery::summary::utc_text(at)
+            ),
+            None => STOPPED_UNEXPECTEDLY.to_owned(),
+        }
+    }
+
+    /// What follows the state in `list`: the reason a derived Failed Instance is Failed, that it
+    /// was superseded, or that it is running offline. `None` leaves the plain state.
+    fn state_cell(&self, record: &Record) -> Option<String> {
+        if self.derived_failed {
+            return Some(format!("Failed  {}", self.failed_reason()));
+        }
+        if let Some(by) = self.superseded_by {
+            return Some(format!(
+                "{}  superseded by {by} (fresh start)",
+                record.state
+            ));
+        }
+        match self.open_offline {
+            Some(open) if record.state == InstanceState::Running => Some(format!(
+                "Running  offline since {} ({}), entries held",
+                crate::recovery::summary::utc_text(open.since),
+                offline_reason_phrase(open.reason)
+            )),
+            _ => None,
+        }
+    }
+
+    fn json_offline_since(&self) -> serde_json::Value {
+        match self
+            .offline_since
+            .or(self.open_offline.map(|open| open.since))
+        {
+            Some(at) => format_rfc3339(at).into(),
+            None => serde_json::Value::Null,
+        }
+    }
+}
+
+fn offline_reason_phrase(reason: crate::audit::record::OfflineReason) -> String {
+    enum_text(&reason).replace('_', " ")
+}
+
+/// The time of the trail's last entry, for an Instance with no liveness log (read-only).
+fn trail_last_entry_at(trail: &std::path::Path) -> Option<time::OffsetDateTime> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const WINDOW: u64 = 64 * 1024;
+    let mut file = std::fs::File::open(trail).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(WINDOW);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut window = Vec::new();
+    file.take(WINDOW).read_to_end(&mut window).ok()?;
+    let end = window.iter().rposition(|b| *b == b'\n')?;
+    let body = &window[..end];
+    let from = body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let envelope =
+        crate::audit::envelope::Envelope::parse(std::str::from_utf8(&body[from..]).ok()?).ok()?;
+    let at = crate::audit::formats::peek_identity(envelope.entry_bytes()).1?;
+    crate::clock::parse_rfc3339(&at).ok()
+}
+
+/// [`list_table`] with the recovery state of each row (`views` run parallel to `records`): a
+/// derived Failed Instance reads `Failed  stopped unexpectedly, offline since ...`, a superseded
+/// one `Stopped  superseded by ... (fresh start)`. Other rows are exactly as [`list_table`].
+pub fn list_table_recovery(records: &[Record], views: &[RecoveryView]) -> String {
+    if records.is_empty() {
+        return "No Instances.\n".to_owned();
+    }
+    let rows: Vec<[String; 6]> = records
+        .iter()
+        .enumerate()
+        .map(|(n, r)| {
+            let state = views
+                .get(n)
+                .and_then(|v| v.state_cell(r))
+                .unwrap_or_else(|| r.state.to_string());
+            [
+                r.id.to_string(),
+                r.pair.to_string(),
+                r.interval.to_string(),
+                r.mode.to_string(),
+                state,
+                dashboard_cell(r),
+            ]
+        })
+        .collect();
+    table(
+        ["ID", "PAIR", "INTERVAL", "MODE", "STATE", "DASHBOARD"],
+        &rows,
+    )
+}
+
+/// [`list_json`] with `superseded_by`, `offline_since` and `derived_failed` on every row; a
+/// derived Failed row also reads `"state": "Failed"`.
+pub fn list_json_recovery(
+    records: &[Record],
+    errors: &[RecordError],
+    views: &[RecoveryView],
+) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&list_json(records, errors)).expect("list is a JSON document");
+    if let Some(rows) = value["instances"].as_array_mut() {
+        for (row, view) in rows.iter_mut().zip(views) {
+            if view.derived_failed {
+                row["state"] = "Failed".into();
+            }
+            row["superseded_by"] = view.superseded_by.map(|id| id.to_string()).into();
+            row["offline_since"] = view.json_offline_since();
+            row["derived_failed"] = view.derived_failed.into();
+        }
+    }
+    document(&value)
+}
+
+/// `status` with the recovery lines before `Started:`; a derived Failed Instance reads
+/// `State:     Failed (stopped unexpectedly, offline since ...) since ...`.
+pub fn with_recovery_text(status: &str, view: &RecoveryView) -> String {
+    let mut status = status.to_owned();
+    if view.derived_failed
+        && let Some(from) = status.find("\nState:     ")
+    {
+        let from = from + 1;
+        let to = status[from..].find('\n').map_or(status.len(), |n| from + n);
+        let tail = status[from..to]
+            .rfind(" since ")
+            .map(|n| status[from + n..to].to_owned())
+            .unwrap_or_default();
+        let line = format!("State:     Failed ({}){tail}", view.failed_reason());
+        status.replace_range(from..to, &line);
+    }
+    let mut lines = String::new();
+    if let Some(by) = view.superseded_by {
+        let _ = writeln!(lines, "Superseded: by {by} (fresh start)");
+    }
+    if let Some(open) = view.open_offline.filter(|_| !view.derived_failed) {
+        let _ = writeln!(
+            lines,
+            "Offline:   since {} ({}), entries held",
+            crate::recovery::summary::utc_text(open.since),
+            offline_reason_phrase(open.reason)
+        );
+    }
+    if let Some(last) = view.offline_periods.last() {
+        let _ = writeln!(
+            lines,
+            "Offline history: {}, last {} to {} ({}s, {})",
+            plural(view.offline_periods.len() as u64, "period", "periods"),
+            crate::recovery::summary::utc_text(last.since),
+            crate::recovery::summary::utc_text(last.until),
+            last.duration_s,
+            offline_reason_phrase(last.reason)
+        );
+    }
+    if let Some(recovery) = &view.recovery {
+        let _ = writeln!(
+            lines,
+            "Recovery:  {} after restart; action needed: {}{}",
+            recovery.state_reached,
+            recovery.action_needed.as_deref().unwrap_or("none"),
+            if recovery.dismissed {
+                " (dismissed)"
+            } else {
+                ""
+            }
+        );
+    }
+    if lines.is_empty() {
+        return status;
+    }
+    status.replacen("\nStarted:   ", &format!("\n{lines}Started:   "), 1)
+}
+
+/// `status --json` with the additive top-level `liveness`, `offline`, `offline_periods`,
+/// `recovery` and `superseded_by`; a derived Failed Instance also reads `Failed` in `instance`.
+pub fn with_recovery_json(status: &str, view: &RecoveryView) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    // A crash already recorded as Failed keeps its recorded reason (001); only an Instance that
+    // is still non-terminal on disk is shown as Failed here.
+    if view.derived_failed && value["instance"]["state"] != "Failed" {
+        value["instance"]["state"] = "Failed".into();
+        value["instance"]["state_reason"] = view.failed_reason().into();
+    }
+    value["liveness"] = serde_json::json!({
+        "last_at": view.last_liveness_at.map(format_rfc3339),
+        "derived_failed": view.derived_failed,
+        "offline_since": view.json_offline_since(),
+    });
+    value["offline"] = match view.open_offline {
+        Some(open) => serde_json::json!({
+            "since": format_rfc3339(open.since),
+            "reason": enum_text(&open.reason),
+            "open": true,
+        }),
+        None => serde_json::Value::Null,
+    };
+    value["offline_periods"] = view
+        .offline_periods
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "since": format_rfc3339(p.since),
+                "until": format_rfc3339(p.until),
+                "duration_s": p.duration_s,
+                "reason": enum_text(&p.reason),
+                "missed_cycles": p.missed_cycles,
+            })
+        })
+        .collect::<Vec<_>>()
+        .into();
+    value["recovery"] = match &view.recovery {
+        Some(r) => serde_json::json!({
+            "summary_id": r.summary_id,
+            "state_reached": r.state_reached,
+            "action_needed": r.action_needed,
+            "pending": r.pending,
+            "unreconciled": r.unreconciled,
+            "dismissed": r.dismissed,
+        }),
+        None => serde_json::Value::Null,
+    };
+    value["superseded_by"] = view.superseded_by.map(|id| id.to_string()).into();
+    document(&value)
+}
+
 #[cfg(test)]
 mod kill_view_tests {
     use super::*;
@@ -3480,6 +3837,10 @@ mod tests {
             started_at: "2026-12-20T12:00:00Z".to_owned(),
             stopped_at: None,
             settings_snapshot: None,
+            superseded_by: None,
+            orderly_stop: None,
+            last_liveness_at: None,
+            recovery: None,
         }
     }
 
@@ -4033,6 +4394,128 @@ mod tests {
         assert!(
             !paths.account_store_file().exists(),
             "a read creates nothing"
+        );
+    }
+
+    fn derived_failed_view() -> RecoveryView {
+        RecoveryView {
+            derived_failed: true,
+            last_liveness_at: Some(time::macros::datetime!(2026-12-30 09:00:15 UTC)),
+            offline_since: Some(time::macros::datetime!(2026-12-30 09:00:15 UTC)),
+            open_offline: Some(OpenOffline {
+                since: time::macros::datetime!(2026-12-30 09:00:15 UTC),
+                reason: crate::audit::record::OfflineReason::InstanceNotRunning,
+            }),
+            ..RecoveryView::default()
+        }
+    }
+
+    #[test]
+    fn list_shows_derived_failed_and_leaves_other_rows_as_they_were() {
+        let running = record();
+        let mut dead = record();
+        dead.id = SequenceIdGenerator::new().next_id();
+        let plain = list_table(std::slice::from_ref(&running));
+        assert_eq!(
+            list_table_recovery(std::slice::from_ref(&running), &[RecoveryView::default()]),
+            plain
+        );
+        let text = list_table_recovery(
+            &[running, dead],
+            &[RecoveryView::default(), derived_failed_view()],
+        );
+        assert!(
+            text.contains("Failed  stopped unexpectedly, offline since 2026-12-30 09:00:15 UTC"),
+            "{text}"
+        );
+        let json = list_json_recovery(
+            &[record(), record()],
+            &[],
+            &[RecoveryView::default(), derived_failed_view()],
+        );
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["instances"][0]["state"], "Running");
+        assert_eq!(v["instances"][0]["derived_failed"], false);
+        assert!(v["instances"][0]["offline_since"].is_null());
+        assert!(v["instances"][0]["superseded_by"].is_null());
+        assert_eq!(v["instances"][1]["state"], "Failed");
+        assert_eq!(v["instances"][1]["derived_failed"], true);
+        assert_eq!(v["instances"][1]["offline_since"], "2026-12-30T09:00:15Z");
+    }
+
+    #[test]
+    fn status_shows_derived_failed_and_the_recovery_blocks() {
+        let r = record();
+        let base = status_text(&r, None);
+        let text = with_recovery_text(&base, &derived_failed_view());
+        assert!(
+            text.contains(
+                "State:     Failed (stopped unexpectedly, offline since 2026-12-30 09:00:15 UTC) since 2026-12-20T12:00:00Z\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(with_recovery_text(&base, &RecoveryView::default()), base);
+        let json: serde_json::Value = serde_json::from_str(&with_recovery_json(
+            &status_json(&r, None),
+            &derived_failed_view(),
+        ))
+        .unwrap();
+        assert_eq!(json["instance"]["state"], "Failed");
+        assert_eq!(json["liveness"]["derived_failed"], true);
+        assert_eq!(json["liveness"]["last_at"], "2026-12-30T09:00:15Z");
+        assert_eq!(json["offline"]["reason"], "instance_not_running");
+        assert_eq!(json["offline"]["open"], true);
+        assert_eq!(json["offline_periods"], serde_json::json!([]));
+        assert!(json["recovery"].is_null());
+        assert!(json["superseded_by"].is_null());
+    }
+
+    #[test]
+    fn a_superseded_instance_reads_superseded_in_list_and_status() {
+        let r = record();
+        let by = SequenceIdGenerator::new().next_id();
+        let view = RecoveryView {
+            superseded_by: Some(by),
+            ..RecoveryView::default()
+        };
+        let text = list_table_recovery(std::slice::from_ref(&r), std::slice::from_ref(&view));
+        assert!(
+            text.contains(&format!("superseded by {by} (fresh start)")),
+            "{text}"
+        );
+        let status = with_recovery_text(&status_text(&r, None), &view);
+        assert!(status.contains(&format!("Superseded: by {by} (fresh start)\nStarted:")));
+    }
+
+    #[test]
+    fn read_derives_failed_only_for_a_dead_non_terminal_record_without_an_orderly_stop() {
+        use crate::dashboard::source::Liveness;
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::from_home(home.path());
+        let mut r = record();
+        r.last_liveness_at = Some("2026-12-30T09:00:15Z".to_owned());
+        let dead = RecoveryView::read(&paths, &r, Liveness::NotAlive);
+        assert!(dead.derived_failed);
+        assert_eq!(
+            dead.offline_since,
+            Some(time::macros::datetime!(2026-12-30 09:00:15 UTC))
+        );
+        assert!(!RecoveryView::read(&paths, &r, Liveness::Alive).derived_failed);
+        r.state = InstanceState::Stopped;
+        assert!(!RecoveryView::read(&paths, &r, Liveness::NotAlive).derived_failed);
+        r.state = InstanceState::Running;
+        r.orderly_stop = Some(crate::store::OrderlyStop {
+            at: "2026-12-30T09:00:15Z".to_owned(),
+            reason: "stopped".to_owned(),
+        });
+        assert!(!RecoveryView::read(&paths, &r, Liveness::NotAlive).derived_failed);
+        assert!(
+            !home.path().join("state").exists()
+                || std::fs::read_dir(home.path().join("state"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "reading writes nothing"
         );
     }
 }

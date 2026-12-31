@@ -22,6 +22,7 @@ pub mod fake_binance;
 pub mod fake_claude;
 pub mod gated;
 pub mod policy;
+pub mod recovery;
 pub mod settings;
 pub mod spend;
 pub mod trail;
@@ -217,7 +218,11 @@ impl Started {
             }
         }
         let startup = spawned.began.elapsed();
-        let first = summary.lines().next().expect("summary line");
+        // A resumed Instance prints its recovery summary first (feature 014).
+        let first = summary
+            .lines()
+            .find(|l| l.starts_with("Instance "))
+            .expect("summary line");
         let id = first
             .strip_prefix("Instance ")
             .and_then(|r| r.split(' ').next())

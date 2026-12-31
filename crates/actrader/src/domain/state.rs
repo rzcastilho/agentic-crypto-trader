@@ -43,7 +43,8 @@ impl InstanceState {
         }
     }
 
-    /// Stopped and Failed have no exits in this version. Halted is not terminal: it can still be
+    /// Stopped and Failed end an Instance's run; the only way out is back to `Starting` when the
+    /// same Instance is resumed at the next start (feature 014). Halted is not terminal: it can still be
     /// stopped (or found crashed).
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Stopped | Self::Failed)
@@ -58,6 +59,7 @@ impl InstanceState {
                 | (Halted, Running | Killed | Stopping | Failed)
                 | (Killed, Running | Halted | Stopping | Failed)
                 | (Stopping, Stopped | Failed)
+                | (Failed | Stopped, Starting)
         )
     }
 }
@@ -73,7 +75,7 @@ mod tests {
     use super::*;
     use InstanceState::*;
 
-    const ALLOWED: [(InstanceState, InstanceState); 17] = [
+    const ALLOWED: [(InstanceState, InstanceState); 19] = [
         (Starting, Running),
         (Starting, Failed),
         (Starting, Stopping),
@@ -91,6 +93,8 @@ mod tests {
         (Killed, Halted),
         (Killed, Stopping),
         (Killed, Failed),
+        (Failed, Starting),
+        (Stopped, Starting),
     ];
 
     #[test]
@@ -123,13 +127,13 @@ mod tests {
     }
 
     #[test]
-    fn terminal_states_have_no_exits_and_killed_is_not_terminal() {
+    fn terminal_states_only_exit_to_starting_and_killed_is_not_terminal() {
         for t in [Stopped, Failed] {
             assert!(t.is_terminal());
             assert!(
                 InstanceState::ALL
                     .iter()
-                    .all(|&to| !t.can_transition_to(to))
+                    .all(|&to| t.can_transition_to(to) == (to == Starting))
             );
         }
         assert!(!Killed.is_terminal());

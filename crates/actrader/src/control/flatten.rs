@@ -153,6 +153,55 @@ impl Flatten {
     }
 }
 
+/// What an interrupted sale (a kill's flatten or a manual close) turned out to be, read from the
+/// venue log under the client id stored in its intent (feature 014, FR-006). A sale is looked up,
+/// never placed a second time; whether the flatten is confirmed is decided afterwards by the
+/// position that remains, so a kill not yet confirmed stays so (and its alert active).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaleCheck {
+    /// The sale reached the venue and filled.
+    Filled,
+    /// The sale reached the venue and rests there.
+    Resting,
+    /// The sale never reached the venue; the flatten's own schedule issues the next one.
+    NotSent,
+    /// The venue refused or cancelled the sale; the flatten's schedule issues the next one.
+    Failed,
+}
+
+/// Reads the venue's answer to an interrupted sale's intent.
+pub fn verify_sale(outcome: crate::audit::execution_entry::IntentOutcome) -> SaleCheck {
+    use crate::audit::execution_entry::IntentOutcome as Outcome;
+    match outcome {
+        Outcome::Filled => SaleCheck::Filled,
+        Outcome::Placed => SaleCheck::Resting,
+        Outcome::NotPlaced => SaleCheck::NotSent,
+        Outcome::Rejected | Outcome::Cancelled => SaleCheck::Failed,
+    }
+}
+
+impl SaleCheck {
+    /// The flatten event this check stands for, given what the position holds afterwards;
+    /// `None` while the sale still rests (nothing happened yet).
+    pub fn event(self, remaining: Decimal) -> Option<Event> {
+        match self {
+            Self::Filled => Some(Event::SellFilled { remaining }),
+            Self::Resting => None,
+            Self::NotSent | Self::Failed => Some(Event::SellFailed),
+        }
+    }
+
+    /// The summary's `orders:` wording for the interrupted sale.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Filled => "sale filled; found on the venue, not repeated",
+            Self::Resting => "sale resting; found on the venue, not repeated",
+            Self::NotSent => "sale not sent before the stop; the flatten goes on, unconfirmed",
+            Self::Failed => "sale not completed; the flatten goes on, unconfirmed",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +227,30 @@ mod tests {
                 remaining: Decimal::new(i64::from(n), 4)
             }),
         ]
+    }
+
+    #[test]
+    fn an_interrupted_sale_is_looked_up_and_never_confirms_the_flatten_by_itself() {
+        use crate::audit::execution_entry::IntentOutcome as Outcome;
+        let mut flatten = Flatten::new(dec("0.001"));
+        flatten.step(Event::SellIssued, T0);
+        // Found filled with something still held: not confirmed, protection comes next.
+        let check = verify_sale(Outcome::Filled);
+        assert_eq!(check, SaleCheck::Filled);
+        flatten.step(check.event(dec("0.5")).unwrap(), T0);
+        assert!(!flatten.is_confirmed());
+        // Found resting: nothing happened yet, nothing to apply.
+        assert_eq!(verify_sale(Outcome::Placed).event(dec("1")), None);
+        // Never sent or refused: a failed sale, the flatten's schedule goes on.
+        for outcome in [Outcome::NotPlaced, Outcome::Rejected, Outcome::Cancelled] {
+            let event = verify_sale(outcome).event(dec("1"));
+            assert_eq!(event, Some(Event::SellFailed), "{outcome:?}");
+        }
+        assert!(
+            verify_sale(Outcome::NotPlaced)
+                .describe()
+                .contains("unconfirmed")
+        );
     }
 
     #[test]

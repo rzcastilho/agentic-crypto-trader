@@ -80,6 +80,63 @@ use uuid::Uuid;
 /// with 002's candle-missed grace: one constant.
 pub const LATE_AFTER: Duration = CANDLE_GRACE;
 
+/// `outcome_reason.detail` of a cycle skipped while the Instance could not run it (feature 014,
+/// data-model.md §7 `Skipped Cycle.skip_reason`): the closed value, as the Operator reads it.
+pub fn offline_skip_detail(reason: SkipReason) -> &'static str {
+    match reason {
+        SkipReason::InstanceNotRunning => "instance_not_running",
+        SkipReason::AsleepOrSuspended => "asleep_or_suspended",
+        SkipReason::NoConnectivity => "no_connectivity",
+        SkipReason::RecoveryInProgress => "recovery_in_progress",
+        SkipReason::CandleCloseLearnedLate => SKIP_CANDLE_CLOSE_LEARNED_LATE,
+        SkipReason::PreviousCycleStillRunning => SKIP_PREVIOUS_CYCLE_STILL_RUNNING,
+        SkipReason::AiSpendCapSkipped => "ai_spend_cap_skipped",
+    }
+}
+
+/// The `outcome_reason` of a Decision Record skipped for `reason`. Read back, an
+/// `instance_not_running` reason is the `NoActionReason` of the same name; the record's
+/// validation sees through that (see `Reason::as_skip_reason`).
+pub fn skipped_outcome_reason(reason: SkipReason) -> OutcomeReason {
+    OutcomeReason {
+        reason: Reason::Skipped(reason),
+        detail: offline_skip_detail(reason).to_owned(),
+    }
+}
+
+/// The `outcome_reason` of a cycle that has a start but no closing record: abandoned as
+/// `interrupted` (feature 014, data-model.md §7).
+pub fn interrupted_outcome_reason() -> OutcomeReason {
+    OutcomeReason {
+        reason: Reason::Abandoned(AbandonReason::Interrupted),
+        detail: "the process ended before the cycle's record was written".to_owned(),
+    }
+}
+
+/// `record_id` of the Decision Record of a cycle skipped while the Instance was not running:
+/// derived from the Instance and the candle's close time, so recording the same skipped cycle
+/// twice (a rerun of recovery) yields the same id and is found, not repeated (data-model.md §7
+/// `Skipped Cycle.record_id`). A well-formed UUID v7 whose time field is the close time.
+pub fn skipped_cycle_record_id(instance_id: &InstanceId, close_time: OffsetDateTime) -> InstanceId {
+    use sha2::{Digest, Sha256};
+    let millis = u64::try_from(close_time.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+    let mut digest = Sha256::new();
+    digest.update(b"actrader-skipped-cycle\n");
+    digest.update(instance_id.as_uuid().as_bytes());
+    digest.update(millis.to_be_bytes());
+    let hash = digest.finalize();
+    let mut bytes = [0u8; 16];
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    bytes[6..].copy_from_slice(&hash[..10]);
+    bytes[6] = 0x70 | (bytes[6] & 0x0f);
+    bytes[8] = 0x80 | (bytes[8] & 0x3f);
+    Uuid::from_bytes(bytes)
+        .hyphenated()
+        .to_string()
+        .parse()
+        .expect("a version 7 UUID is an Instance identifier")
+}
+
 /// What the dashboard shows of the trail: read from memory, never from disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditHead {
@@ -216,10 +273,32 @@ impl CycleGate {
     }
 }
 
+/// What the cycle task does when a liveness gap or restored connectivity asks for recovery
+/// (feature 014, FR-017): it runs `handler` on the runner, between cycles.
+pub struct GapHook {
+    pub gaps: mpsc::UnboundedReceiver<crate::recovery::Gap>,
+    pub handler: GapHandler,
+}
+
+/// The future one [`GapHandler`] call returns.
+pub type GapFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TrailError>> + Send + 'a>>;
+
+/// Runs `Recovery::run` for one gap against the runner, which the task owns.
+pub type GapHandler = Box<
+    dyn for<'a> FnMut(&'a mut CycleRunner, crate::recovery::Gap) -> GapFuture<'a> + Send + Sync,
+>;
+
 pub struct CycleRunner {
+    /// No cycle starts while it is closed (feature 014, FR-010, FR-017).
+    recovery_gate: Option<Arc<crate::recovery::RecoveryGate>>,
+    gap_hook: Option<GapHook>,
     kill: Option<Arc<KillSignal>>,
     /// Set while a cycle runs; `None` tells no one.
     gate: Option<Arc<CycleGate>>,
+    /// Where the close of the scheduled cycle now running is kept until its record is stored
+    /// (feature 014): a cycle the process ended in the middle of is found there on restart.
+    in_flight: Option<std::path::PathBuf>,
     /// The cycle now running was asked for by the Operator (`trigger = requested`).
     requested: bool,
     instance_id: InstanceId,
@@ -444,6 +523,9 @@ impl CycleRunner {
             approval_desk: None,
             kill: None,
             gate: None,
+            recovery_gate: None,
+            gap_hook: None,
+            in_flight: None,
             requested: false,
         }
     }
@@ -530,11 +612,54 @@ impl CycleRunner {
         self
     }
 
+    /// Hold every cycle while `gate` is closed, and run `hook` when recovery is asked for after a
+    /// liveness gap or restored connectivity (feature 014, FR-010, FR-017).
+    #[must_use]
+    pub fn with_recovery(
+        mut self,
+        gate: Arc<crate::recovery::RecoveryGate>,
+        hook: GapHook,
+    ) -> Self {
+        self.recovery_gate = Some(gate);
+        self.gap_hook = Some(hook);
+        self
+    }
+
+    /// Whether recovery or an offline period holds the cycles.
+    fn recovery_holds(&self) -> bool {
+        self.recovery_gate.as_ref().is_some_and(|g| g.is_closed())
+    }
+
     /// Tell `gate` while a cycle runs, so a requested cycle is refused while one does (feature 010).
     #[must_use]
     pub fn with_cycle_gate(mut self, gate: Arc<CycleGate>) -> Self {
         self.gate = Some(gate);
         self
+    }
+
+    /// Keep the close of each scheduled cycle at `path` while it runs, so a restart can tell a
+    /// cycle that was running from one that never started (feature 014, FR-014).
+    #[must_use]
+    pub fn with_in_flight_marker(mut self, path: std::path::PathBuf) -> Self {
+        self.in_flight = Some(path);
+        self
+    }
+
+    fn mark_in_flight(&self, close_time: OffsetDateTime) {
+        if let Some(path) = &self.in_flight {
+            let text = close_time
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default();
+            if let Err(error) = crate::paths::write_private_file_atomic(path, text.as_bytes()) {
+                tracing::warn!(%error, "the in-flight cycle marker was not written");
+            }
+        }
+    }
+
+    fn clear_in_flight(&self) {
+        if let Some(path) = &self.in_flight {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn killed(&self) -> bool {
@@ -892,8 +1017,16 @@ impl CycleRunner {
             // A killed Instance runs no cycle: not at this close, and not at the next.
             return Ok(Handled::Ignored);
         }
-        self.tracked(bid, async |runner| runner.run_cycle(close, None).await)
-            .await
+        let close_time = close.close_time;
+        self.mark_in_flight(close_time);
+        let handled = self
+            .tracked(bid, async |runner| runner.run_cycle(close, None).await)
+            .await;
+        // Left in place when the record could not be written: the cycle is still unaccounted for.
+        if handled.is_ok() {
+            self.clear_in_flight();
+        }
+        handled
     }
 
     /// Handle an out-of-schedule event cycle: the same team on the last close's market view, but
@@ -1481,6 +1614,20 @@ impl CycleRunner {
         self.risk.third_loss_closed_at = executor.third_loss_closed_at;
         self.risk.cooldown_until = executor.cooldown_until;
         self.risk.last_exit_fill_at = executor.last_exit_fill_at;
+        // An unsure halt is the Executor's and the Operator's to set and clear (a venue log that
+        // cannot be written, a reconcile that found the state consistent): the shared state
+        // decides it, so a clear from outside is not undone here (feature 014, FR-022).
+        let is_unsure = |halt: &crate::policy::risk_state::Halt| {
+            matches!(halt.rule, HaltRule::Unreconciled { .. })
+        };
+        self.risk.active_halts.retain(|halt| !is_unsure(halt));
+        self.risk.active_halts.extend(
+            executor
+                .active_halts
+                .iter()
+                .filter(|h| is_unsure(h))
+                .cloned(),
+        );
         let result = change(&mut self.risk);
         shared.clone_from(&self.risk);
         result
@@ -1509,6 +1656,45 @@ impl CycleRunner {
         }
         self.follow_halts();
         Ok(())
+    }
+
+    /// Bring the risk state up to `now` on a restart, so a daily reset that passed while the
+    /// Instance was down clears the daily halts and the day's counters and nothing else (feature
+    /// 014, FR-013).
+    pub fn assess_risk_for_recovery(&mut self, now: OffsetDateTime) -> Result<(), TrailError> {
+        self.assess_risk(now, None)
+    }
+
+    /// Hold entries because recovery could not explain the state (feature 014, FR-022): the
+    /// `Unreconciled` halt goes into the risk state the Executor shares, the sidecar and the
+    /// trail. Protection already resting is untouched.
+    pub fn hold_unreconciled(
+        &mut self,
+        cause: crate::policy::risk_state::UnreconciledCause,
+        now: OffsetDateTime,
+    ) -> Result<(), TrailError> {
+        let event = self.with_shared_risk(|risk| risk.hold_unreconciled(cause, now));
+        self.persist_risk();
+        let before = self.state_label;
+        self.follow_halts();
+        self.append_risk_event(&event, before, HALTED, None)
+    }
+
+    /// An Operator reconcile found the state consistent: lift the `Unreconciled` halt (and only
+    /// it). `Ok(false)` when there was none.
+    pub fn clear_unreconciled(&mut self, now: OffsetDateTime) -> Result<bool, TrailError> {
+        let Some(event) = self.with_shared_risk(|risk| risk.clear_unreconciled(now)) else {
+            return Ok(false);
+        };
+        self.persist_risk();
+        let before = self.state_label;
+        let after = if self.risk.is_halted() || self.halted {
+            HALTED
+        } else {
+            RUNNING
+        };
+        self.append_risk_event(&event, before, after, None)?;
+        Ok(true)
     }
 
     /// The daily-cap guard at `now` over what the ledger holds (feature 012, FR-011).
@@ -1728,6 +1914,11 @@ impl CycleRunner {
                             h.limit,
                             h.resume.text()
                         ),
+                        HaltRule::Unreconciled { cause } => format!(
+                            "the state is unsure ({}); resumes: only an Operator reconcile that \
+                             finds it consistent",
+                            cause.as_str()
+                        ),
                         _ => format!(
                             "{} measured {} %, limit {} %; resumes: {}",
                             h.rule.as_str(),
@@ -1894,6 +2085,90 @@ impl CycleRunner {
             allowed: AllowedOutcomes::All,
         };
         self.write_v3(record, None, None, mode, started, None)
+    }
+
+    /// Write the Decision Record of a cycle that could not run because the Instance was not
+    /// running (feature 014, data-model.md §7): outcome `Skipped` with `reason`, under a
+    /// `record_id` derived from the Instance and the close, so a rerun of recovery that finds the
+    /// record already stored has nothing to write. `view` is the market as recovery sees it;
+    /// the candle series of the offline close is not kept.
+    pub fn write_offline_cycle(
+        &mut self,
+        view: &crate::market::snapshot::MarketView,
+        close_time: OffsetDateTime,
+        record_id: InstanceId,
+        reason: SkipReason,
+    ) -> Result<(), TrailError> {
+        self.write_recovery_cycle(
+            view,
+            close_time,
+            record_id,
+            Outcome::Skipped,
+            Some(reason),
+            skipped_outcome_reason(reason),
+        )
+    }
+
+    /// Write the Decision Record of the cycle that was running when the process ended (feature
+    /// 014, FR-014): outcome `Abandoned`, reason `interrupted`. It is never replayed. The
+    /// `record_id` is derived like a skipped cycle's, so a rerun finds it stored.
+    pub fn write_abandoned_cycle(
+        &mut self,
+        view: &crate::market::snapshot::MarketView,
+        close_time: OffsetDateTime,
+        record_id: InstanceId,
+    ) -> Result<(), TrailError> {
+        self.write_recovery_cycle(
+            view,
+            close_time,
+            record_id,
+            Outcome::Abandoned,
+            None,
+            interrupted_outcome_reason(),
+        )
+    }
+
+    fn write_recovery_cycle(
+        &mut self,
+        view: &crate::market::snapshot::MarketView,
+        close_time: OffsetDateTime,
+        record_id: InstanceId,
+        outcome: Outcome,
+        skip_reason: Option<SkipReason>,
+        outcome_reason: OutcomeReason,
+    ) -> Result<(), TrailError> {
+        let now = self.clock.now();
+        let cycle_time = now.max(close_time);
+        let mut record = self.skeleton(
+            &CandleClose {
+                close_time,
+                view: view.clone(),
+                series: Vec::new(),
+                candles: Default::default(),
+            },
+            cycle_time,
+            outcome == Outcome::Skipped,
+            close_time
+                + time::Duration::seconds(
+                    i64::try_from(self.interval.duration().as_secs()).unwrap_or(0),
+                ),
+        );
+        record.record_id = record_id;
+        record.outcome = outcome;
+        record.skip_reason = skip_reason;
+        record.outcome_reason = Some(outcome_reason);
+        let stored = DecisionRecordV4::new(
+            DecisionRecordV3::new(
+                record,
+                Vec::new(),
+                Some(NO_POLICY_EVALUATION.to_owned()),
+                Some(self.risk.summary()),
+            ),
+            None,
+            AllowedOutcomes::All,
+            None,
+        );
+        self.trail().append_decision_v4(&stored).map(|_| ())
     }
 
     /// The record of a cycle that has decided nothing yet.
@@ -2539,6 +2814,7 @@ impl CycleTask {
         let handle = tokio::spawn(
             async move {
                 let mut events_open = true;
+                let mut gap_hook = runner.gap_hook.take();
                 'closes: loop {
                     // A resume request is applied between cycles, at the next risk evaluation.
                     let next = tokio::select! {
@@ -2563,6 +2839,22 @@ impl CycleTask {
                             }
                             continue 'closes;
                         }
+                        Some(gap) = async {
+                            match gap_hook.as_mut() {
+                                Some(hook) => hook.gaps.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let hook = gap_hook.as_mut().expect("a gap came from the hook");
+                            if let Err(error) = (hook.handler)(&mut runner, gap).await {
+                                tracing::error!(%error, "recovery could not write its records; the cycle runner stopped");
+                                if let Some(on_halt) = on_halt.take() {
+                                    on_halt(&error);
+                                }
+                                break 'closes;
+                            }
+                            continue 'closes;
+                        }
                         Some(()) = cycle_requests.recv() => Next::Requested,
                         close = closes.recv() => match close {
                             Some(close) => Next::Close(Box::new(close)),
@@ -2576,6 +2868,12 @@ impl CycleTask {
                             }
                         },
                     };
+                    // No cycle runs while recovery or an offline period holds them: a close that
+                    // falls in it is recorded as skipped by the recovery that ends it, never run
+                    // late (FR-016, FR-017).
+                    if runner.recovery_holds() {
+                        continue 'closes;
+                    }
                     // Closes that arrive while this cycle runs wait here and are recorded as
                     // skipped once the running cycle's record is written (FR-004).
                     let mut overlapped = Vec::new();
@@ -2649,5 +2947,72 @@ impl CycleTask {
     pub async fn finish(self) -> Option<CycleRunner> {
         self.handle.abort();
         self.handle.await.ok()
+    }
+}
+
+#[cfg(test)]
+mod offline_skip_tests {
+    use super::*;
+    use crate::ids::SequenceIdGenerator;
+    use time::macros::datetime;
+
+    #[test]
+    fn a_skipped_cycle_has_one_record_id_per_instance_and_close() {
+        let ids = SequenceIdGenerator::new();
+        let (a, b) = (ids.next_id(), ids.next_id());
+        let close = datetime!(2026-12-30 12:00:00 UTC);
+        let id = skipped_cycle_record_id(&a, close);
+        assert_eq!(id, skipped_cycle_record_id(&a, close));
+        assert_ne!(id, skipped_cycle_record_id(&b, close));
+        assert_ne!(
+            id,
+            skipped_cycle_record_id(&a, close + time::Duration::minutes(5))
+        );
+        // Sorts by the candle close, like the other v7 identifiers.
+        assert!(id < skipped_cycle_record_id(&a, close + time::Duration::minutes(5)));
+        assert_eq!(id.as_uuid().get_version_num(), 7);
+    }
+
+    #[test]
+    fn the_offline_skip_reasons_are_the_closed_values_of_the_data_model() {
+        let named: Vec<&str> = [
+            SkipReason::InstanceNotRunning,
+            SkipReason::AsleepOrSuspended,
+            SkipReason::NoConnectivity,
+            SkipReason::RecoveryInProgress,
+        ]
+        .map(offline_skip_detail)
+        .to_vec();
+        assert_eq!(
+            named,
+            [
+                "instance_not_running",
+                "asleep_or_suspended",
+                "no_connectivity",
+                "recovery_in_progress"
+            ]
+        );
+        for reason in [
+            SkipReason::InstanceNotRunning,
+            SkipReason::AsleepOrSuspended,
+            SkipReason::NoConnectivity,
+            SkipReason::RecoveryInProgress,
+        ] {
+            assert!(reason.is_offline_skip());
+            let text = serde_json::to_string(&skipped_outcome_reason(reason)).unwrap();
+            let back: OutcomeReason = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.reason.as_skip_reason(), Some(reason), "{text}");
+        }
+        assert!(!SkipReason::CandleCloseLearnedLate.is_offline_skip());
+    }
+
+    #[test]
+    fn an_interrupted_cycle_is_an_abandoned_outcome() {
+        let reason = interrupted_outcome_reason();
+        assert_eq!(reason.reason, Reason::Abandoned(AbandonReason::Interrupted));
+        let text = serde_json::to_string(&reason).unwrap();
+        assert!(text.contains("\"reason\":\"interrupted\""), "{text}");
+        let back: OutcomeReason = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, reason);
     }
 }

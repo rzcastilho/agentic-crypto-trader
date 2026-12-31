@@ -216,12 +216,12 @@ impl Rig {
     fn record(&self) -> DecisionRecordV2 {
         let lines: Vec<String> = read_lines(&self.trail)
             .into_iter()
-            .filter(|l| Envelope::parse(l).unwrap().v == 9 && l.contains("\"outcome\""))
+            .filter(|l| Envelope::parse(l).unwrap().v == 10 && l.contains("\"outcome\""))
             .collect();
         assert_eq!(lines.len(), 1, "exactly one outcome per close");
         let envelope = Envelope::parse(&lines[0]).unwrap();
         assert!(envelope.hash_matches());
-        assert_eq!(envelope.v, 9);
+        assert_eq!(envelope.v, 10);
         decode_decision_v4(&envelope).unwrap().base.base
     }
 
@@ -419,7 +419,8 @@ async fn open_position(rig: &mut Rig) -> Exec {
         Arc::new(exchange),
         rig.clock.clone(),
         Arc::new(SequenceIdGenerator::new()),
-        FaultPlan::none(),
+        // The entry's record reference is synthetic: no Decision Record is stored (FR-006).
+        FaultPlan::none().without_decision_check(),
         halt,
         ticks_in,
         closes_in,

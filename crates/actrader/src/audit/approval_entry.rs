@@ -46,6 +46,9 @@ pub enum StatusReason {
     ReCheckFailed,
     /// The kill switch cancelled the request (format 7, feature 010).
     KillSwitch,
+    /// The Instance restarted while the request was pending, so it was cancelled (format 10,
+    /// feature 014).
+    InstanceRestarted,
 }
 
 /// Where a `control_attempt` text came from.
@@ -301,5 +304,20 @@ impl ApprovalEntry {
         };
         entry.validate()?;
         Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod instance_restarted_tests {
+    use super::StatusReason;
+
+    #[test]
+    fn the_restart_cancel_reason_is_stored_as_instance_restarted() {
+        let text = serde_json::to_string(&StatusReason::InstanceRestarted).unwrap();
+        assert_eq!(text, "\"instance_restarted\"");
+        assert_eq!(
+            serde_json::from_str::<StatusReason>(&text).unwrap(),
+            StatusReason::InstanceRestarted
+        );
     }
 }

@@ -10,8 +10,8 @@ use actrader::alerts::describe::{DescriptionFields, describe};
 use actrader::alerts::evaluator::AlertEvaluator;
 use actrader::alerts::fold::{AccountState, ClearReason};
 use actrader::alerts::sources::{
-    BacktestEvent, IgnoredAttempt, LimitShare, SourceSnapshot, SpendReading, TradeEvent,
-    TradeEventKind,
+    BacktestEvent, IgnoredAttempt, LimitShare, RecoveryEvent, SourceSnapshot, SpendReading,
+    TradeEvent, TradeEventKind,
 };
 use actrader::alerts::store::AccountStore;
 use actrader::alerts::{AlertType, Scope, Severity};
@@ -190,6 +190,17 @@ fn cases() -> Vec<(AlertType, Setup, Setup)> {
                 s.backtests_finished = vec![BacktestEvent {
                     backtest_id: "bt-1".into(),
                     trail_seq: 11,
+                }]
+            },
+            reset,
+        ),
+        (
+            AlertType::InstanceRecovered,
+            |s| {
+                s.recoveries = vec![RecoveryEvent {
+                    summary_id: "sum-1".into(),
+                    offline_seconds: 600,
+                    trail_seq: 13,
                 }]
             },
             reset,
@@ -384,6 +395,8 @@ fn later_phase_types_have_their_fixed_severity() {
         (AlertType::ContentGuardBlocked, Severity::Warning),
         (AlertType::DailySummary, Severity::Info),
         (AlertType::AlertStoreUnwritable, Severity::ActionRequired),
+        // Raised from the sibling check of T079; the account-scoped row is asserted below.
+        (AlertType::InstanceStoppedUnexpectedly, Severity::Warning),
     ];
     for (alert_type, severity) in table {
         assert_eq!(alert_type.severity(), severity, "{alert_type}");
@@ -397,4 +410,143 @@ fn later_phase_types_have_their_fixed_severity() {
     for t in AlertType::ALL {
         assert!(covered.contains(&t), "{t} is not covered");
     }
+}
+
+fn stopped(id: actrader::ids::InstanceId) -> actrader::recovery::siblings::Stopped {
+    actrader::recovery::siblings::Stopped {
+        id,
+        pair: "BTC/USDT".to_owned(),
+        offline_since: time::macros::datetime!(2026-12-30 08:00:00 UTC),
+    }
+}
+
+/// data-model.md section 14: `instance_stopped_unexpectedly` is a Warning in the account scope,
+/// its subject is the failed Instance, and one failed Instance is one alert however often it is
+/// seen. (Clearing it when the Instance runs again is the evaluator wiring of T079.)
+#[test]
+fn an_unexpectedly_stopped_instance_raises_one_account_scoped_warning_named_by_the_failed_instance()
+{
+    let rig = Rig::new();
+    let failed = rig.h.ids.next_id();
+    rig.set(|s| s.stopped_unexpectedly = vec![stopped(failed)]);
+    let state = rig.evaluate();
+    let alerts = state.alerts_in_order();
+    assert_eq!(alerts.len(), 1);
+    let alert = alerts[0];
+    assert_eq!(alert.key.alert_type, AlertType::InstanceStoppedUnexpectedly);
+    assert_eq!(alert.key.scope, Scope::Account);
+    assert_eq!(alert.key.subject, failed.to_string());
+    assert_eq!(alert.severity, Severity::Warning);
+    let fields: DescriptionFields = serde_json::from_value(alert.description.clone()).unwrap();
+    assert_eq!(fields.alert_type(), AlertType::InstanceStoppedUnexpectedly);
+    assert!(!describe(&fields).is_empty());
+
+    rig.h.advance(std::time::Duration::from_secs(60));
+    rig.evaluate();
+    assert_eq!(rig.raised_entries(), 1, "seen again, not raised again");
+
+    // A second failed Instance is a second alert; the first is not raised again.
+    let other = rig.h.ids.next_id();
+    rig.set(|s| s.stopped_unexpectedly = vec![stopped(failed), stopped(other)]);
+    rig.evaluate();
+    assert_eq!(rig.raised_entries(), 2);
+}
+
+#[test]
+fn a_finished_recovery_raises_one_info_alert_born_resolved_from_its_typed_fields() {
+    use actrader::alerts::sources::{instance_recovered_event, raise_instance_recovered};
+    use actrader::audit::record::{
+        DetectedBy, OfflinePeriod, OfflineReason, RecoverySummary, SummaryApprovals,
+        SummarySettings, SummarySkipped,
+    };
+    use actrader::domain::state::InstanceState;
+    use time::macros::datetime;
+
+    let rig = Rig::new();
+    let at = datetime!(2026-12-30 09:03:41 UTC);
+    let period = OfflinePeriod {
+        period_id: rig.h.ids.next_id(),
+        since: datetime!(2026-12-30 09:00:15 UTC),
+        until: at,
+        duration_s: 206,
+        reason: OfflineReason::InstanceNotRunning,
+        missed_cycles: 3,
+        detected_by: DetectedBy::Start,
+    };
+    let summary = RecoverySummary {
+        summary_id: rig.h.ids.next_id(),
+        run_id: rig.h.ids.next_id(),
+        how_stopped: "unexpectedly".into(),
+        offline_period_ref: Some(period.period_id),
+        state_reached: InstanceState::Running,
+        state_reason: "recovered".into(),
+        position_change: "none".into(),
+        fills_found: vec![],
+        protection: None,
+        orders: vec![],
+        approvals: SummaryApprovals {
+            expired: vec![],
+            cancelled: vec![],
+        },
+        skipped: SummarySkipped {
+            total: 3,
+            first: None,
+            last: None,
+            individually_recorded: 3,
+        },
+        settings: SummarySettings {
+            resumed: true,
+            not_applied: vec![],
+        },
+        reset_while_down: false,
+        partial_records: vec![],
+        unreconciled: vec![],
+        pending: vec![],
+        action_needed: None,
+        part: 1,
+    };
+    let event = instance_recovered_event(&summary, Some(&period), 40);
+    assert_eq!(event.summary_id, summary.summary_id.to_string());
+    assert_eq!(event.offline_seconds, 206);
+    let label = Some(json!({"name": "alpha", "mode": "paper", "pair": "BTC/USDT"}));
+    let ids = rig.h.ids.clone();
+    let raise = || {
+        raise_instance_recovered(
+            &rig.store,
+            ids.as_ref(),
+            rig.instance,
+            "BTC/USDT",
+            label.clone(),
+            event.clone(),
+        )
+        .expect("raise")
+    };
+    assert!(raise(), "the first call appends the alert");
+    assert!(!raise(), "a rerun finds it recorded and appends nothing");
+    assert_eq!(rig.raised_entries(), 1);
+
+    let state = rig.store.snapshot().expect("snapshot");
+    let alerts: Vec<_> = state
+        .alerts
+        .values()
+        .filter(|a| a.key.alert_type == AlertType::InstanceRecovered)
+        .collect();
+    assert_eq!(alerts.len(), 1);
+    let alert = alerts[0];
+    assert_eq!(alert.severity, Severity::Info);
+    assert_eq!(alert.key.scope, Scope::Instance(rig.instance));
+    assert_eq!(alert.key.subject, summary.summary_id.to_string());
+    assert!(alert.cleared_at.is_some(), "a point event is born resolved");
+    assert!(!state.active.contains_key(&alert.key));
+    let fields: DescriptionFields =
+        serde_json::from_value(alert.description.clone()).expect("typed description");
+    assert_eq!(
+        fields,
+        DescriptionFields::InstanceRecovered {
+            pair: "BTC/USDT".into(),
+            offline_seconds: 206,
+        }
+    );
+    assert!(describe(&fields).contains("206 seconds"));
+    assert_eq!(alert.link, format!("/instances/{}#recovery", rig.instance));
 }

@@ -6,6 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use time::{OffsetDateTime, UtcOffset};
+use uuid::Uuid;
 
 use rust_decimal::Decimal;
 
@@ -13,21 +14,25 @@ use super::RECORD_FORMAT_V1;
 pub use super::approval_entry::*;
 pub use super::execution_entry::*;
 pub use super::operator_action::{
-    ActionValues, AiSpendChange, KillDetail, OPERATOR_ACTION_ENTRY_V1, OPERATOR_ACTION_ENTRY_V2,
-    OPERATOR_ACTION_ENTRY_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION,
-    OPERATOR_ACTION_ENVELOPE_VERSION_V2, OPERATOR_ACTION_ENVELOPE_VERSION_V3, OperatorActionEntry,
-    OperatorDecisionRef, Refusal, SettingsChange, SettingsChangeKind, SettingsPromoted,
-    envelope_version_for,
+    ActionValues, AiSpendChange, HowGiven, KillDetail, OPERATOR_ACTION_ENTRY_V1,
+    OPERATOR_ACTION_ENTRY_V2, OPERATOR_ACTION_ENTRY_V4, OPERATOR_ACTION_ENTRY_VERSION,
+    OPERATOR_ACTION_ENVELOPE_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION_V2,
+    OPERATOR_ACTION_ENVELOPE_VERSION_V3, OPERATOR_ACTION_ENVELOPE_VERSION_V4, OperatorActionEntry,
+    OperatorDecisionRef, RecoveryAction, RecoveryActionEntry, Refusal, SettingsChange,
+    SettingsChangeKind, SettingsPromoted, StartChoice, StartDifference, envelope_version_for,
 };
+pub use super::quarantine::Store as QuarantineStore;
+use super::quarantine::{LastValid, Quarantined};
 pub use super::spend_entry::*;
 use crate::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
 pub use crate::agents::strategy_profiles::StrategyChoice;
 use crate::agents::strategy_profiles::StrategyProfile;
 use crate::approval::request::RequestId;
+use crate::domain::state::InstanceState;
 use crate::gateway::usage::{ModelUsage, UsageOutcome};
 use crate::ids::InstanceId;
 use crate::policy::PolicyEvaluation;
-use crate::policy::input::decimal_opt;
+use crate::policy::input::{decimal, decimal_opt};
 use crate::policy::risk_state::{
     HaltRule, PeakChoice, ResumeCondition, RiskEventKind, RiskStateSummary,
 };
@@ -382,6 +387,29 @@ pub enum SkipReason {
     /// The daily AI spend cap is reached and no position is open: no agent was invoked (012).
     /// Named apart from [`NoActionReason::DailySpendCapReached`]: `Reason` is untagged.
     AiSpendCapSkipped,
+    /// The candle closed while the Instance was not running (format 10, feature 014). Shares its
+    /// name with [`NoActionReason::InstanceNotRunning`]: read back, the outcome reason is that
+    /// one, and [`Reason::as_skip_reason`] sees through it.
+    InstanceNotRunning,
+    /// The candle closed while the machine was asleep or suspended (format 10).
+    AsleepOrSuspended,
+    /// The candle closed while the connection to the venue was down (format 10).
+    NoConnectivity,
+    /// The candle closed while a recovery was still running (format 10).
+    RecoveryInProgress,
+}
+
+impl SkipReason {
+    /// Written only from format 10 (feature 014, data-model.md §7 `Skipped Cycle.skip_reason`).
+    pub fn is_offline_skip(self) -> bool {
+        matches!(
+            self,
+            Self::InstanceNotRunning
+                | Self::AsleepOrSuspended
+                | Self::NoConnectivity
+                | Self::RecoveryInProgress
+        )
+    }
 }
 
 /// Why a cycle ended with no action (data-model.md §1 `NoActionReason`).
@@ -440,6 +468,9 @@ pub enum AbandonReason {
     RequestRefusedSecretInContent,
     /// The Operator's kill switch abandoned the cycle (format 7, feature 010).
     Kill,
+    /// The cycle has a start but no closing record: the process ended in the middle of it
+    /// (format 10, feature 014, data-model.md §7).
+    Interrupted,
 }
 
 /// The one reason of a v1 record read through the v2 view; never stored in a v2 record.
@@ -470,6 +501,21 @@ pub enum Reason {
     Skipped(SkipReason),
     Legacy(LegacyReason),
     Approval(ApprovalReason),
+}
+
+impl Reason {
+    /// The skip reason this reason stands for. `instance_not_running` is both a
+    /// [`NoActionReason`] and a [`SkipReason`]; the untagged text reads back as the former, so a
+    /// skipped record's reason is matched through here rather than by variant.
+    pub fn as_skip_reason(self) -> Option<SkipReason> {
+        match self {
+            Self::Skipped(why) => Some(why),
+            Self::NoAction(NoActionReason::InstanceNotRunning) => {
+                Some(SkipReason::InstanceNotRunning)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// `outcome_reason`: the closed reason plus free `detail` (e.g. which agent failed and why).
@@ -885,6 +931,11 @@ pub const RECORD_FORMAT_V8: u32 = 8;
 /// `ai_spend_event` and `ai_spend_skip` entries, and the `operator_action` body v3. Same in-memory
 /// type.
 pub const RECORD_FORMAT_V9: u32 = 9;
+/// Format 9 plus restart and recovery (feature 014): the `recovery` entry kind, the `order_intent`
+/// and `intent_resolved` execution events, the `operator_action` body v4, the offline skip
+/// reasons, the abandon reason `interrupted` and the approval cancel reason `instance_restarted`.
+/// Same in-memory type.
+pub const RECORD_FORMAT_V10: u32 = 10;
 
 /// Which outcomes a cycle may produce (`DecisionRecordV4.allowed_outcomes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1007,14 +1058,14 @@ impl DecisionRecordV4 {
         self
     }
 
-    /// A record about to be written: format 9.
+    /// A record about to be written: format 10.
     pub fn new(
         mut base: DecisionRecordV3,
         event_reference_bid: Option<Decimal>,
         allowed_outcomes: AllowedOutcomes,
         discard: Option<Discard>,
     ) -> Self {
-        base.base.versions.record_format = RECORD_FORMAT_V9;
+        base.base.versions.record_format = RECORD_FORMAT_V10;
         let choice = StrategyChoice::default();
         base.base.versions.strategy_profile = choice.profile().id();
         Self {
@@ -1062,10 +1113,11 @@ impl DecisionRecordV4 {
                 | RECORD_FORMAT_V7
                 | RECORD_FORMAT_V8
                 | RECORD_FORMAT_V9
+                | RECORD_FORMAT_V10
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 4, 5, 6, 7, 8 or 9",
+                "must be 4, 5, 6, 7, 8, 9 or 10",
             ));
         }
         self.validate_format_7()?;
@@ -1340,6 +1392,384 @@ impl RiskEventEntry {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Recovery entries (feature 014, contracts/record-formats.md, data-model.md §6-§12)
+// ---------------------------------------------------------------------------------------------
+
+/// `RecoveryEntry.v`: the record format that introduced the entry.
+pub const RECOVERY_ENTRY_VERSION: u32 = 10;
+
+/// Envelope `v` of a `recovery` entry. Like the other non-decision kinds it does not hold the
+/// decision format back: a decision written after it may be of any format from 10 on, and the
+/// verifier does not order it against the decisions (see `verify::run`).
+pub const RECOVERY_ENVELOPE_VERSION: u32 = 10;
+
+/// The body `kind` of a `recovery` entry.
+pub const RECOVERY_KIND: &str = "recovery";
+
+/// Why an Instance was offline (data-model.md §6 `Offline Period.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineReason {
+    InstanceNotRunning,
+    AsleepOrSuspended,
+    NoConnectivity,
+    StoppedNormally,
+}
+
+/// How the offline period was noticed (data-model.md §6 `Offline Period.detected_by`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectedBy {
+    Start,
+    LivenessGap,
+    Freshness,
+}
+
+/// `recovery/offline_period`: written closed when reconciliation succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflinePeriod {
+    pub period_id: InstanceId,
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub until: OffsetDateTime,
+    pub duration_s: u64,
+    pub reason: OfflineReason,
+    pub missed_cycles: u64,
+    pub detected_by: DetectedBy,
+}
+
+/// How a reconciliation attempt ended (data-model.md §8 `Reconciliation Result.status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationStatus {
+    Consistent,
+    Corrected,
+    Unexplained,
+    PendingNoConnectivity,
+}
+
+/// An intent recovery resolved from the venue log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedIntent {
+    pub intent_id: InstanceId,
+    pub client_id: String,
+    pub outcome: IntentOutcome,
+}
+
+/// A fill found in the candles of the offline period, keyed by the resting order's client id and
+/// the candle's close time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineFill {
+    pub client_id: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub close_time: OffsetDateTime,
+    #[serde(with = "decimal")]
+    pub quantity: Decimal,
+    #[serde(with = "decimal")]
+    pub price: Decimal,
+}
+
+/// What recovery did about the position's protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionAction {
+    Confirmed,
+    Placed,
+    Amended,
+    Sold,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectionOutcome {
+    pub action: ProtectionAction,
+    pub client_id: String,
+}
+
+/// A figure the records and the venue disagree on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconciliationDifference {
+    pub field: String,
+    pub records: String,
+    pub venue: String,
+}
+
+/// `recovery/reconciliation`: one attempt (data-model.md §8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reconciliation {
+    /// Attributes the attempt only; it changes per process start.
+    pub run_id: InstanceId,
+    pub attempt: u32,
+    pub status: ReconciliationStatus,
+    pub resolved_intents: Vec<ResolvedIntent>,
+    pub offline_fills: Vec<OfflineFill>,
+    pub protection: Option<ProtectionOutcome>,
+    pub cancelled_orphans: Vec<String>,
+    /// Ids of the correction entries appended.
+    pub corrections: Vec<InstanceId>,
+    pub differences: Vec<ReconciliationDifference>,
+}
+
+/// A setting the Operator asked for that is not yet in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingNotApplied {
+    pub field: String,
+    pub requested: String,
+    pub in_force: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryApprovals {
+    pub expired: Vec<String>,
+    pub cancelled: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummarySkipped {
+    pub total: u64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub first: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last: Option<OffsetDateTime>,
+    pub individually_recorded: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummarySettings {
+    pub resumed: bool,
+    pub not_applied: Vec<SettingNotApplied>,
+}
+
+/// `recovery/summary` (data-model.md §9). Part 2 is appended when a pending reconciliation later
+/// succeeds. It holds no credentials and no balance beyond the Instance's allocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverySummary {
+    pub summary_id: InstanceId,
+    pub run_id: InstanceId,
+    pub how_stopped: String,
+    pub offline_period_ref: Option<InstanceId>,
+    pub state_reached: InstanceState,
+    pub state_reason: String,
+    pub position_change: String,
+    pub fills_found: Vec<OfflineFill>,
+    pub protection: Option<ProtectionOutcome>,
+    pub orders: Vec<String>,
+    pub approvals: SummaryApprovals,
+    pub skipped: SummarySkipped,
+    pub settings: SummarySettings,
+    pub reset_while_down: bool,
+    pub partial_records: Vec<String>,
+    pub unreconciled: Vec<String>,
+    pub pending: Vec<String>,
+    /// The `action needed:` line; `None` when nothing is needed.
+    pub action_needed: Option<String>,
+    /// `1`, or `2` when a pending reconciliation later succeeded.
+    pub part: u8,
+}
+
+/// `recovery/skipped_aggregate`: the skipped cycles past the 288th, as one entry (data-model.md §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkippedAggregate {
+    pub count: u64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub first_close: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_close: OffsetDateTime,
+    pub reason: SkipReason,
+}
+
+/// `recovery/partial_record_discarded` (data-model.md §10): a torn final record was set aside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialRecordDiscarded {
+    pub store: QuarantineStore,
+    /// The quarantine file's path as written.
+    pub quarantine_file: String,
+    pub byte_len: u64,
+    pub last_valid_record_id: Option<String>,
+    pub last_valid_seq: Option<u64>,
+}
+
+impl PartialRecordDiscarded {
+    /// The entry for what [`quarantine_torn_tail`](super::quarantine::quarantine_torn_tail) set
+    /// aside.
+    pub fn from_quarantined(quarantined: &Quarantined) -> Self {
+        let (last_valid_record_id, last_valid_seq) = match &quarantined.last_valid {
+            Some(LastValid::RecordId(id)) => (Some(id.clone()), None),
+            Some(LastValid::Seq(seq)) => (None, Some(*seq)),
+            None => (None, None),
+        };
+        Self {
+            store: quarantined.store,
+            quarantine_file: quarantined.quarantine_file.display().to_string(),
+            byte_len: quarantined.byte_len,
+            last_valid_record_id,
+            last_valid_seq,
+        }
+    }
+}
+
+/// `recovery/superseded` (data-model.md §12): a fresh start replaced this Instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Superseded {
+    pub by: InstanceId,
+}
+
+/// `recovery/abandoned_by_fresh_start` (data-model.md §12): the position left open when the
+/// Instance was superseded. It realises no P&L and is never closed later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbandonedByFreshStart {
+    pub position_id: Uuid,
+    #[serde(with = "decimal")]
+    pub quantity: Decimal,
+    #[serde(with = "decimal")]
+    pub avg_entry: Decimal,
+    pub last_price_display: String,
+}
+
+/// The `event` of a `recovery` entry and its own fields. An unknown `event` does not parse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+// One entry is built and written at a time, so the size gap costs nothing.
+#[allow(clippy::large_enum_variant)]
+pub enum RecoveryEvent {
+    OfflinePeriod(OfflinePeriod),
+    Reconciliation(Reconciliation),
+    Summary(RecoverySummary),
+    SkippedAggregate(SkippedAggregate),
+    PartialRecordDiscarded(PartialRecordDiscarded),
+    Superseded(Superseded),
+    AbandonedByFreshStart(AbandonedByFreshStart),
+}
+
+impl RecoveryEvent {
+    /// The `event` name as stored.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::OfflinePeriod(_) => "offline_period",
+            Self::Reconciliation(_) => "reconciliation",
+            Self::Summary(_) => "summary",
+            Self::SkippedAggregate(_) => "skipped_aggregate",
+            Self::PartialRecordDiscarded(_) => "partial_record_discarded",
+            Self::Superseded(_) => "superseded",
+            Self::AbandonedByFreshStart(_) => "abandoned_by_fresh_start",
+        }
+    }
+}
+
+/// One `recovery` entry (`kind = "recovery"`, envelope `v = 10`, body `v = 10`), stored as one
+/// flat JSON object: the common fields and the `event` tag with that event's fields. An unknown
+/// `event` or an unknown field is a format error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryEntry {
+    pub kind: String,
+    pub v: u32,
+    pub record_id: InstanceId,
+    pub instance_id: InstanceId,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    #[serde(flatten)]
+    pub event: RecoveryEvent,
+}
+
+impl RecoveryEntry {
+    pub fn new(
+        record_id: InstanceId,
+        instance_id: InstanceId,
+        at: OffsetDateTime,
+        event: RecoveryEvent,
+    ) -> Self {
+        Self {
+            kind: RECOVERY_KIND.to_owned(),
+            v: RECOVERY_ENTRY_VERSION,
+            record_id,
+            instance_id,
+            at,
+            event,
+        }
+    }
+
+    /// The rules that need only this entry.
+    pub fn validate(&self) -> Result<(), RecordError> {
+        if self.kind != RECOVERY_KIND {
+            return Err(RecordError::new("kind", "must be recovery"));
+        }
+        if self.v != RECOVERY_ENTRY_VERSION {
+            return Err(RecordError::new("v", "must be 10"));
+        }
+        require_utc("at", self.at)?;
+        match &self.event {
+            RecoveryEvent::OfflinePeriod(period) => {
+                require_utc("since", period.since)?;
+                require_utc("until", period.until)?;
+                if period.until < period.since {
+                    return Err(RecordError::new("until", "must not be before since"));
+                }
+            }
+            RecoveryEvent::Reconciliation(run) if run.attempt < 1 => {
+                return Err(RecordError::new("attempt", "starts at 1"));
+            }
+            RecoveryEvent::Summary(summary) if !matches!(summary.part, 1 | 2) => {
+                return Err(RecordError::new("part", "must be 1 or 2"));
+            }
+            RecoveryEvent::SkippedAggregate(aggregate) => {
+                if aggregate.last_close < aggregate.first_close {
+                    return Err(RecordError::new(
+                        "last_close",
+                        "must not be before first_close",
+                    ));
+                }
+                if !aggregate.reason.is_offline_skip() {
+                    return Err(RecordError::new("reason", "must be an offline skip reason"));
+                }
+            }
+            RecoveryEvent::PartialRecordDiscarded(discarded) => {
+                if discarded.byte_len == 0 {
+                    return Err(RecordError::new("byte_len", "must be at least 1"));
+                }
+                if discarded.last_valid_record_id.is_some() && discarded.last_valid_seq.is_some() {
+                    return Err(RecordError::new(
+                        "last_valid_seq",
+                        "names the last valid record by id or by seq, not both",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Validate, then serialise to the compact JSON stored in the envelope.
+    pub fn to_json(&self) -> Result<String, RecordError> {
+        self.validate()?;
+        serde_json::to_string(self)
+            .map_err(|e| RecordError::new("recovery", format!("cannot be serialised: {e}")))
+    }
+
+    /// Read a stored entry. An unknown `event`, an unknown field or a missing field is an error.
+    pub fn from_json(text: &str) -> Result<Self, RecordError> {
+        let entry: Self =
+            serde_json::from_str(text).map_err(|e| RecordError::new("recovery", e.to_string()))?;
+        entry.validate()?;
+        Ok(entry)
+    }
+}
+
 impl SizedTradeProposal {
     fn validate(&self) -> Result<(), RecordError> {
         if self.revision > 1 {
@@ -1412,10 +1842,11 @@ impl DecisionRecordV2 {
                 | RECORD_FORMAT_V7
                 | RECORD_FORMAT_V8
                 | RECORD_FORMAT_V9
+                | RECORD_FORMAT_V10
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 2, 3, 4, 5, 6, 7, 8 or 9",
+                "must be 2, 3, 4, 5, 6, 7, 8, 9 or 10",
             ));
         }
         self.validate_providers()?;
@@ -1493,13 +1924,36 @@ impl DecisionRecordV2 {
             }
             (Outcome::NoAction, Some(Reason::NoAction(_))) => true,
             (Outcome::Abandoned, Some(Reason::Abandoned(_))) => true,
-            (Outcome::Skipped, Some(Reason::Skipped(why))) => Some(why) == self.skip_reason,
+            (Outcome::Skipped, Some(reason)) => reason.as_skip_reason() == self.skip_reason,
             _ => false,
         };
         if !fits {
             return Err(RecordError::new(
                 "outcome_reason",
                 "must be a reason of the set that belongs to the outcome (none for entry_proposed)",
+            ));
+        }
+        self.validate_format_10()
+    }
+
+    /// What exists from format 10 only: the offline skip reasons and the `interrupted` abandon.
+    fn validate_format_10(&self) -> Result<(), RecordError> {
+        if self.versions.record_format >= RECORD_FORMAT_V10 {
+            return Ok(());
+        }
+        if self.skip_reason.is_some_and(SkipReason::is_offline_skip) {
+            return Err(RecordError::new(
+                "skip_reason",
+                "is written only in a format 10 or later record",
+            ));
+        }
+        if matches!(
+            self.outcome_reason.as_ref().map(|r| r.reason),
+            Some(Reason::Abandoned(AbandonReason::Interrupted))
+        ) {
+            return Err(RecordError::new(
+                "outcome_reason",
+                "interrupted is written only in a format 10 or later record",
             ));
         }
         Ok(())
@@ -1987,5 +2441,289 @@ mod tests {
         let mut value = serde_json::to_value(correction()).unwrap();
         value.as_object_mut().unwrap().remove("corrects_record_id");
         assert!(serde_json::from_value::<Correction>(value).is_err());
+    }
+}
+
+/// Format 10 additions (feature 014): the `recovery` entry and the offline skip reasons.
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::ids::{IdGenerator, SequenceIdGenerator};
+    use time::macros::datetime;
+
+    const AT: OffsetDateTime = datetime!(2026-12-30 12:00:00 UTC);
+
+    fn events(ids: &SequenceIdGenerator) -> Vec<RecoveryEvent> {
+        let summary_state = InstanceState::Running;
+        vec![
+            RecoveryEvent::OfflinePeriod(OfflinePeriod {
+                period_id: ids.next_id(),
+                since: AT - time::Duration::hours(1),
+                until: AT,
+                duration_s: 3600,
+                reason: OfflineReason::AsleepOrSuspended,
+                missed_cycles: 12,
+                detected_by: DetectedBy::LivenessGap,
+            }),
+            RecoveryEvent::Reconciliation(Reconciliation {
+                run_id: ids.next_id(),
+                attempt: 1,
+                status: ReconciliationStatus::Corrected,
+                resolved_intents: vec![ResolvedIntent {
+                    intent_id: ids.next_id(),
+                    client_id: "act-1".into(),
+                    outcome: IntentOutcome::NotPlaced,
+                }],
+                offline_fills: vec![OfflineFill {
+                    client_id: "act-2".into(),
+                    close_time: AT,
+                    quantity: Decimal::new(5, 1),
+                    price: Decimal::from(100),
+                }],
+                protection: Some(ProtectionOutcome {
+                    action: ProtectionAction::Placed,
+                    client_id: "act-3".into(),
+                }),
+                cancelled_orphans: vec!["act-4".into()],
+                corrections: vec![ids.next_id()],
+                differences: vec![ReconciliationDifference {
+                    field: "quantity".into(),
+                    records: "1".into(),
+                    venue: "0.5".into(),
+                }],
+            }),
+            RecoveryEvent::Summary(RecoverySummary {
+                summary_id: ids.next_id(),
+                run_id: ids.next_id(),
+                how_stopped: "unexpectedly".into(),
+                offline_period_ref: Some(ids.next_id()),
+                state_reached: summary_state,
+                state_reason: "recovered".into(),
+                position_change: "none".into(),
+                fills_found: vec![],
+                protection: None,
+                orders: vec![],
+                approvals: SummaryApprovals {
+                    expired: vec![],
+                    cancelled: vec![],
+                },
+                skipped: SummarySkipped {
+                    total: 12,
+                    first: Some(AT - time::Duration::hours(1)),
+                    last: Some(AT),
+                    individually_recorded: 12,
+                },
+                settings: SummarySettings {
+                    resumed: true,
+                    not_applied: vec![SettingNotApplied {
+                        field: "allocation".into(),
+                        requested: "500".into(),
+                        in_force: "1000".into(),
+                    }],
+                },
+                reset_while_down: false,
+                partial_records: vec![],
+                unreconciled: vec![],
+                pending: vec![],
+                action_needed: None,
+                part: 1,
+            }),
+            RecoveryEvent::SkippedAggregate(SkippedAggregate {
+                count: 400,
+                first_close: AT - time::Duration::hours(30),
+                last_close: AT,
+                reason: SkipReason::InstanceNotRunning,
+            }),
+            RecoveryEvent::PartialRecordDiscarded(PartialRecordDiscarded {
+                store: QuarantineStore::Venue,
+                quarantine_file: "/state/records/x/venue.jsonl.quarantine-20261230T120000Z".into(),
+                byte_len: 31,
+                last_valid_record_id: None,
+                last_valid_seq: Some(7),
+            }),
+            RecoveryEvent::Superseded(Superseded { by: ids.next_id() }),
+            RecoveryEvent::AbandonedByFreshStart(AbandonedByFreshStart {
+                position_id: Uuid::from_u128(5),
+                quantity: Decimal::ONE,
+                avg_entry: Decimal::from(100),
+                last_price_display: "101.5 USDT".into(),
+            }),
+        ]
+    }
+
+    #[test]
+    fn every_recovery_event_round_trips_flat_with_its_event_tag() {
+        let ids = SequenceIdGenerator::new();
+        for event in events(&ids) {
+            let name = event.name();
+            let entry = RecoveryEntry::new(ids.next_id(), ids.next_id(), AT, event);
+            let json = entry.to_json().unwrap();
+            assert!(json.contains(&format!("\"event\":\"{name}\"")), "{json}");
+            assert!(json.contains("\"kind\":\"recovery\""), "{json}");
+            assert!(json.contains("\"v\":10"), "{json}");
+            assert_eq!(RecoveryEntry::from_json(&json).unwrap(), entry, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_event_or_field_is_an_error() {
+        let ids = SequenceIdGenerator::new();
+        let entry = RecoveryEntry::new(
+            ids.next_id(),
+            ids.next_id(),
+            AT,
+            RecoveryEvent::Superseded(Superseded { by: ids.next_id() }),
+        );
+        let json = entry.to_json().unwrap();
+        assert!(RecoveryEntry::from_json(&json.replace("superseded", "unmade")).is_err());
+        assert!(RecoveryEntry::from_json(&json.replacen('{', "{\"future\":1,", 1)).is_err());
+        assert!(RecoveryEntry::from_json(&json.replace("\"v\":10", "\"v\":9")).is_err());
+    }
+
+    #[test]
+    fn the_rules_that_need_only_the_entry_are_checked() {
+        let ids = SequenceIdGenerator::new();
+        let make = |event| RecoveryEntry::new(ids.next_id(), ids.next_id(), AT, event);
+        let mut all = events(&ids);
+        let mut period = match all.remove(0) {
+            RecoveryEvent::OfflinePeriod(p) => p,
+            other => panic!("{other:?}"),
+        };
+        period.until = period.since - time::Duration::seconds(1);
+        assert_eq!(
+            make(RecoveryEvent::OfflinePeriod(period))
+                .validate()
+                .unwrap_err()
+                .field,
+            "until"
+        );
+        let both = RecoveryEvent::PartialRecordDiscarded(PartialRecordDiscarded {
+            store: QuarantineStore::Trail,
+            quarantine_file: "q".into(),
+            byte_len: 1,
+            last_valid_record_id: Some("r".into()),
+            last_valid_seq: Some(1),
+        });
+        assert_eq!(make(both).validate().unwrap_err().field, "last_valid_seq");
+        let mut entry = make(RecoveryEvent::Superseded(Superseded { by: ids.next_id() }));
+        entry.at = datetime!(2026-12-30 12:00:00 -03:00);
+        assert_eq!(entry.validate().unwrap_err().field, "at");
+    }
+
+    #[test]
+    fn a_discard_entry_names_the_last_valid_record_by_id_or_by_seq() {
+        use super::super::quarantine::{LastValid, Quarantined};
+        let made = |last_valid| {
+            PartialRecordDiscarded::from_quarantined(&Quarantined {
+                store: QuarantineStore::Trail,
+                quarantine_file: "/x/trail.jsonl.quarantine-20261230T120000Z".into(),
+                byte_len: 9,
+                last_valid,
+            })
+        };
+        let by_id = made(Some(LastValid::RecordId("r".into())));
+        assert_eq!(
+            (by_id.last_valid_record_id.as_deref(), by_id.last_valid_seq),
+            (Some("r"), None)
+        );
+        let by_seq = made(Some(LastValid::Seq(4)));
+        assert_eq!(
+            (by_seq.last_valid_record_id, by_seq.last_valid_seq),
+            (None, Some(4))
+        );
+        let none = made(None);
+        assert_eq!(
+            (none.last_valid_record_id, none.last_valid_seq),
+            (None, None)
+        );
+    }
+
+    /// A skipped format 2 body for `reason`, at record format `format`.
+    fn skipped_at(format: u32, reason: SkipReason) -> DecisionRecordV2 {
+        let mut record = DecisionRecordV2::upgrade_v1(&skipped_v1());
+        record.versions.record_format = format;
+        record.skip_reason = Some(reason);
+        record.outcome_reason = Some(OutcomeReason {
+            reason: Reason::Skipped(reason),
+            detail: format!("{reason:?}"),
+        });
+        record
+    }
+
+    fn skipped_v1() -> DecisionRecord {
+        let ids = SequenceIdGenerator::new();
+        let json = serde_json::json!({
+            "record_id": ids.next_id(), "instance_id": ids.next_id(),
+            "cycle_time": "2026-12-20T16:05:00.2Z", "trigger": "scheduled",
+            "candle_close_time": "2026-12-20T16:05:00Z", "written_at": "2026-12-20T16:05:00.3Z",
+            "written_late": true, "outcome": "skipped", "skip_reason": SKIP_CANDLE_CLOSE_LEARNED_LATE,
+            "cycle_duration_ms": 1,
+            "snapshot": {"pair": "BTC/USDT", "series": [], "indicators": {}, "best_bid": null,
+                "best_ask": null, "spread": null, "recent_volume": null,
+                "freshness": {"stale": false, "reasons": []},
+                "warm_up": {"complete": true, "remaining": {}},
+                "trading_rules": {}, "clock_offset_ms": null, "clock_flagged": false,
+                "feed": "live"},
+            "config": {}, "limits": {},
+            "versions": serde_json::to_value(Versions::current("0.1.0")).unwrap(),
+        });
+        serde_json::from_value(json).expect("a format 1 skipped record")
+    }
+
+    #[test]
+    fn the_offline_skip_reasons_are_written_from_format_10_only() {
+        for reason in [
+            SkipReason::InstanceNotRunning,
+            SkipReason::AsleepOrSuspended,
+            SkipReason::NoConnectivity,
+            SkipReason::RecoveryInProgress,
+        ] {
+            let error = skipped_at(RECORD_FORMAT_V9, reason).validate().unwrap_err();
+            assert_eq!(error.field, "skip_reason", "{reason:?}");
+            let record = skipped_at(RECORD_FORMAT_V10, reason);
+            record.validate().expect("valid from format 10");
+            // Stored and read back, `instance_not_running` is the NoActionReason of that name;
+            // the record still validates.
+            let text = serde_json::to_string(&record).unwrap();
+            let back: DecisionRecordV2 = serde_json::from_str(&text).unwrap();
+            back.validate()
+                .unwrap_or_else(|e| panic!("{reason:?}: {e}"));
+            assert_eq!(back.skip_reason, Some(reason));
+        }
+    }
+
+    #[test]
+    fn a_skipped_record_whose_reason_names_another_skip_is_refused() {
+        let mut record = skipped_at(RECORD_FORMAT_V10, SkipReason::NoConnectivity);
+        record.outcome_reason = Some(OutcomeReason {
+            reason: Reason::Skipped(SkipReason::AsleepOrSuspended),
+            detail: String::new(),
+        });
+        assert_eq!(record.validate().unwrap_err().field, "outcome_reason");
+        record.outcome_reason = Some(OutcomeReason {
+            reason: Reason::NoAction(NoActionReason::InstanceNotRunning),
+            detail: String::new(),
+        });
+        assert_eq!(record.validate().unwrap_err().field, "outcome_reason");
+    }
+
+    #[test]
+    fn an_interrupted_abandon_is_written_from_format_10_only() {
+        let abandoned = |format| {
+            let mut record = skipped_at(format, SkipReason::NoConnectivity);
+            record.outcome = Outcome::Abandoned;
+            record.skip_reason = None;
+            record.written_late = false;
+            record.outcome_reason = Some(OutcomeReason {
+                reason: Reason::Abandoned(AbandonReason::Interrupted),
+                detail: "the process ended".into(),
+            });
+            record
+        };
+        assert_eq!(
+            abandoned(RECORD_FORMAT_V9).validate().unwrap_err().field,
+            "outcome_reason"
+        );
+        abandoned(RECORD_FORMAT_V10).validate().unwrap();
     }
 }

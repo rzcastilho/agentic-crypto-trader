@@ -336,6 +336,19 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// Set the strategy profile to the one `name` (`breakout` or `breakout@1`) names, keeping its
+    /// source. `false`, and nothing changed, when no profile has that name.
+    pub fn set_strategy_profile_named(&mut self, name: &str) -> bool {
+        let name = name.split('@').next().unwrap_or(name);
+        match StrategyProfile::parse(name) {
+            Some(profile) => {
+                self.strategy_profile.value = profile;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Built-in defaults plus the two command-line positionals.
     pub fn with_defaults(pair: Pair, interval: Interval) -> Self {
         let limits = LimitKey::ALL.map(|key| {

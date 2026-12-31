@@ -30,6 +30,8 @@ pub mod rule {
     pub const TIGHTEN_INCREMENT: &str = "control-tighten-price-increment";
     pub const REQUEST_CYCLE: &str = "control-request-cycle";
     pub const RESUME_AI_SPEND_STATE: &str = "control-resume-ai-spend-state";
+    pub const RESUME_UNRECONCILED: &str = "control-resume-unreconciled";
+    pub const RECONCILE_STATE: &str = "control-reconcile-state";
 }
 
 /// What the Instance looks like right now, as far as the controls care. The desk builds it from
@@ -71,6 +73,8 @@ pub struct ControlFacts {
     pub drawdown_limit: Decimal,
     /// The 30-day AI spend halt, while it is active (feature 012).
     pub ai_spend_halt: Option<AiSpendHaltFacts>,
+    /// An unsure (`Unreconciled`) halt is active: resume does not clear it (feature 014).
+    pub unreconciled_halt: bool,
 }
 
 /// The figures a resume after the 30-day AI spend halt is shown and recorded with.
@@ -134,6 +138,7 @@ pub fn check(action: &ControlAction, facts: &ControlFacts) -> Applicability {
         ControlAction::TightenStop { new_stop } => check_tighten_stop(*new_stop, facts),
         ControlAction::RequestCycle => check_request_cycle(facts),
         ControlAction::ResumeAiSpend { .. } => check_resume_ai_spend(facts),
+        ControlAction::Reconcile => check_reconcile(facts),
         // A profile is a file, not the Instance: always applicable (the desk checks the name).
         ControlAction::ConfigProfileDelete { .. } => Applicability::Applicable,
     }
@@ -299,6 +304,15 @@ fn check_resume_drawdown(peak: PeakFlag, facts: &ControlFacts) -> Applicability 
         return refusal;
     }
     if !facts.drawdown_halt_active {
+        if facts.unreconciled_halt {
+            return refuse(
+                rule::RESUME_UNRECONCILED,
+                None,
+                None,
+                RESUME_UNRECONCILED_TEXT,
+                "Run `actrader reconcile <ID>` after fixing the cause.",
+            );
+        }
         if facts.daily_halt_active {
             let (measured, limit, resets) = match &facts.daily_halt {
                 Some(d) => (
@@ -537,6 +551,18 @@ pub fn check_increment(price: Decimal, increment: Decimal) -> Option<Applicabili
     ))
 }
 
+/// Reconciliation runs on a live Instance, halted or not; what it finds decides the halt.
+fn check_reconcile(facts: &ControlFacts) -> Applicability {
+    if is_live(facts.state) {
+        Applicability::Applicable
+    } else {
+        not_running(rule::RECONCILE_STATE, facts.state, "the reconciliation")
+    }
+}
+
+/// The text a resume of an unsure halt is refused with (contracts/cli.md).
+pub const RESUME_UNRECONCILED_TEXT: &str = "This halt is an unreconciled-state halt; resume does not clear it. Run `actrader reconcile <ID>` after fixing the cause, or stop and `start --fresh`.";
+
 fn check_request_cycle(facts: &ControlFacts) -> Applicability {
     if facts.cycle_running {
         return refuse(
@@ -596,6 +622,7 @@ mod tests {
             ai_spend_halt: None,
             drawdown_measured: dec("0"),
             drawdown_limit: dec("8"),
+            unreconciled_halt: false,
         }
     }
 

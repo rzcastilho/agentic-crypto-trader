@@ -371,6 +371,7 @@ impl ControlEnv for FakeEnv {
             drawdown_measured: *self.drawdown_measured.lock().unwrap(),
             drawdown_limit: *self.drawdown_limit.lock().unwrap(),
             ai_spend_halt: self.ai_spend_halt.lock().unwrap().clone(),
+            unreconciled_halt: false,
         }
     }
 

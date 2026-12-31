@@ -67,7 +67,12 @@ fn an_unwritable_record_store_ends_the_start_with_exit_1_and_no_instance_record(
     assert!(stderr.contains("fix:"), "{stderr}");
     let instances = home.path().join("state/instances");
     let leftovers: Vec<_> = std::fs::read_dir(&instances)
-        .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name())
+                // `keys/` only holds the empty lock files of resume matching (feature 014).
+                .filter(|name| name != "keys")
+                .collect()
+        })
         .unwrap_or_default();
     assert!(
         leftovers.is_empty(),

@@ -85,6 +85,15 @@ fn every_description() -> Vec<DescriptionFields> {
         D::DailySummary {
             date: "2026-12-30".to_owned(),
         },
+        D::InstanceRecovered {
+            pair: pair(),
+            offline_seconds: 600,
+        },
+        D::InstanceStoppedUnexpectedly {
+            pair: pair(),
+            instance: "01HZ".to_owned(),
+            offline_since: "2026-12-30T08:00:00Z".to_owned(),
+        },
     ]
 }
 
@@ -108,13 +117,14 @@ fn every_alert_that_reports_a_problem_has_the_three_parts() {
                         | AlertType::Exit
                         | AlertType::BacktestFinished
                         | AlertType::DailySummary
+                        | AlertType::InstanceRecovered
                 ),
                 "{alert_type} reports a problem and has no three-part text"
             ),
         }
     }
     assert_eq!(covered.len(), AlertType::ALL.len(), "every type is checked");
-    assert_eq!(problems, 18);
+    assert_eq!(problems, 19);
 }
 
 fn window(total: u32, failed: u32) -> OutcomeWindow {

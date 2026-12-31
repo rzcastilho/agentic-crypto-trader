@@ -16,8 +16,9 @@ time::serde::format_description!(day_format, Date, "[year]-[month]-[day]");
 
 /// The sidecar format written by this version (feature 006 added the `OpenPosition` fields
 /// `average_entry`, `target_price` and `opened_at`; feature 012 added `ai_spend_30d_armed` and
-/// `ai_spend_warning`). Format 1 and 2 files still read, with the later fields defaulted.
-pub const FORMAT: u32 = 3;
+/// `ai_spend_warning`; feature 014 added `HaltRule::Unreconciled`, which changes no existing
+/// field). Format 1 to 3 files still read, with the later fields defaulted.
+pub const FORMAT: u32 = 4;
 
 /// The first sidecar format (feature 005).
 pub const FORMAT_V1: u32 = 1;
@@ -34,6 +35,74 @@ pub enum HaltRule {
     /// Latched: only the Operator's resume clears it.
     #[serde(rename = "ai-spend-30-day")]
     AiSpend30Day,
+    /// The Instance's state cannot be trusted after a restart or a failed write (feature 014):
+    /// entries are held until the Operator re-runs reconciliation. Neither the daily reset nor
+    /// the resume command clears it.
+    Unreconciled {
+        cause: UnreconciledCause,
+    },
+}
+
+/// Why an Instance's state is unsure (data-model.md section 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreconciledCause {
+    /// A state file exists but cannot be read.
+    StateUnreadable,
+    /// A stored chain fails verification.
+    IntegrityFailed,
+    /// An order intent could not be settled against the venue.
+    IntentUnsettled,
+    /// The venue and the stored state disagree.
+    VenueMismatch,
+    /// A durable write failed, so no order may be sent.
+    StoreUnwritable,
+    /// The wall clock is behind the last recorded liveness time.
+    ClockBackwards,
+    /// A stored record is of a kind this version does not know.
+    UnknownRecordKind,
+    /// The data needed to account for the offline period is not available.
+    OfflineDataUnavailable,
+}
+
+impl UnreconciledCause {
+    /// Every cause, in the order of data-model.md section 13.
+    pub const ALL: [Self; 8] = [
+        Self::StateUnreadable,
+        Self::IntegrityFailed,
+        Self::IntentUnsettled,
+        Self::VenueMismatch,
+        Self::StoreUnwritable,
+        Self::ClockBackwards,
+        Self::UnknownRecordKind,
+        Self::OfflineDataUnavailable,
+    ];
+
+    /// The cause id as it appears in the trail and in messages.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StateUnreadable => "state_unreadable",
+            Self::IntegrityFailed => "integrity_failed",
+            Self::IntentUnsettled => "intent_unsettled",
+            Self::VenueMismatch => "venue_mismatch",
+            Self::StoreUnwritable => "store_unwritable",
+            Self::ClockBackwards => "clock_backwards",
+            Self::UnknownRecordKind => "unknown_record_kind",
+            Self::OfflineDataUnavailable => "offline_data_unavailable",
+        }
+    }
+}
+
+/// What clears a halt rule, as a property of the rule (the [`Halt`] itself carries the
+/// [`ResumeCondition`] the 010 resume command understands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearsBy {
+    /// Automatically at the daily reset.
+    DailyReset,
+    /// The Operator's resume command.
+    Operator,
+    /// Only a reconciliation run by the Operator that finds the state consistent or corrects it.
+    OperatorReconcile,
 }
 
 /// What clears a halt.
@@ -291,6 +360,16 @@ impl HaltRule {
             Self::InstanceDrawdown => "instance-drawdown",
             Self::AiSpendDailyCap => "ai-spend-daily-cap",
             Self::AiSpend30Day => "ai-spend-30-day",
+            Self::Unreconciled { .. } => "unreconciled",
+        }
+    }
+
+    /// What clears a halt of this rule.
+    pub fn clears_by(self) -> ClearsBy {
+        match self {
+            Self::InstanceDailyLoss | Self::AiSpendDailyCap => ClearsBy::DailyReset,
+            Self::InstanceDrawdown | Self::AiSpend30Day => ClearsBy::Operator,
+            Self::Unreconciled { .. } => ClearsBy::OperatorReconcile,
         }
     }
 }
@@ -382,6 +461,66 @@ impl InstanceRiskState {
     /// Whether any halt on entries is active.
     pub fn is_halted(&self) -> bool {
         !self.active_halts.is_empty()
+    }
+
+    /// Why the state is unsure, when an `Unreconciled` halt is active (feature 014, FR-022).
+    pub fn unreconciled_cause(&self) -> Option<UnreconciledCause> {
+        self.active_halts.iter().find_map(|h| match h.rule {
+            HaltRule::Unreconciled { cause } => Some(cause),
+            _ => None,
+        })
+    }
+
+    /// Hold entries because the state cannot be explained. One `Unreconciled` halt at a time: a
+    /// new cause replaces the old. Neither the daily reset nor the resume command clears it
+    /// (`ClearsBy::OperatorReconcile`). Returns the event to record.
+    pub fn hold_unreconciled(
+        &mut self,
+        cause: UnreconciledCause,
+        now: OffsetDateTime,
+    ) -> RiskEvent {
+        self.active_halts
+            .retain(|h| !matches!(h.rule, HaltRule::Unreconciled { .. }));
+        let rule = HaltRule::Unreconciled { cause };
+        self.active_halts.push(Halt {
+            rule,
+            measured: String::new(),
+            limit: String::new(),
+            since: now,
+            resume: ResumeCondition::Operator,
+        });
+        RiskEvent {
+            at: now,
+            event: RiskEventKind::HaltTripped,
+            rule: Some(rule),
+            measured: None,
+            limit: None,
+            resume: Some(ResumeCondition::Operator),
+            reason: format!(
+                "unreconciled state ({}): entries are blocked until an Operator reconcile finds \
+                 the state consistent",
+                cause.as_str()
+            ),
+        }
+    }
+
+    /// The Operator's reconcile found the state consistent or corrected it: clear the
+    /// `Unreconciled` halt. `None` when there was none. Nothing else clears it.
+    pub fn clear_unreconciled(&mut self, now: OffsetDateTime) -> Option<RiskEvent> {
+        let index = self
+            .active_halts
+            .iter()
+            .position(|h| matches!(h.rule, HaltRule::Unreconciled { .. }))?;
+        let halt = self.active_halts.remove(index);
+        Some(RiskEvent {
+            at: now,
+            event: RiskEventKind::HaltCleared,
+            rule: Some(halt.rule),
+            measured: None,
+            limit: None,
+            resume: Some(halt.resume),
+            reason: "the Operator's reconciliation found the state consistent".to_owned(),
+        })
     }
 
     /// Bring the state up to `now` at the latest `mark` and return what changed, in order.
@@ -1098,7 +1237,106 @@ mod tests {
         let s = InstanceRiskState::fresh(Some(dec(1000)), NOON);
         assert!(s.ai_spend_30d_armed);
         assert!(!s.ai_spend_warning);
-        assert_eq!(s.format, 3);
+        assert_eq!(s.format, 4);
+    }
+
+    #[test]
+    fn an_unreconciled_hold_blocks_entries_and_the_daily_reset_does_not_clear_it() {
+        let mut s = InstanceRiskState::fresh(Some(dec(1000)), NOON);
+        assert!(!s.is_halted());
+        s.hold_unreconciled(UnreconciledCause::VenueMismatch, NOON);
+        assert!(s.is_halted());
+        assert_eq!(
+            s.unreconciled_cause(),
+            Some(UnreconciledCause::VenueMismatch)
+        );
+        let next_day = NOON + time::Duration::days(1);
+        s.assess(next_day, None, &limits());
+        assert_eq!(
+            s.unreconciled_cause(),
+            Some(UnreconciledCause::VenueMismatch)
+        );
+    }
+
+    #[test]
+    fn an_unreconciled_hold_survives_the_sidecar_and_one_cause_replaces_another() {
+        let mut s = InstanceRiskState::fresh(Some(dec(1000)), NOON);
+        s.hold_unreconciled(UnreconciledCause::IntentUnsettled, NOON);
+        s.hold_unreconciled(UnreconciledCause::ClockBackwards, NOON);
+        assert_eq!(s.active_halts.len(), 1);
+        let back: InstanceRiskState =
+            serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(
+            back.unreconciled_cause(),
+            Some(UnreconciledCause::ClockBackwards)
+        );
+    }
+
+    #[test]
+    fn only_the_reconcile_clear_lifts_an_unreconciled_hold() {
+        let mut s = InstanceRiskState::fresh(Some(dec(1000)), NOON);
+        assert!(s.clear_unreconciled(NOON).is_none());
+        s.hold_unreconciled(UnreconciledCause::StoreUnwritable, NOON);
+        let event = s.clear_unreconciled(NOON).expect("cleared");
+        assert_eq!(event.event, RiskEventKind::HaltCleared);
+        assert!(!s.is_halted());
+    }
+
+    #[test]
+    fn an_unreconciled_halt_round_trips_for_every_cause() {
+        for cause in UnreconciledCause::ALL {
+            let rule = HaltRule::Unreconciled { cause };
+            let json = serde_json::to_value(rule).unwrap();
+            assert_eq!(json["unreconciled"]["cause"], cause.as_str());
+            assert_eq!(serde_json::from_value::<HaltRule>(json).unwrap(), rule);
+            assert_eq!(rule.as_str(), "unreconciled");
+            assert_eq!(rule.clears_by(), ClearsBy::OperatorReconcile);
+
+            let halt = Halt {
+                rule,
+                measured: String::new(),
+                limit: String::new(),
+                since: NOON,
+                resume: ResumeCondition::Operator,
+            };
+            let mut s = InstanceRiskState::fresh(Some(dec(1000)), NOON);
+            s.active_halts.push(halt);
+            let text = serde_json::to_string(&s).unwrap();
+            assert_eq!(serde_json::from_str::<InstanceRiskState>(&text).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn the_other_rules_keep_their_clearing_and_their_wire_form() {
+        assert_eq!(
+            HaltRule::InstanceDailyLoss.clears_by(),
+            ClearsBy::DailyReset
+        );
+        assert_eq!(HaltRule::AiSpendDailyCap.clears_by(), ClearsBy::DailyReset);
+        assert_eq!(HaltRule::InstanceDrawdown.clears_by(), ClearsBy::Operator);
+        assert_eq!(HaltRule::AiSpend30Day.clears_by(), ClearsBy::Operator);
+        let json = serde_json::to_string(&HaltRule::InstanceDrawdown).unwrap();
+        assert_eq!(json, "\"instance-drawdown\"");
+    }
+
+    #[test]
+    fn a_format_3_file_reads_as_format_4_unchanged() {
+        let mut s = InstanceRiskState::fresh(Some(dec(1000)), NOON);
+        s.format = 3;
+        s.active_halts.push(Halt {
+            rule: HaltRule::InstanceDrawdown,
+            measured: "9.1".to_owned(),
+            limit: "8".to_owned(),
+            since: NOON,
+            resume: ResumeCondition::Operator,
+        });
+        let text = serde_json::to_string(&s).unwrap();
+        let back: InstanceRiskState = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back, s,
+            "the v3 shape deserialises without any field change"
+        );
+        assert_eq!(back.active_halts[0].rule, HaltRule::InstanceDrawdown);
     }
 
     #[test]

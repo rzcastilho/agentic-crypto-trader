@@ -146,7 +146,7 @@ fn profile_beats_account_and_command_line_beats_profile() {
 
     let s = home.start(&[
         "BTC/USDT",
-        "1h",
+        "15m",
         "--profile",
         "careful",
         "--allocation",
@@ -167,7 +167,7 @@ fn profile_beats_account_and_command_line_beats_profile() {
     drop(s);
 
     // Without the profile the account layer shows through again.
-    let s = home.start(&["BTC/USDT", "1h"]);
+    let s = home.start(&["BTC/USDT", "5m"]);
     let line = row(&s.summary, "allocation");
     assert!(line.contains("500"), "{line}");
     assert!(
@@ -183,7 +183,7 @@ fn profile_beats_account_and_command_line_beats_profile() {
 
     // And without the account's allocation the default does (the account still prices the tiers).
     fs::write(&account, common::DEFAULT_PRICES).unwrap();
-    let s = home.start(&["BTC/USDT", "1h"]);
+    let s = home.start(&["BTC/USDT", "30m"]);
     let line = row(&s.summary, "allocation");
     assert!(line.contains("1000") && line.ends_with("default"), "{line}");
 }
@@ -473,7 +473,7 @@ fn profile_and_command_line_values_are_labelled_and_a_looser_limit_names_its_cos
     // A limit looser than its default says what that costs, in the quote currency.
     let loose = home.start(&[
         "BTC/USDT",
-        "1h",
+        "15m",
         "--allocation",
         "1000",
         "--limit",

@@ -34,6 +34,10 @@ pub enum EntryKind {
     /// A cycle skipped by the daily spend cap (feature 012); envelope `v = 9`.
     #[serde(rename = "ai_spend_skip")]
     AiSpendSkip,
+    /// A restart or recovery event: offline period, reconciliation, summary, skipped aggregate,
+    /// discarded partial record, superseded marker, abandonment by a fresh start (feature 014);
+    /// envelope `v = 10`.
+    Recovery,
 }
 
 impl EntryKind {
@@ -47,6 +51,7 @@ impl EntryKind {
             Self::OperatorAction => "operator_action",
             Self::AiSpendEvent => "ai_spend_event",
             Self::AiSpendSkip => "ai_spend_skip",
+            Self::Recovery => "recovery",
         }
     }
 }

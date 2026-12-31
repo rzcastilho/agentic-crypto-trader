@@ -476,6 +476,89 @@ pub struct ProtectionRestored {
     pub quantity: Decimal,
 }
 
+/// What an order intent is for (data-model.md §4 `Order Intent and Outcome.purpose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentPurpose {
+    Entry,
+    StopPlace,
+    StopAmend,
+    Cancel,
+    Exit,
+    ManualClose,
+    KillFlatten,
+}
+
+impl IntentPurpose {
+    /// Every purpose, in the order of data-model.md §4.
+    pub const ALL: [IntentPurpose; 7] = [
+        Self::Entry,
+        Self::StopPlace,
+        Self::StopAmend,
+        Self::Cancel,
+        Self::Exit,
+        Self::ManualClose,
+        Self::KillFlatten,
+    ];
+}
+
+/// How an intent came out (data-model.md §4 `Order Intent and Outcome.outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentOutcome {
+    Placed,
+    Rejected,
+    /// The venue log holds no order for the intent's client id: nothing reached the venue and
+    /// the intent is never retried.
+    NotPlaced,
+    Filled,
+    Cancelled,
+}
+
+/// Who settled an intent (data-model.md §4 `Order Intent and Outcome.resolved_by`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedBy {
+    Executor,
+    Recovery,
+}
+
+/// `order_intent` (feature 014, data-model.md §4): written and fsynced before any venue call. The
+/// position and the cycle are the entry's own `position_id` and `cycle_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderIntent {
+    /// From the `IdGenerator` (UUID v7).
+    pub intent_id: InstanceId,
+    pub client_id: String,
+    pub purpose: IntentPurpose,
+    pub side: OrderSide,
+    #[serde(with = "decimal")]
+    pub quantity: Decimal,
+    #[serde(with = "decimal_opt")]
+    pub price: Option<Decimal>,
+    /// The Decision Record (or Operator Action, or order) the intent follows from.
+    pub cause_record_id: InstanceId,
+    /// Distinguishes several intents of one cause.
+    pub cause_seq: u32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+/// `intent_resolved` (feature 014, data-model.md §4): how the intent came out. An intent without
+/// one is open; recovery resolves it by `client_id` lookup in the venue log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentResolved {
+    pub intent_id: InstanceId,
+    pub client_id: String,
+    pub outcome: IntentOutcome,
+    pub venue_order: Option<String>,
+    pub resolved_by: ResolvedBy,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
 /// The `event` of an `execution` entry and its own fields. An unknown `event` does not parse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -494,6 +577,10 @@ pub enum ExecutionEvent {
     Residual(Residual),
     FlattenAttempt(FlattenAttempt),
     ProtectionRestored(ProtectionRestored),
+    /// Format 10 (feature 014).
+    OrderIntent(OrderIntent),
+    /// Format 10 (feature 014).
+    IntentResolved(IntentResolved),
 }
 
 impl ExecutionEvent {
@@ -514,6 +601,8 @@ impl ExecutionEvent {
             Self::Residual(_) => "residual",
             Self::FlattenAttempt(_) => "flatten_attempt",
             Self::ProtectionRestored(_) => "protection_restored",
+            Self::OrderIntent(_) => "order_intent",
+            Self::IntentResolved(_) => "intent_resolved",
         }
     }
 }
@@ -648,6 +737,24 @@ impl ExecutionEntry {
                 if request.order.status != OrderStatus::PendingSubmission =>
             {
                 fail("order.status", "must be pending_submission")
+            }
+            ExecutionEvent::OrderIntent(intent) if intent.at.offset() != UtcOffset::UTC => {
+                fail("at", "must be a UTC time")
+            }
+            ExecutionEvent::OrderIntent(intent) if intent.quantity <= Decimal::ZERO => {
+                fail("quantity", "must be positive")
+            }
+            ExecutionEvent::OrderIntent(intent) if intent.client_id.is_empty() => {
+                fail("client_id", "is required")
+            }
+            ExecutionEvent::IntentResolved(resolved) if resolved.at.offset() != UtcOffset::UTC => {
+                fail("at", "must be a UTC time")
+            }
+            ExecutionEvent::IntentResolved(resolved)
+                if resolved.outcome == IntentOutcome::NotPlaced
+                    && resolved.venue_order.is_some() =>
+            {
+                fail("venue_order", "is absent when the intent was not placed")
             }
             _ => Ok(()),
         }
@@ -811,5 +918,87 @@ mod tests {
         assert!(discarded("insufficient_cash").to_json().is_ok());
         assert!(discarded("position_exists").to_json().is_ok());
         assert!(discarded("whatever").to_json().is_err());
+    }
+
+    fn intent() -> OrderIntent {
+        OrderIntent {
+            intent_id: id(3),
+            client_id: "act-0123456789abcdef0123456789abcdef".into(),
+            purpose: IntentPurpose::StopPlace,
+            side: OrderSide::Sell,
+            quantity: Decimal::new(5, 1),
+            price: Some(Decimal::from(95)),
+            cause_record_id: id(4),
+            cause_seq: 2,
+            at: datetime!(2026-12-20 17:00:00 UTC),
+        }
+    }
+
+    #[test]
+    fn an_order_intent_and_its_resolution_round_trip_with_the_names_of_the_data_model() {
+        let original = entry(ExecutionEvent::OrderIntent(intent()));
+        let json = original.to_json().unwrap();
+        assert!(json.contains("\"event\":\"order_intent\""), "{json}");
+        assert!(json.contains("\"purpose\":\"stop_place\""), "{json}");
+        assert!(json.contains("\"cause_seq\":2"), "{json}");
+        assert_eq!(ExecutionEntry::from_json(&json).unwrap(), original);
+
+        let resolved = entry(ExecutionEvent::IntentResolved(IntentResolved {
+            intent_id: id(3),
+            client_id: "act-0123456789abcdef0123456789abcdef".into(),
+            outcome: IntentOutcome::NotPlaced,
+            venue_order: None,
+            resolved_by: ResolvedBy::Recovery,
+            at: datetime!(2026-12-20 17:00:05 UTC),
+        }));
+        let json = resolved.to_json().unwrap();
+        assert!(json.contains("\"event\":\"intent_resolved\""), "{json}");
+        assert!(json.contains("\"outcome\":\"not_placed\""), "{json}");
+        assert!(json.contains("\"resolved_by\":\"recovery\""), "{json}");
+        assert_eq!(ExecutionEntry::from_json(&json).unwrap(), resolved);
+    }
+
+    #[test]
+    fn an_intent_needs_a_quantity_and_a_client_id_and_a_not_placed_outcome_has_no_order() {
+        let mut bad = intent();
+        bad.quantity = Decimal::ZERO;
+        assert_eq!(
+            entry(ExecutionEvent::OrderIntent(bad))
+                .to_json()
+                .unwrap_err()
+                .field,
+            "quantity"
+        );
+        let mut bad = intent();
+        bad.client_id.clear();
+        assert_eq!(
+            entry(ExecutionEvent::OrderIntent(bad))
+                .to_json()
+                .unwrap_err()
+                .field,
+            "client_id"
+        );
+        let resolved = |outcome, venue_order: Option<&str>| {
+            entry(ExecutionEvent::IntentResolved(IntentResolved {
+                intent_id: id(3),
+                client_id: "act-1".into(),
+                outcome,
+                venue_order: venue_order.map(str::to_owned),
+                resolved_by: ResolvedBy::Executor,
+                at: datetime!(2026-12-20 17:00:05 UTC),
+            }))
+        };
+        assert!(
+            resolved(IntentOutcome::Placed, Some("o-1"))
+                .to_json()
+                .is_ok()
+        );
+        assert_eq!(
+            resolved(IntentOutcome::NotPlaced, Some("o-1"))
+                .to_json()
+                .unwrap_err()
+                .field,
+            "venue_order"
+        );
     }
 }

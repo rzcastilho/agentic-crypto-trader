@@ -166,7 +166,9 @@ pub fn fold_trail(path: &Path) -> io::Result<Trades> {
             | ExecutionEvent::MonitoringStopped(_)
             | ExecutionEvent::Residual(_)
             | ExecutionEvent::FlattenAttempt(_)
-            | ExecutionEvent::ProtectionRestored(_) => {}
+            | ExecutionEvent::ProtectionRestored(_)
+            | ExecutionEvent::OrderIntent(_)
+            | ExecutionEvent::IntentResolved(_) => {}
         }
     }
     let mut folded: Vec<TradePosition> = positions

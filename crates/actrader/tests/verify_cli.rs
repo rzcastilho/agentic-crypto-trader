@@ -137,7 +137,7 @@ fn every_kind_has_its_phrase() {
         (
             "newer",
             |t, _| {
-                modify_line(t, 5, |l| l.replacen("\"v\":1", "\"v\":10", 1));
+                modify_line(t, 5, |l| l.replacen("\"v\":1", "\"v\":11", 1));
             },
             "entry 6",
         ),
@@ -167,7 +167,7 @@ fn every_kind_has_its_phrase() {
         "entry out of order or inserted",
         "end of trail truncated (checkpoint expects 10 entries, trail has 7)",
         "entry cannot be read",
-        "written by a newer record-format version (v10) that this version cannot read - this is not tampering",
+        "written by a newer record-format version (v11) that this version cannot read - this is not tampering",
         "final entry was only partly written (probable crash)",
         "no audit trail found at ",
         "the trail has entries but its checkpoint ",

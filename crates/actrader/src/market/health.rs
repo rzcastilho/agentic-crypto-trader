@@ -143,6 +143,19 @@ pub fn evaluate(inputs: StaleInputs) -> BTreeSet<StaleReason> {
     reasons
 }
 
+/// Whether the data says the exchange cannot be reached (FR-017, research R4): quotes that were
+/// flowing have been silent past the tolerance although the process kept running. A stream that
+/// dropped while polling still delivers leaves the quotes fresh, so it is not lost connectivity.
+pub fn connectivity_lost(reasons: &BTreeSet<StaleReason>) -> bool {
+    reasons.contains(&StaleReason::BidAskOlderThan10s)
+}
+
+/// [`connectivity_lost`] on the snapshot's reasons.
+pub fn connectivity_lost_in(view: &crate::market::snapshot::StaleView) -> bool {
+    view.reasons
+        .contains(&crate::market::snapshot::StaleReasonView::BidAskOlderThan10s)
+}
+
 /// Whether the newest closed candle of `interval` is overdue at `exchange_now`: the candle that
 /// should have closed at the last boundary is absent more than [`CANDLE_GRACE`] after it.
 pub fn candle_missed(
