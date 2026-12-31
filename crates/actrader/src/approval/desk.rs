@@ -63,6 +63,8 @@ pub struct ParkInput {
     pub evaluation: PolicyEvaluation,
     pub pair: Pair,
     pub interval: Interval,
+    /// The approval expiry in force for the cycle that proposed the entry.
+    pub expiry: time::Duration,
     pub time_exit_candles: Option<u32>,
     /// The Strategist's rationale, stored unaltered.
     pub rationale: String,
@@ -641,6 +643,7 @@ impl ApprovalDesk {
                 evaluation: &input.evaluation,
                 pair: input.pair,
                 interval: input.interval,
+                expiry: input.expiry,
                 time_exit_candles: input.time_exit_candles,
                 rationale: input.rationale,
                 concerns: input.concerns,
@@ -1103,6 +1106,7 @@ mod tests {
                 evaluation: &evaluation,
                 pair: "BTC/USDT".parse().unwrap(),
                 interval: Interval::M15,
+                expiry: crate::approval::request::EXPIRY_CAP,
                 time_exit_candles: None,
                 rationale: "Because.".to_owned(),
                 concerns: vec![],

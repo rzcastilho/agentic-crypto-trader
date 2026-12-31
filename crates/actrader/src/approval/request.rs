@@ -19,7 +19,8 @@ use crate::ids::{IdGenerator, InstanceId};
 use crate::policy::input::{ActionType, OrderMethod};
 use crate::policy::{PolicyEvaluation, Verdict};
 
-/// A request never outlives this, even when the next candle close is later (FR-021).
+/// The default and loosest approval expiry: a request never outlives this unless the Operator
+/// set another in-force expiry (FR-021, feature 011 R5).
 pub const EXPIRY_CAP: Duration = Duration::minutes(30);
 /// How many sentences of the Strategist's rationale the request panel shows.
 pub const RATIONALE_SENTENCES: usize = 3;
@@ -152,6 +153,8 @@ pub struct RequestDraft<'a> {
     pub evaluation: &'a PolicyEvaluation,
     pub pair: Pair,
     pub interval: Interval,
+    /// The approval expiry in force when the request is created.
+    pub expiry: Duration,
     pub time_exit_candles: Option<u32>,
     /// The Strategist's rationale, stored unaltered.
     pub rationale: String,
@@ -263,7 +266,7 @@ impl ApprovalRequest {
             concerns: draft.concerns,
             threshold_at_creation: draft.threshold,
             created_at: draft.created_at,
-            expires_at: expires_at(draft.created_at, draft.interval),
+            expires_at: expires_at(draft.created_at, draft.interval, draft.expiry),
         })
     }
 
@@ -274,11 +277,15 @@ impl ApprovalRequest {
     }
 }
 
-/// `min(next candle close after created_at, created_at + 30 min)` (FR-021).
-pub fn expires_at(created_at: OffsetDateTime, interval: Interval) -> OffsetDateTime {
+/// `min(next candle close after created_at, created_at + expiry in force)` (FR-021).
+pub fn expires_at(
+    created_at: OffsetDateTime,
+    interval: Interval,
+    expiry: Duration,
+) -> OffsetDateTime {
     interval
         .next_close_after(created_at)
-        .min(created_at + EXPIRY_CAP)
+        .min(created_at + expiry)
 }
 
 /// The first `max` sentences of `text` (a sentence ends at `.`, `!` or `?` followed by whitespace
@@ -318,27 +325,54 @@ mod tests {
     #[test]
     fn expiry_is_the_next_close_when_it_is_sooner_than_thirty_minutes() {
         assert_eq!(
-            expires_at(datetime!(2026-12-27 10:15:20 UTC), Interval::M15),
+            expires_at(
+                datetime!(2026-12-27 10:15:20 UTC),
+                Interval::M15,
+                EXPIRY_CAP
+            ),
             datetime!(2026-12-27 10:30:00 UTC)
         );
         assert_eq!(
-            expires_at(datetime!(2026-12-27 10:00:05 UTC), Interval::M5),
+            expires_at(datetime!(2026-12-27 10:00:05 UTC), Interval::M5, EXPIRY_CAP),
             datetime!(2026-12-27 10:05:00 UTC)
+        );
+    }
+
+    #[test]
+    fn the_expiry_in_force_shortens_the_request() {
+        let ten = Duration::minutes(10);
+        assert_eq!(
+            expires_at(datetime!(2026-12-27 10:15:20 UTC), Interval::H1, ten),
+            datetime!(2026-12-27 10:25:20 UTC)
+        );
+        // The next close still wins when it comes sooner than the expiry.
+        assert_eq!(
+            expires_at(datetime!(2026-12-27 10:55:00 UTC), Interval::H1, ten),
+            datetime!(2026-12-27 11:00:00 UTC)
+        );
+        // An expiry longer than the 30 minutes of 009 is honoured up to the interval.
+        assert_eq!(
+            expires_at(
+                datetime!(2026-12-27 10:00:05 UTC),
+                Interval::H1,
+                Duration::minutes(45)
+            ),
+            datetime!(2026-12-27 10:45:05 UTC)
         );
     }
 
     #[test]
     fn expiry_is_capped_at_thirty_minutes_on_a_long_interval() {
         assert_eq!(
-            expires_at(datetime!(2026-12-27 08:00:20 UTC), Interval::H4),
+            expires_at(datetime!(2026-12-27 08:00:20 UTC), Interval::H4, EXPIRY_CAP),
             datetime!(2026-12-27 08:30:20 UTC)
         );
         assert_eq!(
-            expires_at(datetime!(2026-12-27 10:00:00 UTC), Interval::H1),
+            expires_at(datetime!(2026-12-27 10:00:00 UTC), Interval::H1, EXPIRY_CAP),
             datetime!(2026-12-27 10:30:00 UTC)
         );
         assert_eq!(
-            expires_at(datetime!(2026-12-27 10:29:59 UTC), Interval::D1),
+            expires_at(datetime!(2026-12-27 10:29:59 UTC), Interval::D1, EXPIRY_CAP),
             datetime!(2026-12-27 10:59:59 UTC)
         );
     }
@@ -441,6 +475,7 @@ mod tests {
             evaluation,
             pair: "BTC/USDT".parse().unwrap(),
             interval: Interval::M15,
+            expiry: crate::approval::request::EXPIRY_CAP,
             time_exit_candles: Some(12),
             rationale: "Momentum is turning. Volume confirms. Stop is tight. Target is near."
                 .to_owned(),

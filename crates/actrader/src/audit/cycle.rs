@@ -24,6 +24,7 @@ use crate::approval::request::RequestId;
 use crate::audit::approval_entry::{
     ApprovalEntry, ApprovalEvent, CONTROL_EXCERPT_MAX_CHARS, ControlAttemptEvent, ControlSource,
 };
+use crate::control::desk::DeskHandle as ControlDeskHandle;
 use crate::dashboard::activity::{ActivityKind, ActivitySink, AgentState as ActivityAgentState};
 
 use super::policy_inputs;
@@ -31,17 +32,20 @@ use super::record::{
     AbandonReason, AllowedOutcomes, DecisionRecord, DecisionRecordV2, DecisionRecordV3,
     DecisionRecordV4, Discard, NO_POLICY_EVALUATION, NoActionReason, OperatorAction,
     OriginalDecision, Outcome, OutcomeReason, RECORD_FORMAT_V2, Reason, RiskEventEntry,
-    SKIP_CANDLE_CLOSE_LEARNED_LATE, SKIP_PREVIOUS_CYCLE_STILL_RUNNING, STRATEGY_PROFILE,
-    SizedTradeProposal, SkipReason, Trigger, Versions, VersionsV2,
+    SKIP_CANDLE_CLOSE_LEARNED_LATE, SKIP_PREVIOUS_CYCLE_STILL_RUNNING, SizedTradeProposal,
+    SkipReason, Trigger, Versions, VersionsV2,
 };
 use super::trail::{Appended, TrailError, TrailWriter};
 use crate::agents::outputs::PositionActionInput;
 use crate::agents::protocol;
 use crate::agents::roles::NewsStatus;
-use crate::agents::roles::{EntryMethod, PositionActionKind};
+use crate::agents::roles::{AgentRole, EntryMethod, PositionActionKind};
 use crate::agents::snapshot::{self, NEWS_WINDOW_HOURS, SnapshotInputs};
+use crate::agents::strategy_profiles::{StrategyChoice, StrategyProfile};
 use crate::clock::{Clock, format_rfc3339};
 use crate::config::ResolvedConfig;
+use crate::config::limits::{LimitKey, format_limit};
+use crate::config::settings::{SettingKey, SettingsInForce};
 use crate::execution::RecordRef;
 use crate::execution::executor::{EntryOrigin, ExecutableAction, pre_policy_discard};
 use crate::execution::task::ExecutionHandle;
@@ -76,6 +80,18 @@ pub struct AuditHead {
 }
 
 pub type SharedAudit = Arc<RwLock<AuditHead>>;
+
+/// The stop placement window limit (whole seconds) as a duration.
+fn window_seconds(seconds: rust_decimal::Decimal) -> std::time::Duration {
+    use rust_decimal::prelude::ToPrimitive;
+    std::time::Duration::from_secs(seconds.to_u64().unwrap_or(60))
+}
+
+/// The approval expiry limit (whole minutes) as a duration.
+fn expiry_minutes(minutes: rust_decimal::Decimal) -> time::Duration {
+    use rust_decimal::prelude::ToPrimitive;
+    time::Duration::minutes(minutes.to_i64().unwrap_or(30))
+}
 
 /// Resolved configuration as `{key: {value, source}}` and the active limits as `{key: value}`
 /// (research A16).
@@ -222,6 +238,10 @@ pub struct CycleRunner {
     recent: Vec<Value>,
     /// The eight limits in force, read once from the resolved configuration.
     policy_limits: PolicyLimits,
+    /// The approval expiry in force for the current cycle (feature 011, R5).
+    approval_expiry: time::Duration,
+    /// The stop placement window of the settings in force this cycle (feature 011, R6).
+    placement_window: std::time::Duration,
     /// The Instance's risk state; assessed at each close once the halts exist (feature 005).
     risk: InstanceRiskState,
     /// The approval of the current cycle: issued only after its record is durable, dropped at the
@@ -241,6 +261,16 @@ pub struct CycleRunner {
     /// The approval desk an entry above the autonomy threshold waits at, and the slot this runner
     /// publishes the figures of a re-check into (feature 009); `None` gates nothing.
     approval_desk: Option<(DeskHandle, LiveRecheck)>,
+    /// The control desk that owns the settings in force (feature 011); `None` keeps the limits
+    /// resolved at start.
+    settings: Option<ControlDeskHandle>,
+    /// The strategy profile in force for the current cycle (feature 011).
+    strategy: StrategyProfile,
+    /// The model tier each role runs on this cycle (feature 011, FR-028): from the settings
+    /// snapshot taken at the start of the cycle, never read again while the cycle runs.
+    tiers: protocol::Tiers,
+    /// The profile and any style the current cycle ran under, once its agents have answered.
+    cycle_choice: StrategyChoice,
 }
 
 /// Why an event cycle starts: the move the Position Monitor saw (feature 006, FR-023).
@@ -274,6 +304,13 @@ impl CycleRunner {
     ) -> Self {
         let capital = config.allocation.value.get();
         let policy_limits = PolicyLimits::from_resolved(config);
+        let approval_expiry = expiry_minutes(config.limit(LimitKey::ApprovalExpiry).value);
+        let placement_window = window_seconds(config.limit(LimitKey::PlacementWindow).value);
+        let strategy = config.strategy_profile.value;
+        let tiers = AgentRole::ALL
+            .into_iter()
+            .map(|role| (role, config.ai.tier_of(role)))
+            .collect();
         let (config, limits) = config_maps(config);
         let running_since = clock.now();
         let capital_known = (capital > Decimal::ZERO).then_some(capital);
@@ -303,7 +340,13 @@ impl CycleRunner {
             team: None,
             capital,
             recent: Vec::new(),
+            approval_expiry,
+            placement_window,
             policy_limits,
+            settings: None,
+            strategy,
+            tiers,
+            cycle_choice: StrategyChoice::default(),
             risk,
             approval: None,
             execution: None,
@@ -427,6 +470,58 @@ impl CycleRunner {
     }
 
     /// The eight limits in force, fixed when the runner was built.
+    /// Read the settings in force from the control desk: at the start of each cycle the runner
+    /// takes the current snapshot once and uses only it for that cycle (feature 011, FR-011).
+    pub fn with_settings(mut self, desk: ControlDeskHandle) -> Self {
+        self.settings = Some(desk);
+        self
+    }
+
+    /// Take this cycle's settings: first let pending changes whose candle close has come take
+    /// effect, then clone the snapshot once. The limits the cycle evaluates and records are
+    /// those of the snapshot, whatever is published meanwhile.
+    async fn begin_cycle_settings(&mut self) {
+        let Some(desk) = self.settings.clone() else {
+            return;
+        };
+        let _ = desk.promote_due().await;
+        self.take_settings(&desk.settings_in_force());
+    }
+
+    /// The approval expiry the current cycle runs under.
+    fn approval_expiry(&self) -> time::Duration {
+        self.approval_expiry
+    }
+
+    fn take_settings(&mut self, snapshot: &SettingsInForce) {
+        self.policy_limits = snapshot.policy_limits();
+        self.approval_expiry = expiry_minutes(snapshot.limit(LimitKey::ApprovalExpiry));
+        self.placement_window = window_seconds(snapshot.limit(LimitKey::PlacementWindow));
+        self.strategy = snapshot.strategy.value;
+        self.tiers = snapshot
+            .tiers
+            .iter()
+            .map(|(role, tier)| (*role, tier.value))
+            .collect();
+        // The record's `config` map shows the fifteen settings of the page as the cycle ran them.
+        for key in SettingKey::all() {
+            let source = serde_json::to_value(snapshot.source(key)).unwrap_or(Value::Null);
+            self.config.insert(
+                key.form_key(),
+                json!({ "value": snapshot.value(key).display(key), "source": source }),
+            );
+        }
+        self.limits = LimitKey::ALL
+            .into_iter()
+            .map(|key| {
+                (
+                    key.key().to_owned(),
+                    Value::String(format_limit(key, snapshot.limit(key))),
+                )
+            })
+            .collect();
+    }
+
     pub fn policy_limits(&self) -> &PolicyLimits {
         &self.policy_limits
     }
@@ -686,6 +781,7 @@ impl CycleRunner {
         close: CandleClose,
         event: Option<EventStart>,
     ) -> Result<Handled, TrailError> {
+        self.begin_cycle_settings().await;
         let Some(team) = self.team.clone() else {
             return self.handle(close);
         };
@@ -738,6 +834,8 @@ impl CycleRunner {
             },
         };
         let started = self.clock.monotonic();
+        // A cycle that ends before its agents answer still ran under the profile in force.
+        self.cycle_choice = StrategyChoice::new(self.strategy, None).unwrap_or_default();
         let late =
             cycle_time - close_time > time::Duration::try_from(LATE_AFTER).unwrap_or_default();
         let deadline = cycle_deadline(&close);
@@ -797,12 +895,14 @@ impl CycleRunner {
                 });
             }
             let recent = Value::Array(self.recent.clone());
-            let bounded = protocol::run_bounded(
+            let bounded = protocol::run_bounded_under(
                 &team.gateway,
                 self.clock.as_ref(),
                 &agent_snapshot,
                 deadline,
                 &recent,
+                self.strategy,
+                &self.tiers,
             );
             // A kill during the cycle abandons it: the request in flight is dropped (feature 010).
             let result = match self.kill.clone() {
@@ -816,7 +916,15 @@ impl CycleRunner {
             let (instructions, models) = protocol::versions_of(&result.ledger.reports);
             record.versions.agent_instructions = instructions;
             record.versions.models = models;
-            record.versions.strategy_profile = STRATEGY_PROFILE.to_owned();
+            // A style is kept only when the answer that stated it was valid (FR-026).
+            self.cycle_choice = StrategyChoice::new(
+                self.strategy,
+                result
+                    .ledger
+                    .chosen_style
+                    .filter(|_| self.strategy == StrategyProfile::Discretionary),
+            )
+            .unwrap_or_default();
             record.agents_ran = true;
             record.flagged_news = snapshot::flagged_indexes(&agent_snapshot.value);
             record.agent_snapshot = Some(agent_snapshot.value);
@@ -952,6 +1060,7 @@ impl CycleRunner {
                     evaluation: first_pass.clone(),
                     pair: close.view.pair.clone(),
                     interval: close.view.interval,
+                    expiry: self.approval_expiry(),
                     time_exit_candles: proposal.and_then(|p| p.time_exit_candles),
                     rationale: proposal.map(|p| p.rationale.clone()).unwrap_or_default(),
                     concerns: record
@@ -1033,6 +1142,8 @@ impl CycleRunner {
             return;
         };
         let cycle_id = approval.cycle_id();
+        execution.cycle_strategy(cycle_id, self.cycle_choice);
+        execution.cycle_placement_window(self.placement_window);
         let report = execution
             .execute(ExecutableAction::Approved {
                 origin: EntryOrigin::Automatic,
@@ -1408,7 +1519,8 @@ impl CycleRunner {
             mode.event.map(|event| event.reference),
             mode.allowed,
             discard,
-        );
+        )
+        .with_strategy(self.cycle_choice);
         if let Some(request_id) = awaiting {
             stored = stored.awaiting_approval(request_id);
         }
@@ -1489,6 +1601,9 @@ impl CycleRunner {
     /// Record the close, unless it is a replay, predates Running, or the runner has halted. On a
     /// write failure the runner halts and the error is returned for the caller to act on.
     pub fn handle(&mut self, close: CandleClose) -> Result<Handled, TrailError> {
+        if let Some(desk) = self.settings.clone() {
+            self.take_settings(&desk.settings_in_force());
+        }
         if self.halted {
             return Ok(Handled::Ignored);
         }

@@ -148,12 +148,15 @@ use std::sync::{Arc, Mutex};
 
 use actrader::audit::record::{ActionValues, OperatorActionEntry};
 use actrader::audit::trail::TrailError;
+use actrader::config::ResolvedConfig;
+use actrader::config::settings::SettingsInForce;
 use actrader::control::desk::{ControlDesk, ControlEnv, ControlTrail, DeskConfig, DeskHandle};
 use actrader::control::fold::ControlFold;
 use actrader::control::request::{
     ControlAction, ControlAnswer, ControlRequest, ControlStatus, KillStatus, Origin, PeakFlag,
 };
 use actrader::control::validate::{ControlFacts, DailyHaltFacts};
+use actrader::domain::interval::Interval;
 use actrader::domain::state::InstanceState;
 use actrader::execution::position::PositionSnapshot;
 use actrader::ids::{IdGenerator, InstanceId};
@@ -247,6 +250,8 @@ pub struct FakeEnv {
     pub drawdown_limit: Mutex<Decimal>,
     pub peak: Mutex<Decimal>,
     pub equity: Mutex<Decimal>,
+    /// Today's loss in quote currency, for the consequence figures.
+    pub loss_today: Mutex<Decimal>,
     /// The peak choices the desk applied, in order.
     pub resumed: Mutex<Vec<PeakFlag>>,
     /// A decision cycle is running now, and how many the desk asked the runner for.
@@ -254,6 +259,10 @@ pub struct FakeEnv {
     pub cycle_requests: AtomicU32,
     /// The Instance has no cycle runner to hand a requested cycle to.
     pub no_cycle_runner: AtomicBool,
+    /// Every settings snapshot the desk asked the lifecycle record to hold, in order.
+    pub snapshots: Mutex<Vec<actrader::config::settings::SettingsSnapshot>>,
+    /// Where the desk saves and deletes Configuration Profiles; none until a test sets it.
+    pub profiles_dir: Mutex<Option<PathBuf>>,
 }
 
 impl FakeEnv {
@@ -273,10 +282,13 @@ impl FakeEnv {
             drawdown_limit: Mutex::new(dec("8")),
             peak: Mutex::new(dec("1000")),
             equity: Mutex::new(dec("1000")),
+            loss_today: Mutex::new(dec("0")),
             resumed: Mutex::new(Vec::new()),
             cycle_running: AtomicBool::new(false),
             cycle_requests: AtomicU32::new(0),
+            snapshots: Mutex::new(Vec::new()),
             no_cycle_runner: AtomicBool::new(false),
+            profiles_dir: Mutex::new(None),
         }
     }
 
@@ -295,6 +307,37 @@ impl Default for FakeEnv {
 }
 
 impl ControlEnv for FakeEnv {
+    fn profiles_dir(&self) -> Option<PathBuf> {
+        self.profiles_dir.lock().unwrap().clone()
+    }
+
+    fn consequence_figures(
+        &self,
+        _position: &PositionSnapshot,
+    ) -> actrader::control::consequence::ConsequenceFigures {
+        actrader::control::consequence::ConsequenceFigures {
+            quote_asset: "USDT".to_owned(),
+            allocation: dec("500"),
+            capital: dec("500"),
+            capital_day_start: dec("500"),
+            peak_equity: dec("500"),
+            loss_today: *self.loss_today.lock().unwrap(),
+            drawdown_now: dec("0"),
+            entries_today: 0,
+            last_price: Some(dec("100")),
+            avg_traded_value_per_interval: Some(dec("20000")),
+            interval: actrader::domain::interval::Interval::M15,
+            risk_per_trade_pct: dec("1"),
+            position_value_cap_pct: dec("100"),
+            daily_loss_pct: dec("3"),
+            drawdown_pct: dec("8"),
+        }
+    }
+
+    fn settings_changed(&self, snapshot: &actrader::config::settings::SettingsSnapshot) {
+        self.snapshots.lock().unwrap().push(snapshot.clone());
+    }
+
     fn facts(&self, position: &PositionSnapshot, _fold: &ControlFold) -> ControlFacts {
         ControlFacts {
             state: *self.state.lock().unwrap(),
@@ -438,6 +481,11 @@ impl DeskRig {
             approvals: None,
             kill: None,
             fold: ControlFold::new(),
+            settings: Arc::new(SettingsInForce::from_resolved(
+                &ResolvedConfig::with_defaults("BTC/USDT".parse().unwrap(), Interval::H1),
+                T0,
+            )),
+            interval: Interval::H1,
         });
         Self {
             rig,

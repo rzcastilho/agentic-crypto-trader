@@ -151,6 +151,26 @@ pub const TERMS: &[(&str, &str)] = &[
         "operator-initiated",
         "Marks a record that came from your own control on the position or a cycle, not from the agents' decision. Kill switch marks a kill.",
     ),
+    (
+        "strategy-profile",
+        "The named way the Strategist approaches a trade: trend following, mean reversion, breakout, or discretionary, where it picks one of those itself. The risk limits apply the same under every profile.",
+    ),
+    (
+        "model-tier",
+        "How capable, and how costly, the AI model for one agent role is: fast, balanced, or advanced. A different tier changes what each cycle costs, not what the Policy Engine allows.",
+    ),
+    (
+        "configuration-profile",
+        "A saved set of the fifteen settings you can start another Instance with. Saving it does not change the Instance you are looking at.",
+    ),
+    (
+        "pending-change",
+        "A change you confirmed that has not taken effect yet. It starts at the next candle close, or when the next cycle begins, whichever comes first.",
+    ),
+    (
+        "loosening",
+        "A change that lets the Instance risk more than before, such as a higher loss limit. You are asked to confirm it, and the confirmation states what it can cost in the quote currency.",
+    ),
 ];
 
 /// The help text of `term`, if it has one.
@@ -233,6 +253,24 @@ mod tests {
             "drawdown",
             "resume-condition",
             "operator-initiated",
+        ] {
+            let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
+            assert!(
+                (1..=2).contains(&sentences(text)),
+                "{term}: {} sentences",
+                sentences(text)
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_and_profile_terms_have_a_short_entry() {
+        for term in [
+            "strategy-profile",
+            "model-tier",
+            "configuration-profile",
+            "pending-change",
+            "loosening",
         ] {
             let text = lookup(term).unwrap_or_else(|| panic!("no help text for {term}"));
             assert!(

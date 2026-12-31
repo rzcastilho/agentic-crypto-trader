@@ -32,7 +32,7 @@ fn the_environment_credential_is_reported_by_source_and_never_by_value() {
         "{text}"
     );
     assert!(text.contains("ai.model.standard"), "{text}");
-    assert!(text.contains("ai.tier.strategist"), "{text}");
+    assert!(text.contains("tier strategist"), "{text}");
     assert!(!text.contains(CANARY));
     assert!(
         !tree_contains(&home.path().join("state"), CANARY),

@@ -2,8 +2,10 @@
 //! Both share one schema. Unknown keys at either level are refused, TOML floats are never
 //! accepted for decimal values, and every problem found is reported, not just the first.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
+use time::OffsetDateTime;
 use toml::{Table, Value};
 
 use super::ai;
@@ -11,11 +13,12 @@ use super::execution::{self, ExecKey};
 use super::limits::{self, LimitKey};
 use super::resolve::{NOT_STARTED, refuse};
 use super::{Allocation, DashboardPort, SettingsLayer, Source};
+use crate::agents::strategy_profiles::StrategyProfile;
 use crate::domain::mode::{Exchange, Mode};
 use crate::error::{AppError, ValueError};
 
 /// Top-level keys the schema accepts; `limits` is the only table.
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 9] = [
     "mode",
     "exchange",
     "allocation",
@@ -24,6 +27,7 @@ const KEYS: [&str; 8] = [
     "ai",
     "slippage",
     "event_move",
+    "strategy_profile",
 ];
 
 /// Parse the text of one settings file into a layer stamped by `source`. Values that parse are
@@ -90,6 +94,13 @@ pub fn parse(text: &str, source: &Source, path: &Path) -> (SettingsLayer, Vec<Ap
                 "event_move",
                 exec_param(ExecKey::EventMove, value).map(|v| layer.event_move = Some(v)),
             ),
+            "strategy_profile" => collect(
+                &mut errors,
+                "strategy_profile",
+                text_value("strategy_profile", value)
+                    .and_then(StrategyProfile::parse_named)
+                    .map(|v| layer.strategy_profile = Some(v)),
+            ),
             "ai" => ai::parse_table(value, source, path, &mut layer.ai, &mut errors),
             other => errors.push(unknown_key(other, source, path, &KEYS)),
         }
@@ -117,6 +128,153 @@ fn parse_limits(
             Err(e) => errors.push(refuse(key.spec().label, source, e)),
         }
     }
+}
+
+/// The accepted form of a profile name, for the answer to one that is not.
+pub const PROFILE_NAME_FORM: &str = "1 to 40 letters, digits, hyphen or underscore";
+
+/// The file in `dir` whose name is exactly `<name>.toml`, found by listing the directory: a file
+/// system that ignores letter case must not let `Cautious` reach `cautious.toml`.
+pub fn find_profile_exact(dir: &Path, name: &str) -> Option<PathBuf> {
+    let wanted = format!("{name}.toml");
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_str() == Some(wanted.as_str()))
+        .then(|| dir.join(wanted))
+}
+
+/// The existing profile file whose name equals `name` ignoring letter case, with its own name:
+/// saving under a name that differs only in case is saving over this profile.
+pub fn find_profile_ignoring_case(dir: &Path, name: &str) -> Option<(String, PathBuf)> {
+    let lower = name.to_ascii_lowercase();
+    let mut found: Vec<String> = profile_names(dir)
+        .into_iter()
+        .filter(|n| n.to_ascii_lowercase() == lower)
+        .collect();
+    found.sort();
+    // An exact match wins when two spellings somehow exist.
+    let own = found
+        .iter()
+        .find(|n| n.as_str() == name)
+        .or_else(|| found.first())?
+        .clone();
+    let path = dir.join(format!("{own}.toml"));
+    Some((own, path))
+}
+
+/// Every profile file name (without `.toml`) in `dir` that is a valid profile name, sorted.
+pub fn profile_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            let stem = file.strip_suffix(".toml")?;
+            stem.parse::<super::ProfileName>()
+                .ok()
+                .map(|n| n.to_string())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The text of a page-saved profile: `values` maps form keys (`risk_per_trade`,
+/// `strategy_profile`, `tier.<role>`) to their display notation. Limits go under `[limits]`, the
+/// tiers under `[ai.tier]`, in notation [`parse`] reads back.
+pub fn render_profile(
+    instance: &str,
+    at: OffsetDateTime,
+    values: &BTreeMap<String, String>,
+) -> String {
+    use time::format_description::well_known::Rfc3339;
+    let stamp = at.format(&Rfc3339).unwrap_or_default();
+    let mut out = format!("# Saved from the dashboard of Instance {instance} at {stamp}.\n");
+    let quote = |v: &str| format!("\"{v}\"");
+    if let Some(profile) = values.get("strategy_profile") {
+        out.push_str(&format!("strategy_profile = {}\n", quote(profile)));
+    }
+    out.push_str("\n[limits]\n");
+    for key in LimitKey::ALL {
+        if let Some(v) = values.get(key.key()) {
+            // Counts are TOML integers; every other unit is a quoted string.
+            if v.chars().all(|c| c.is_ascii_digit()) {
+                out.push_str(&format!("{} = {v}\n", key.key()));
+            } else {
+                out.push_str(&format!("{} = {}\n", key.key(), quote(v)));
+            }
+        }
+    }
+    let tiers: Vec<(&str, &String)> = values
+        .iter()
+        .filter_map(|(k, v)| k.strip_prefix("tier.").map(|role| (role, v)))
+        .collect();
+    if !tiers.is_empty() {
+        out.push_str("\n[ai.tier]\n");
+        for (role, tier) in tiers {
+            out.push_str(&format!("{role} = {}\n", quote(tier)));
+        }
+    }
+    out
+}
+
+/// Write the profile `name` into `dir` (created 0700): a temporary file in the same directory at
+/// 0600, then a rename. Returns the path written.
+pub fn write_profile(dir: &Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
+    crate::paths::create_private_dir_all(dir)?;
+    let path = dir.join(format!("{name}.toml"));
+    crate::paths::write_private_file_atomic(&path, text.as_bytes())?;
+    Ok(path)
+}
+
+/// The settings a profile file holds as `key -> notation` (`limits.` and `ai.tier.` entries named
+/// as the form keys), read without validating the values against any bound. `None` when the
+/// text is not TOML. Used to show the old values on an overwrite and by `profile show`.
+pub fn profile_entries(text: &str) -> Option<BTreeMap<String, String>> {
+    let table: Table = text.parse().ok()?;
+    let mut out = BTreeMap::new();
+    let show = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    for (key, value) in &table {
+        match (key.as_str(), value) {
+            ("limits", Value::Table(limits)) => {
+                for (k, v) in limits {
+                    out.insert(k.clone(), show(v));
+                }
+            }
+            ("ai", Value::Table(ai)) => {
+                for (k, v) in ai {
+                    match v {
+                        Value::Table(sub) => {
+                            for (name, v) in sub {
+                                out.insert(format!("ai.{k}.{name}"), show(v));
+                            }
+                        }
+                        other => {
+                            out.insert(format!("ai.{k}"), show(other));
+                        }
+                    }
+                }
+            }
+            (_, Value::Table(_)) => {}
+            (k, v) => {
+                out.insert(k.to_owned(), show(v));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A page-saved profile's key for a setting in [`profile_entries`] notation: tiers live under
+/// `ai.tier.<role>` in the file and `tier.<role>` on the page.
+pub fn file_key(form_key: &str) -> String {
+    form_key
+        .strip_prefix("tier.")
+        .map_or_else(|| form_key.to_owned(), |role| format!("ai.tier.{role}"))
 }
 
 pub(super) fn unknown_key(key: &str, source: &Source, path: &Path, valid: &[&str]) -> AppError {
@@ -447,5 +605,70 @@ approval_expiry = "30m"
             text.contains("setting: allocation (from profile fast (/c/profiles/fast.toml))"),
             "{text}"
         );
+    }
+}
+
+/// Property tests: random in-bounds values round-trip through the profile writer and parser
+/// (feature 011).
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::agents::roles::{AgentRole, ModelTier};
+    use crate::config::limits::INSTANCE_KEYS;
+
+    fn at() -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH
+    }
+
+    proptest! {
+        #[test]
+        fn in_bounds_values_round_trip_through_the_writer_and_the_parser(
+            seed in proptest::collection::vec(0u32..1000, 10),
+            profile in 0usize..4,
+            tiers in proptest::collection::vec(any::<bool>(), 4),
+        ) {
+            let mut wanted = BTreeMap::new();
+            let mut expected = BTreeMap::new();
+            for (key, n) in INSTANCE_KEYS.into_iter().zip(&seed) {
+                let spec = key.spec();
+                let low = spec.tightest.min(spec.loosest);
+                let high = spec.tightest.max(spec.loosest);
+                // A value inside the bounds, on the grid of the unit's notation.
+                let raw = low + (high - low) * rust_decimal::Decimal::from(*n)
+                    / rust_decimal::Decimal::from(1000);
+                let value = if matches!(
+                    spec.unit,
+                    limits::Unit::Count | limits::Unit::Seconds | limits::Unit::Minutes
+                ) {
+                    raw.round()
+                } else {
+                    raw.round_dp(2)
+                };
+                if limits::check_bounds(key, value).is_err() {
+                    continue;
+                }
+                wanted.insert(key.key().to_owned(), limits::format_limit(key, value));
+                expected.insert(key, value);
+            }
+            let names = StrategyProfile::names();
+            wanted.insert("strategy_profile".to_owned(), names[profile].to_owned());
+            for (role, high) in AgentRole::ALL.into_iter().zip(&tiers) {
+                let tier = if *high { ModelTier::Advanced } else { ModelTier::Standard };
+                wanted.insert(format!("tier.{}", role.as_str()), tier.as_str().to_owned());
+            }
+            let text = render_profile("0193f2a4", at(), &wanted);
+            let path = PathBuf::from("/c/profiles/p.toml");
+            let source = Source::AccountConfig { path: path.clone() };
+            let (layer, errors) = parse(&text, &source, &path);
+            prop_assert!(errors.is_empty(), "{errors:?}\n{text}");
+            prop_assert_eq!(layer.limits.len(), expected.len());
+            for (key, value) in expected {
+                prop_assert_eq!(layer.limits[&key], value, "{:?}", key);
+            }
+            prop_assert_eq!(layer.strategy_profile.map(|p| p.name()), Some(names[profile]));
+            prop_assert_eq!(layer.ai.tiers.len(), 4);
+        }
     }
 }

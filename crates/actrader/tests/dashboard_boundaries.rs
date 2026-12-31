@@ -101,9 +101,10 @@ fn the_script_uses_only_safe_dom_writes_and_makes_no_external_or_mutating_reques
         let end = call.find(')').map_or(call.len(), |i| i + 1);
         let call = &call[..end];
         // The guarded routes are the dashboard's only writes: the threshold and the approval of a
-        // request (feature 009) and the Operator controls (feature 010). Each needs the session
-        // token and a same-origin request.
+        // request (feature 009), the Operator controls (feature 010) and the settings (feature
+        // 011). Each needs the session token and a same-origin request.
         if call.starts_with("fetch('/api/threshold'")
+            || call.starts_with("fetch('/api/settings/'")
             || call.starts_with("fetch('/api/approval/'")
             || call.starts_with("fetch('/api/control/'")
         {

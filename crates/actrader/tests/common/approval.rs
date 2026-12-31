@@ -241,6 +241,7 @@ pub fn sample_request(
             evaluation: &evaluation,
             pair: "BTC/USDT".parse().unwrap(),
             interval: Interval::M15,
+            expiry: actrader::approval::request::EXPIRY_CAP,
             time_exit_candles: Some(12),
             rationale: "Momentum is turning. Volume confirms. Stop is tight. Target is near."
                 .to_owned(),

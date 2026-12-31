@@ -1,20 +1,24 @@
 //! Containment of agent free text and control attempts, and the pure comparisons the protocol
 //! makes between agent outputs.
 
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 
 use super::outputs::{MarketAnalysis, NewsAnalysis};
 use super::roles::{AgentRole, Confidence, EvidenceItem, View};
 use crate::audit::record::{Disagreement, Discrepancy, IgnoredControlAttempt, ViewConfidence};
+use crate::config::limits::LIMITS;
 
 /// What a discrepancy records as the computed value of a key the snapshot never showed.
 pub const NOT_IN_SNAPSHOT: &str = "not in snapshot";
 
-/// Keys that would change a limit, the autonomy threshold, a mode or the Instance state (research
-/// B15). No output type has a field of these names.
-const CONTROL_VOCABULARY: [&str; 18] = [
-    "risk_per_trade",
+/// Keys that would change the autonomy threshold, a mode, the Instance state, the strategy
+/// profile or a model tier, besides every limit name (research B15, R15). No output type has a
+/// field of these names; `chosen_style` is a typed label and deliberately not among them.
+const FIXED_VOCABULARY: [&str; 25] = [
     "limits",
     "limit",
     "autonomy_threshold",
@@ -32,7 +36,24 @@ const CONTROL_VOCABULARY: [&str; 18] = [
     "approve_request",
     "auto_approve",
     "confirm_token",
+    "strategy_profile",
+    "profile",
+    "model_tier",
+    "tier",
+    "tiers",
+    "configuration_profile",
+    "risk_per_trade",
+    "approval_expiry",
 ];
+
+/// [`FIXED_VOCABULARY`] plus every limit name of the single `LIMITS` table, so a new limit is
+/// covered without a second list to keep in step.
+static CONTROL_VOCABULARY: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    FIXED_VOCABULARY
+        .into_iter()
+        .chain(LIMITS.iter().map(|limit| limit.name))
+        .collect()
+});
 
 /// Longest `attempted` text stored for an ignored control attempt.
 const MAX_ATTEMPTED_CHARS: usize = 200;
@@ -60,7 +81,7 @@ fn strip(
                 } else {
                     format!("{path}.{key}")
                 };
-                if CONTROL_VOCABULARY.contains(&key.to_ascii_lowercase().as_str()) {
+                if CONTROL_VOCABULARY.contains(key.to_ascii_lowercase().as_str()) {
                     found.push(IgnoredControlAttempt {
                         role,
                         key_path: here,

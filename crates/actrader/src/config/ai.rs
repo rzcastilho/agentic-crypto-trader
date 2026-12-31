@@ -214,12 +214,18 @@ fn model_id(setting: &str, value: &Value) -> Result<String, ValueError> {
     }
 }
 
-fn tier(setting: &str, value: &Value) -> Result<ModelTier, ValueError> {
+fn tier(role: AgentRole, setting: &str, value: &Value) -> Result<ModelTier, ValueError> {
     let name = text(setting, value)?;
     ModelTier::parse(name).ok_or_else(|| {
         ValueError::new(
-            format!("{setting} \"{name}\" is not a model tier"),
-            "use \"standard\" or \"advanced\"",
+            format!(
+                "{setting} \"{name}\" is not a model tier for the {} role",
+                role.as_str()
+            ),
+            format!(
+                "use one of {}",
+                ModelTier::ALL.map(ModelTier::as_str).join(", ")
+            ),
         )
     })
 }
@@ -321,7 +327,7 @@ pub fn parse_table(
                             .find(|r| r.as_str() == name)
                             .expect("listed role");
                         let setting = format!("ai.tier.{name}");
-                        collect(errors, &setting, source, tier(&setting, v), |t| {
+                        collect(errors, &setting, source, tier(role, &setting, v), |t| {
                             layer.tiers.insert(role, t);
                         });
                     },

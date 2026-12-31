@@ -169,7 +169,11 @@ fn status_in_human_form_lists_every_ai_key_with_its_source() {
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8_lossy(&out.stdout);
     for key in AI_KEYS {
-        assert!(text.contains(key), "{key} missing from:\n{text}");
+        // The tier rows are labelled `tier <role>` (feature 011, contracts/cli.md).
+        let shown = key
+            .strip_prefix("ai.tier.")
+            .map_or_else(|| key.to_owned(), |role| format!("tier {role}"));
+        assert!(text.contains(&shown), "{key} missing from:\n{text}");
     }
     let line = text
         .lines()

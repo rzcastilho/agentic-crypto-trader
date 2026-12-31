@@ -108,6 +108,10 @@ fn run(cli: Cli) -> Result<(), AppError> {
             runtime.block_on(reopen_dashboard(paths, id, port.map(u16::from)))
         }
         Command::Trades(args) => trades(&args.instance, args.json),
+        Command::Profile { command } => {
+            let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+            profile(&paths, command)
+        }
         Command::Record {
             command: cli::RecordCommand::Show(args),
         } => record_show(&args.instance, args.record_id.as_deref(), args.json),
@@ -268,6 +272,92 @@ fn record_show(instance: &str, record_id: Option<&str>, json: bool) -> Result<()
         text
     };
     print_stdout(&text);
+    Ok(())
+}
+
+/// `profile list|show|delete` (contracts/cli.md).
+fn profile(paths: &Paths, command: cli::ProfileCommand) -> Result<(), AppError> {
+    use actrader::profile_cmd;
+    match command {
+        cli::ProfileCommand::List(args) => {
+            print_stdout(&profile_cmd::list(paths, args.json));
+            Ok(())
+        }
+        cli::ProfileCommand::Show(args) => {
+            print_stdout(&profile_cmd::show(paths, &args.name, args.json)?);
+            Ok(())
+        }
+        cli::ProfileCommand::Delete(args) => profile_delete(paths, &args),
+    }
+}
+
+/// `profile delete`: ask on a terminal (or `--yes`), then delete through a reachable Running
+/// Instance's inbox, which records it; otherwise delete here and log it.
+fn profile_delete(paths: &Paths, args: &cli::ProfileDeleteArgs) -> Result<(), AppError> {
+    use actrader::control::inbox;
+    use actrader::control::request::{
+        CONTROL_REQUEST_FORMAT, ControlAction, ControlRequest, Origin, Outcome,
+    };
+    let name = &args.name;
+    let path = actrader::profile_cmd::require_for_delete(paths, name)?;
+    if !args.yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(AppError::runtime(
+                "Refused: no terminal to confirm on",
+                "nothing was deleted",
+                format!("pass --yes to delete profile {name}"),
+            ));
+        }
+        print_stdout(&format!("Delete profile {name}? [y/N] "));
+        let mut reply = String::new();
+        let _ = std::io::stdin().read_line(&mut reply);
+        if !matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(AppError::runtime(
+                "Nothing was deleted.",
+                "the profile is still there",
+                format!("run `actrader profile delete {name}` again and answer y"),
+            ));
+        }
+    }
+    let store = Store::new(paths.clone(), Arc::new(SystemClock));
+    let running = store.list().ok().and_then(|l| {
+        l.records
+            .into_iter()
+            .find(|r| r.state == InstanceState::Running)
+    });
+    if let Some(record) = running {
+        let dir = paths.control_dir(&record.id);
+        let request_id = *UuidV7Generator.next_id().as_uuid();
+        let request = ControlRequest {
+            format: CONTROL_REQUEST_FORMAT,
+            request_id,
+            origin: Origin::CommandLine,
+            requested_at: SystemClock.now(),
+            action: ControlAction::ConfigProfileDelete { name: name.clone() },
+            confirmation_text: format!("Delete profile {name}."),
+            confirmed: true,
+        };
+        if inbox::write_request(&dir, &request).is_ok() {
+            let deadline = std::time::Instant::now() + control_wait();
+            while std::time::Instant::now() < deadline {
+                if let Ok(Some(answer)) = inbox::read_answer(&dir, request_id) {
+                    let _ = inbox::remove_answer(&dir, request_id);
+                    return match (answer.outcome, answer.reason) {
+                        (Outcome::Refused, Some(reason)) => Err(output::control_refusal(&reason)),
+                        _ => {
+                            print_stdout(&format!("Deleted profile {name}.\n"));
+                            Ok(())
+                        }
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // Nobody answered: take the request back and delete here.
+            let _ = inbox::remove_request(&dir, request_id);
+        }
+    }
+    actrader::profile_cmd::delete_local(&path, name)?;
+    print_stdout(&format!("Deleted profile {name}.\n"));
     Ok(())
 }
 

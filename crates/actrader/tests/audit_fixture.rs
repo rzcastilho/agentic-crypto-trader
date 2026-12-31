@@ -80,9 +80,9 @@ fn the_fixture_is_unchanged_by_verification() {
 fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tampering() {
     let (_dir, trail, checkpoint) = copy_of_fixture();
     let id = instance_id(&trail);
-    // Entry 7 claims `v` = 8 and carries a field this program has never heard of.
+    // Entry 7 claims `v` = 9 and carries a field this program has never heard of.
     modify_line(&trail, 6, |l| {
-        l.replacen("\"v\":1", "\"v\":8", 1)
+        l.replacen("\"v\":1", "\"v\":9", 1)
             .replace("\"seq\":7,", "\"seq\":7,\"future\":true,")
     });
     let report = verify(&id, &trail, &checkpoint, None);
@@ -90,7 +90,7 @@ fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tamper
     let failure = report.failure.expect("a failure");
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
     assert_eq!(failure.position, Some(7));
-    assert_eq!(failure.format_version, Some(8));
+    assert_eq!(failure.format_version, Some(9));
     assert_eq!(report.entries_checked, 6);
 }
 
@@ -397,6 +397,7 @@ fn older_fixture_dirs() -> Vec<PathBuf> {
         "trail-v1-v2-v3-v4",
         "trail-v1-v2-v3-v4-v5",
         "trail-v1-v2-v3-v4-v5-v6",
+        "trail-v1-v2-v3-v4-v5-v6-v7",
     ]
     .iter()
     .map(|name| root.join(name))
@@ -566,6 +567,7 @@ fn generate_fixtures_v1_v2_v3_v4_v5_v6_v7() {
         }),
         decision_ref: None,
         evaluation: None,
+        settings: None,
         at: stamp(),
     };
     writer.append_operator_action(&kill).unwrap();
@@ -615,4 +617,317 @@ fn generate_fixtures_v1_v2_v3_v4_v5_v6_v7() {
             ExecutionEntry::new(ids.next_id(), instance, stamp(), event).with_position(position);
         writer.append_execution(&entry).unwrap();
     }
+}
+
+/// Format 8 (feature 011) reads every committed older entry as before: a decision names
+/// `trend_following@1` with no style, an order or trade entry names the same profile, and an
+/// `operator_action` body v1 still decodes (data-model.md `DecisionRecord.strategy_choice`,
+/// `Execution entries.strategy`).
+#[test]
+fn the_v7_fixture_reads_as_trend_following_one_with_no_style() {
+    use actrader::agents::strategy_profiles::{StrategyChoice, StrategyProfile};
+    use actrader::audit::formats::decode_operator_action;
+    use actrader::audit::record::ExecutionEntry;
+
+    let lines = read_lines(&v7_fixture_dir().join("trail.jsonl"));
+    let (mut decisions, mut strategy_events, mut actions) = (0, 0, 0);
+    for line in &lines {
+        let envelope = decode_envelope(line.as_bytes()).unwrap();
+        match envelope.kind {
+            EntryKind::Decision => {
+                let record = decode_decision_v4(&envelope).unwrap();
+                assert!(
+                    record.strategy_choice.is_none(),
+                    "stored bytes are not rewritten"
+                );
+                let choice = record.strategy_choice();
+                assert_eq!(choice, StrategyChoice::default());
+                assert_eq!(choice.profile(), StrategyProfile::TrendFollowing);
+                assert_eq!(choice.version(), 1);
+                assert_eq!(choice.chosen_style(), None);
+                assert_eq!(
+                    record.base.base.versions.strategy_profile,
+                    "trend_following@1"
+                );
+                decisions += 1;
+            }
+            EntryKind::Execution => {
+                let entry = ExecutionEntry::from_json(envelope.entry_bytes()).unwrap();
+                assert!(entry.strategy.is_none());
+                if matches!(entry.event.name(), "order_request" | "position_closed") {
+                    assert_eq!(entry.strategy_choice(), StrategyChoice::default());
+                    strategy_events += 1;
+                }
+            }
+            EntryKind::OperatorAction => {
+                let entry = decode_operator_action(&envelope).unwrap();
+                assert_eq!(envelope.v, 1);
+                assert_eq!(entry.v, 1);
+                assert!(entry.settings.is_none());
+                actions += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(decisions > 0 && strategy_events > 0 && actions > 0);
+}
+
+/// The format 8 fixture: the committed `trail-v1-v2-v3-v4-v5-v6-v7` plus the entries feature 011
+/// adds: format 8 decisions naming a strategy profile, a trade close carrying `strategy`, and
+/// `operator_action` body v2 entries for a pending limit change, its promotion and a saved
+/// profile (contracts/trail-entries-v8.md).
+fn v8_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/audit/trail-v1-v2-v3-v4-v5-v6-v7-v8")
+}
+
+#[test]
+fn the_committed_v1_to_v8_trail_verifies_unchanged_and_keeps_the_older_bytes() {
+    let trail = v8_fixture_dir().join("trail.jsonl");
+    let before = std::fs::read(&trail).unwrap();
+    let report = verify(
+        &instance_id(&trail),
+        &trail,
+        &v8_fixture_dir().join("checkpoint.json"),
+        None,
+    );
+    assert_eq!(report.result, VerifyResult::Pass, "{report:#?}");
+    assert!(report.notes.is_empty(), "{report:#?}");
+    assert_eq!(report.entries_checked, read_lines(&trail).len() as u64);
+    assert_eq!(std::fs::read(&trail).unwrap(), before);
+
+    let older = read_lines(&v7_fixture_dir().join("trail.jsonl"));
+    let lines = read_lines(&trail);
+    assert!(lines.len() > older.len(), "format 8 entries were appended");
+    assert_eq!(lines[..older.len()], older[..], "older bytes are untouched");
+}
+
+#[test]
+fn the_v1_to_v8_trail_holds_the_format_8_entries() {
+    use actrader::agents::strategy_profiles::StrategyProfile;
+    use actrader::audit::formats::decode_operator_action;
+    use actrader::audit::record::ExecutionEntry;
+    use actrader::control::request::ActionType;
+
+    let older = read_lines(&v7_fixture_dir().join("trail.jsonl")).len();
+    let lines = read_lines(&v8_fixture_dir().join("trail.jsonl"));
+    let mut profiles = Vec::new();
+    let mut closes = Vec::new();
+    let mut actions = Vec::new();
+    for line in &lines[older..] {
+        let envelope = decode_envelope(line.as_bytes()).unwrap();
+        match envelope.kind {
+            EntryKind::Decision => {
+                let record = decode_decision_v4(&envelope).unwrap();
+                let choice = record.strategy_choice();
+                assert_eq!(
+                    record.base.base.versions.strategy_profile,
+                    choice.profile().id()
+                );
+                profiles.push((choice.profile(), choice.chosen_style()));
+            }
+            EntryKind::Execution => {
+                let entry = ExecutionEntry::from_json(envelope.entry_bytes()).unwrap();
+                closes.push(entry.strategy_choice().profile());
+            }
+            EntryKind::OperatorAction => {
+                let entry = decode_operator_action(&envelope).unwrap();
+                assert_eq!(entry.v, 2);
+                assert!(entry.settings.is_some());
+                actions.push(entry.action_type);
+            }
+            other => panic!("unexpected {other:?} entry"),
+        }
+    }
+    assert_eq!(
+        profiles,
+        [
+            (StrategyProfile::Breakout, None),
+            (
+                StrategyProfile::Discretionary,
+                Some(actrader::agents::strategy_profiles::Style::MeanReversion)
+            ),
+        ]
+    );
+    assert_eq!(closes, [StrategyProfile::Breakout]);
+    assert_eq!(
+        actions,
+        [
+            ActionType::LimitChange,
+            ActionType::SettingsPromoted,
+            ActionType::ConfigProfileSaved
+        ]
+    );
+}
+
+/// Writes the committed format 8 fixture. Refuses to overwrite.
+#[test]
+#[ignore = "writes the committed fixture"]
+fn generate_fixtures_v1_v2_v3_v4_v5_v6_v7_v8() {
+    use actrader::agents::strategy_profiles::{StrategyChoice, StrategyProfile, Style};
+    use actrader::audit::record::{
+        ActionValues, ExecutionEntry, ExecutionEvent, ExitType, OperatorActionEntry,
+        PositionClosed, SettingsChange, SettingsChangeKind, SettingsPromoted,
+    };
+    use actrader::control::request::{ActionType, Origin, Outcome};
+    use actrader::domain::state::InstanceState;
+    use common::policy::dec;
+    use time::Duration;
+    use uuid::Uuid;
+
+    let dir = v8_fixture_dir();
+    assert!(
+        !dir.join("trail.jsonl").exists(),
+        "{} is committed and must never be rewritten",
+        dir.display()
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["trail.jsonl", "checkpoint.json"] {
+        std::fs::copy(v7_fixture_dir().join(file), dir.join(file)).unwrap();
+    }
+    let trail = dir.join("trail.jsonl");
+    let instance = instance_id(&trail);
+    let at = datetime!(2026-12-30 09:00:00 UTC);
+    let clock = Arc::new(ManualClock::new(at));
+    let mut writer = TrailWriter::open(&trail, &dir.join("checkpoint.json"), clock).unwrap();
+    // Past every id the older entries used.
+    let ids = SequenceIdGenerator::new();
+    for _ in 0..3000 {
+        ids.next_id();
+    }
+    let mut tick = 0i64;
+    let mut stamp = || {
+        tick += 1;
+        at + Duration::seconds(tick)
+    };
+
+    // One decision under `breakout@1`, one discretionary cycle whose Strategist chose a style.
+    let choices = [
+        StrategyChoice::new(StrategyProfile::Breakout, None).unwrap(),
+        StrategyChoice::new(StrategyProfile::Discretionary, Some(Style::MeanReversion)).unwrap(),
+    ];
+    for (index, choice) in [(50, choices[0]), (51, choices[1])] {
+        let mut record = decision_v6(&ids, instance, index, V2Kind::Declined);
+        record.base.base.versions.record_format = 8;
+        writer
+            .append_decision_v6(&record.with_strategy(choice))
+            .unwrap();
+    }
+
+    // A trade closed under the breakout profile.
+    let closed = ExecutionEvent::PositionClosed(PositionClosed {
+        exit_type: ExitType::Stop,
+        gross_result: dec("-2.5"),
+        fees_quote: dec("0.2"),
+        net_result: dec("-2.7"),
+        gap_risk_quote: dec("0.5"),
+        dust_quantity: dec("0"),
+        closed_at: stamp(),
+    });
+    let entry = ExecutionEntry::new(ids.next_id(), instance, stamp(), closed)
+        .with_position(Uuid::now_v7())
+        .with_strategy(choices[0]);
+    writer.append_execution(&entry).unwrap();
+
+    // A loosened limit that waits, the promotion that put it in force, and a saved profile.
+    let values = ActionValues {
+        state: InstanceState::Running,
+        position_qty: None,
+        stop: None,
+        peak: Some(dec("10000")),
+        threshold: "unlimited".to_owned(),
+    };
+    let action = |ids: &SequenceIdGenerator,
+                  action_type: ActionType,
+                  outcome: Outcome,
+                  confirmed: bool,
+                  text: &str,
+                  settings: SettingsChange,
+                  at: time::OffsetDateTime| OperatorActionEntry {
+        v: 2,
+        record_id: ids.next_id(),
+        instance_id: instance,
+        action_id: *ids.next_id().as_uuid(),
+        action_type,
+        origin: Origin::dashboard("3f9a1c2b4d5e6f70"),
+        confirmation_text: text.to_owned(),
+        confirmation_given: confirmed,
+        outcome,
+        refusal: None,
+        before: values.clone(),
+        after: values.clone(),
+        kill: None,
+        decision_ref: None,
+        evaluation: None,
+        settings: Some(settings),
+        at,
+    };
+    let base_change = SettingsChange {
+        setting: "instance_daily_loss".to_owned(),
+        previous: "3%".to_owned(),
+        new: "5%".to_owned(),
+        in_force_before: "3%".to_owned(),
+        kind: SettingsChangeKind::Loosen,
+        bound: None,
+        figures_used: vec![(
+            "Instance capital at start of UTC day".to_owned(),
+            "500 USDT".to_owned(),
+        )],
+        profile: None,
+        profile_values: None,
+        promoted: None,
+    };
+    let limit = action(
+        &ids,
+        ActionType::LimitChange,
+        Outcome::Pending,
+        true,
+        "Instance daily loss 3 % → 5 %. The Instance halts after losing 25 USDT in one UTC day \
+         (previously 15 USDT), based on Instance capital at the start of the UTC day: 500 USDT.",
+        base_change.clone(),
+        stamp(),
+    );
+    writer.append_operator_action(&limit).unwrap();
+    let promoted_at = stamp();
+    let promoted = action(
+        &ids,
+        ActionType::SettingsPromoted,
+        Outcome::Done,
+        false,
+        "",
+        SettingsChange {
+            promoted: Some(SettingsPromoted {
+                action_ids: vec![limit.action_id],
+                in_force_from: promoted_at,
+            }),
+            ..base_change
+        },
+        promoted_at,
+    );
+    writer.append_operator_action(&promoted).unwrap();
+    let saved = action(
+        &ids,
+        ActionType::ConfigProfileSaved,
+        Outcome::Done,
+        true,
+        "Save the settings in force as the profile `cautious`.",
+        SettingsChange {
+            setting: "profile".to_owned(),
+            previous: String::new(),
+            new: "cautious".to_owned(),
+            in_force_before: String::new(),
+            kind: SettingsChangeKind::Unchanged,
+            bound: None,
+            figures_used: vec![],
+            profile: Some("cautious".to_owned()),
+            profile_values: Some(
+                [("instance_daily_loss".to_owned(), "5%".to_owned())]
+                    .into_iter()
+                    .collect(),
+            ),
+            promoted: None,
+        },
+        stamp(),
+    );
+    writer.append_operator_action(&saved).unwrap();
 }

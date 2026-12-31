@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::roles::{Confidence, EntryMethod, EvidenceItem, PositionActionKind, VerdictKind, View};
+use super::strategy_profiles::{StrategyProfile, Style};
 use crate::audit::record::Side;
 
 /// Longest reasoning stored in a record, in characters (spec Edge Cases).
@@ -131,6 +132,9 @@ pub struct StrategistOutput {
     pub reason: Option<String>,
     pub proposal: Option<TradeProposalInput>,
     pub action: Option<PositionActionInput>,
+    /// The style the discretionary profile chose; absent under every other profile (R10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_style: Option<Style>,
     pub invalidation: String,
     pub reasoning: String,
 }
@@ -346,9 +350,27 @@ impl TradeProposalInput {
 }
 
 impl StrategistOutput {
+    /// Parse an answer given under a fixed profile: it carries no `chosen_style`.
     pub fn parse(raw: &Value) -> Result<Self, String> {
+        Self::parse_for(raw, StrategyProfile::default())
+    }
+
+    /// Parse an answer given under `profile`: `chosen_style` is required and valid under the
+    /// discretionary profile, and absent under every other (R10).
+    pub fn parse_for(raw: &Value, profile: StrategyProfile) -> Result<Self, String> {
         let out: Self = parse(raw)?;
         let mut p = Problems::default();
+        match (profile, out.chosen_style) {
+            (StrategyProfile::Discretionary, None) => p.add(
+                "chosen_style",
+                "is required under the discretionary profile: trend_following, mean_reversion or breakout",
+            ),
+            (StrategyProfile::Discretionary, Some(_)) | (_, None) => {}
+            (_, Some(_)) => p.add(
+                "chosen_style",
+                format!("is allowed only under the discretionary profile, not {profile}"),
+            ),
+        }
         p.text("invalidation", &out.invalidation, MAX_INVALIDATION_CHARS);
         match (out.decision, &out.proposal, &out.action) {
             (DecisionKind::NoAction, None, None) => {
@@ -561,6 +583,35 @@ mod tests {
         let mut raw = entry();
         raw["proposal"]["side"] = json!("sell");
         assert!(StrategistOutput::parse(&raw).is_err());
+    }
+
+    #[test]
+    fn a_chosen_style_is_required_under_discretionary_and_refused_under_a_fixed_profile() {
+        let discretionary =
+            |raw: &Value| StrategistOutput::parse_for(raw, StrategyProfile::Discretionary);
+        let error = discretionary(&entry()).unwrap_err();
+        assert!(error.contains("chosen_style"), "{error}");
+        let mut raw = entry();
+        raw["chosen_style"] = Value::Null;
+        assert!(discretionary(&raw).is_err());
+        raw["chosen_style"] = json!("scalping");
+        assert!(discretionary(&raw).is_err());
+        raw["chosen_style"] = json!("breakout");
+        assert_eq!(
+            discretionary(&raw).unwrap().chosen_style,
+            Some(Style::Breakout)
+        );
+        for fixed in [
+            StrategyProfile::TrendFollowing,
+            StrategyProfile::MeanReversion,
+            StrategyProfile::Breakout,
+        ] {
+            let error = StrategistOutput::parse_for(&raw, fixed).unwrap_err();
+            assert!(error.contains("chosen_style"), "{fixed}: {error}");
+            raw["chosen_style"] = Value::Null;
+            assert!(StrategistOutput::parse_for(&raw, fixed).is_ok());
+            raw["chosen_style"] = json!("breakout");
+        }
     }
 
     #[test]

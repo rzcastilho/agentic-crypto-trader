@@ -21,8 +21,8 @@ use super::envelope::{EntryKind, Envelope, GENESIS_PREV};
 use super::record::{
     APPROVAL_ENVELOPE_VERSION, ApprovalEntry, Correction, DecisionRecord, DecisionRecordV2,
     DecisionRecordV3, DecisionRecordV4, EXECUTION_ENVELOPE_VERSION, ExecutionEntry,
-    OPERATOR_ACTION_ENVELOPE_VERSION, OperatorActionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3,
-    RECORD_FORMAT_V6, RECORD_FORMAT_V7, RecordError, RiskEventEntry,
+    OperatorActionEntry, RECORD_FORMAT_V2, RECORD_FORMAT_V3, RECORD_FORMAT_V6, RECORD_FORMAT_V7,
+    RECORD_FORMAT_V8, RecordError, RiskEventEntry, envelope_version_for,
 };
 use super::verify::record_id_at;
 use crate::clock::Clock;
@@ -435,11 +435,11 @@ impl TrailWriter {
     ) -> Result<(Appended, AppendReceipt), TrailError> {
         if !matches!(
             record.base.base.versions.record_format,
-            RECORD_FORMAT_V6 | RECORD_FORMAT_V7
+            RECORD_FORMAT_V6 | RECORD_FORMAT_V7 | RECORD_FORMAT_V8
         ) {
             return Err(TrailError::Rejected(RecordError {
                 field: "versions.record_format",
-                message: "must be 6 or 7".into(),
+                message: "must be 6, 7 or 8".into(),
             }));
         }
         self.append_decision_v4(record)
@@ -467,7 +467,7 @@ impl TrailWriter {
     ) -> Result<(Appended, AppendReceipt), TrailError> {
         let json = entry.to_json().map_err(TrailError::Rejected)?;
         let appended = self.append_entry(
-            OPERATOR_ACTION_ENVELOPE_VERSION,
+            envelope_version_for(entry.v),
             EntryKind::OperatorAction,
             json,
         )?;

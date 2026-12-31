@@ -21,6 +21,7 @@ pub mod fake_binance;
 pub mod fake_claude;
 pub mod gated;
 pub mod policy;
+pub mod settings;
 pub mod trail;
 
 /// The dummy credential spawned Instances run with (research B19).

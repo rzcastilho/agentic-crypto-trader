@@ -17,6 +17,7 @@ use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use super::record::RecordError;
+use crate::agents::strategy_profiles::StrategyChoice;
 use crate::ids::InstanceId;
 use crate::policy::input::{decimal, decimal_opt};
 
@@ -543,8 +544,14 @@ pub struct ExecutionEntry {
     pub position_id: Option<Uuid>,
     pub cycle_id: Option<Uuid>,
     pub origin: Option<ExecOrigin>,
+    /// The profile the order or trade ran under (feature 011): on an `order_request` that
+    /// places an order and on `position_closed`. Absent in an entry written before format 8.
+    pub strategy: Option<StrategyChoice>,
     pub event: ExecutionEvent,
 }
+
+/// Stored only when present, so an entry written before format 8 is byte-for-byte what it was.
+const STRATEGY_FIELD: &str = "strategy";
 
 impl ExecutionEntry {
     pub fn new(
@@ -561,8 +568,20 @@ impl ExecutionEntry {
             position_id: None,
             cycle_id: None,
             origin: None,
+            strategy: None,
             event,
         }
+    }
+
+    /// The profile of the order or trade; `trend_following@1` when the entry names none.
+    pub fn strategy_choice(&self) -> StrategyChoice {
+        self.strategy.unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn with_strategy(mut self, strategy: StrategyChoice) -> Self {
+        self.strategy = Some(strategy);
+        self
     }
 
     #[must_use]
@@ -591,6 +610,16 @@ impl ExecutionEntry {
         }
         if self.written_at.offset() != UtcOffset::UTC {
             return fail("written_at", "must be a UTC time");
+        }
+        let carries_strategy = matches!(
+            &self.event,
+            ExecutionEvent::OrderRequest(_) | ExecutionEvent::PositionClosed(_)
+        );
+        if self.strategy.is_some() && !carries_strategy {
+            return fail(
+                STRATEGY_FIELD,
+                "is carried by order_request and position_closed entries only",
+            );
         }
         match &self.event {
             ExecutionEvent::PositionOpened(_)
@@ -646,6 +675,12 @@ impl ExecutionEntry {
         ] {
             object.insert(name.into(), value.map_err(fail)?);
         }
+        if let Some(strategy) = &self.strategy {
+            object.insert(
+                STRATEGY_FIELD.into(),
+                serde_json::to_value(strategy).map_err(fail)?,
+            );
+        }
         Ok(Value::Object(object))
     }
 
@@ -662,6 +697,10 @@ impl ExecutionEntry {
         let Value::Object(mut object) = serde_json::from_str::<Value>(text).map_err(fail)? else {
             return Err(RecordError::new("execution", "is not an object"));
         };
+        let strategy = object
+            .remove(STRATEGY_FIELD)
+            .map(|v| serde_json::from_value::<StrategyChoice>(v).map_err(fail))
+            .transpose()?;
         let mut take = |name: &'static str| {
             object
                 .remove(name)
@@ -686,6 +725,7 @@ impl ExecutionEntry {
             position_id: serde_json::from_value(position_id?).map_err(fail)?,
             cycle_id: serde_json::from_value(cycle_id?).map_err(fail)?,
             origin: serde_json::from_value(origin?).map_err(fail)?,
+            strategy,
             event: serde_json::from_value(Value::Object(object)).map_err(fail)?,
         };
         entry.validate()?;

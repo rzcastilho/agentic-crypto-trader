@@ -17,14 +17,15 @@ use super::outputs::{
     MarketAnalysis, NewsAnalysis, Output, RiskOutput, StrategistDecision, StrategistOutput,
     TradeProposalInput, truncate_reasoning,
 };
-use super::roles::{AgentRole, EntryMethod, VerdictKind};
+use super::roles::{AgentRole, EntryMethod, ModelTier, VerdictKind};
 use super::schemas::schema_for;
 use super::snapshot::AgentSnapshot;
+use super::strategy_profiles::{StrategyProfile, Style};
 use super::{instructions, instructions_version};
 use crate::audit::record::{
     AbandonReason, AgentReport, Disagreement, Discrepancy, IgnoredControlAttempt, InputSummary,
-    MAX_INVOCATIONS, NoActionReason, Outcome, OutcomeReason, Reason, RiskVerdict, STRATEGY_PROFILE,
-    Side, SizedTradeProposal, ValidationError,
+    MAX_INVOCATIONS, NoActionReason, Outcome, OutcomeReason, Reason, RiskVerdict, Side,
+    SizedTradeProposal, ValidationError,
 };
 use crate::clock::Clock;
 use crate::gateway::provider::ProviderError;
@@ -42,6 +43,8 @@ pub struct Ledger {
     pub ignored_control_attempts: Vec<IgnoredControlAttempt>,
     /// Responses received so far (never above [`MAX_INVOCATIONS`]).
     pub invocations: u8,
+    /// The style the discretionary profile's Strategist last stated in a valid answer.
+    pub chosen_style: Option<Style>,
 }
 
 impl Ledger {
@@ -96,8 +99,13 @@ struct Answer<T> {
     structured: Value,
 }
 
+/// The model tier each role runs on in one cycle, taken from the settings snapshot.
+pub type Tiers = std::collections::BTreeMap<AgentRole, ModelTier>;
+
 struct Request<'a, T> {
     role: AgentRole,
+    /// The tier this cycle runs `role` on.
+    tier: ModelTier,
     deadline: OffsetDateTime,
     snapshot_bytes: u64,
     parts: Vec<(PriorKind, Value)>,
@@ -113,6 +121,7 @@ struct Request<'a, T> {
 async fn run_agent<T: Output>(request: Request<'_, T>) -> Result<Answer<T>, Failure> {
     let Request {
         role,
+        tier,
         deadline,
         snapshot_bytes,
         parts,
@@ -124,7 +133,6 @@ async fn run_agent<T: Output>(request: Request<'_, T>) -> Result<Answer<T>, Fail
         gateway,
     } = request;
     let mut previous_error: Option<String> = None;
-    let tier = gateway.config().tier_of(role);
     let model = gateway.config().model_of(tier).to_owned();
     for attempt in 1..=2_u8 {
         if left(sink) == 0 {
@@ -138,7 +146,7 @@ async fn run_agent<T: Output>(request: Request<'_, T>) -> Result<Answer<T>, Fail
             content = content.with(PriorKind::ValidationError, Value::String(error.clone()));
         }
         let invocation = gateway
-            .invoke(role, attempt, deadline, schema_for(role), content)
+            .invoke_as(role, tier, attempt, deadline, schema_for(role), content)
             .await;
         let usage_ref = {
             let mut ledger = held(sink);
@@ -478,7 +486,17 @@ pub async fn run(
     recent_decisions: &Value,
 ) -> CycleResult {
     let sink = Sink::default();
-    let mut result = decide(gateway, snapshot, deadline, recent_decisions, &sink).await;
+    let profile = StrategyProfile::default();
+    let mut result = decide(
+        gateway,
+        snapshot,
+        deadline,
+        recent_decisions,
+        profile,
+        &Tiers::new(),
+        &sink,
+    )
+    .await;
     result.ledger = std::mem::take(&mut *held(&sink));
     result
 }
@@ -497,6 +515,29 @@ pub async fn run_bounded(
     snapshot: &AgentSnapshot,
     deadline: OffsetDateTime,
     recent_decisions: &Value,
+) -> CycleResult {
+    run_bounded_under(
+        gateway,
+        clock,
+        snapshot,
+        deadline,
+        recent_decisions,
+        StrategyProfile::default(),
+        &Tiers::new(),
+    )
+    .await
+}
+
+/// [`run_bounded`] with the Strategist working under `profile` and each role on the tier `tiers`
+/// gives it (feature 011); a role `tiers` does not name runs on the gateway's own tier.
+pub async fn run_bounded_under(
+    gateway: &Gateway,
+    clock: &dyn Clock,
+    snapshot: &AgentSnapshot,
+    deadline: OffsetDateTime,
+    recent_decisions: &Value,
+    profile: StrategyProfile,
+    tiers: &Tiers,
 ) -> CycleResult {
     let sink = Sink::default();
     let left = |clock: &dyn Clock| Duration::try_from(deadline - clock.now()).ok();
@@ -518,7 +559,15 @@ pub async fn run_bounded(
         return abandon(&sink);
     };
     let due = clock.monotonic() + first;
-    let work = decide(gateway, snapshot, deadline, recent_decisions, &sink);
+    let work = decide(
+        gateway,
+        snapshot,
+        deadline,
+        recent_decisions,
+        profile,
+        tiers,
+        &sink,
+    );
     tokio::pin!(work);
     let mut wake = first;
     loop {
@@ -544,9 +593,19 @@ async fn decide(
     snapshot: &AgentSnapshot,
     deadline: OffsetDateTime,
     recent_decisions: &Value,
+    profile: StrategyProfile,
+    tiers: &Tiers,
     sink: &Sink,
 ) -> CycleResult {
     let ledger = Ledger::default();
+    let tier_of = |role| {
+        tiers
+            .get(&role)
+            .copied()
+            .unwrap_or_else(|| gateway.config().tier_of(role))
+    };
+    let parse_strategy = move |raw: &Value| StrategistOutput::parse_for(raw, profile);
+    let profile_text = json!(profile.content().description);
     let bytes = snapshot.bytes();
     let view = snapshot.agent_view();
     let analyst = |role| (role, vec![(PriorKind::Snapshot, view.clone())]);
@@ -562,6 +621,7 @@ async fn decide(
     let (market, news) = tokio::join!(
         run_agent(Request {
             role: market_role,
+            tier: tier_of(market_role),
             deadline,
             snapshot_bytes: bytes,
             parts: market_parts,
@@ -574,6 +634,7 @@ async fn decide(
         }),
         run_agent(Request {
             role: news_role,
+            tier: tier_of(news_role),
             deadline,
             snapshot_bytes: bytes,
             parts: news_parts,
@@ -622,6 +683,7 @@ async fn decide(
 
     let strategist = run_agent(Request {
         role: AgentRole::Strategist,
+        tier: tier_of(AgentRole::Strategist),
         deadline,
         snapshot_bytes: bytes,
         parts: vec![
@@ -629,19 +691,20 @@ async fn decide(
             (PriorKind::MarketReport, market.structured.clone()),
             (PriorKind::NewsReport, news.structured.clone()),
             (PriorKind::Disagreement, disagreement_json.clone()),
-            (PriorKind::StrategyProfile, json!(STRATEGY_PROFILE)),
+            (PriorKind::StrategyProfile, profile_text.clone()),
         ],
         prior_roles: vec![AgentRole::MarketAnalyst, AgentRole::NewsAnalyst],
         disagreement_given: true,
         discrepancies_given: 0,
         sink,
-        parse: &StrategistOutput::parse,
+        parse: &parse_strategy,
         gateway,
     })
     .await;
     let decision = match strategist {
         Ok(answer) => {
             discrepancies.extend(cited(AgentRole::Strategist, &answer.typed, snapshot));
+            held(sink).chosen_style = answer.typed.chosen_style;
             answer.typed.decision()
         }
         Err(failure) => {
@@ -756,6 +819,7 @@ async fn decide(
         let parse = move |raw: &Value| RiskOutput::parse_for(raw, proposed);
         let risk = run_agent(Request {
             role: AgentRole::RiskManager,
+            tier: tier_of(AgentRole::RiskManager),
             deadline,
             snapshot_bytes: bytes,
             parts: vec![
@@ -875,6 +939,7 @@ async fn decide(
 
         let asked = run_agent(Request {
             role: AgentRole::Strategist,
+            tier: tier_of(AgentRole::Strategist),
             deadline,
             snapshot_bytes: bytes,
             parts: vec![
@@ -882,7 +947,7 @@ async fn decide(
                 (PriorKind::MarketReport, market.structured.clone()),
                 (PriorKind::NewsReport, news.structured.clone()),
                 (PriorKind::Disagreement, disagreement_json.clone()),
-                (PriorKind::StrategyProfile, json!(STRATEGY_PROFILE)),
+                (PriorKind::StrategyProfile, profile_text.clone()),
                 (
                     PriorKind::VetoedProposal,
                     serde_json::to_value(&proposals[proposals.len() - 1]).unwrap_or(Value::Null),
@@ -905,13 +970,14 @@ async fn decide(
             disagreement_given: true,
             discrepancies_given: 0,
             sink,
-            parse: &StrategistOutput::parse,
+            parse: &parse_strategy,
             gateway,
         })
         .await;
         let revised = match asked {
             Ok(answer) => {
                 discrepancies.extend(cited(AgentRole::Strategist, &answer.typed, snapshot));
+                held(sink).chosen_style = answer.typed.chosen_style;
                 answer.typed.decision()
             }
             Err(failure) => {

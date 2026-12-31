@@ -13,10 +13,14 @@ use super::RECORD_FORMAT_V1;
 pub use super::approval_entry::*;
 pub use super::execution_entry::*;
 pub use super::operator_action::{
-    ActionValues, KillDetail, OPERATOR_ACTION_ENTRY_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION,
-    OperatorActionEntry, OperatorDecisionRef, Refusal,
+    ActionValues, KillDetail, OPERATOR_ACTION_ENTRY_V1, OPERATOR_ACTION_ENTRY_VERSION,
+    OPERATOR_ACTION_ENVELOPE_VERSION, OPERATOR_ACTION_ENVELOPE_VERSION_V2, OperatorActionEntry,
+    OperatorDecisionRef, Refusal, SettingsChange, SettingsChangeKind, SettingsPromoted,
+    envelope_version_for,
 };
 use crate::agents::roles::{AgentRole, Confidence, EntryMethod, ModelTier, VerdictKind, View};
+pub use crate::agents::strategy_profiles::StrategyChoice;
+use crate::agents::strategy_profiles::StrategyProfile;
 use crate::approval::request::RequestId;
 use crate::gateway::usage::{ModelUsage, UsageOutcome};
 use crate::ids::InstanceId;
@@ -864,6 +868,9 @@ pub const RECORD_FORMAT_V6: u32 = 6;
 /// `requested`, `operator` and `kill_switch`, the abandon reason `kill` and the approval reason
 /// `kill_switch`. Same in-memory type.
 pub const RECORD_FORMAT_V7: u32 = 7;
+/// Format 7 plus the strategy profile (feature 011): `strategy_choice`, any shipped
+/// `versions.strategy_profile`, and the `operator_action` body v2. Same in-memory type.
+pub const RECORD_FORMAT_V8: u32 = 8;
 
 /// Which outcomes a cycle may produce (`DecisionRecordV4.allowed_outcomes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -929,7 +936,13 @@ pub struct DecisionRecordV4 {
     pub approval_request_id: Option<RequestId>,
     /// Who caused this record (format 7); `agents` for every earlier format.
     pub initiator: Initiator,
+    /// The profile the cycle ran under (format 8). `None` on a record read from an earlier
+    /// format; [`DecisionRecordV4::strategy_choice`] then gives `trend_following@1`.
+    pub strategy_choice: Option<StrategyChoice>,
 }
+
+/// Stored from format 8 on; absent means `trend_following@1` with no style.
+const STRATEGY_CHOICE_FIELD: &str = "strategy_choice";
 
 /// Stored from format 7 on; absent means `agents`.
 const INITIATOR_FIELD: &str = "initiator";
@@ -950,17 +963,33 @@ impl DecisionRecordV4 {
             discard: None,
             approval_request_id: None,
             initiator: Initiator::Agents,
+            strategy_choice: None,
         }
     }
 
-    /// A record about to be written: format 7.
+    /// The profile this record's cycle ran under; `trend_following@1` for an earlier format.
+    pub fn strategy_choice(&self) -> StrategyChoice {
+        self.strategy_choice.unwrap_or_default()
+    }
+
+    /// The cycle ran under `choice`; `versions.strategy_profile` follows it (format 8).
+    #[must_use]
+    pub fn with_strategy(mut self, choice: StrategyChoice) -> Self {
+        self.base.base.versions.strategy_profile = choice.profile().id();
+        self.strategy_choice = Some(choice);
+        self
+    }
+
+    /// A record about to be written: format 8.
     pub fn new(
         mut base: DecisionRecordV3,
         event_reference_bid: Option<Decimal>,
         allowed_outcomes: AllowedOutcomes,
         discard: Option<Discard>,
     ) -> Self {
-        base.base.versions.record_format = RECORD_FORMAT_V7;
+        base.base.versions.record_format = RECORD_FORMAT_V8;
+        let choice = StrategyChoice::default();
+        base.base.versions.strategy_profile = choice.profile().id();
         Self {
             base,
             event_reference_bid,
@@ -968,6 +997,7 @@ impl DecisionRecordV4 {
             discard,
             approval_request_id: None,
             initiator: Initiator::Agents,
+            strategy_choice: Some(choice),
         }
     }
 
@@ -998,14 +1028,19 @@ impl DecisionRecordV4 {
     pub fn validate(&self) -> Result<(), RecordError> {
         if !matches!(
             self.base.base.versions.record_format,
-            RECORD_FORMAT_V4 | RECORD_FORMAT_V5 | RECORD_FORMAT_V6 | RECORD_FORMAT_V7
+            RECORD_FORMAT_V4
+                | RECORD_FORMAT_V5
+                | RECORD_FORMAT_V6
+                | RECORD_FORMAT_V7
+                | RECORD_FORMAT_V8
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 4, 5, 6 or 7",
+                "must be 4, 5, 6, 7 or 8",
             ));
         }
         self.validate_format_7()?;
+        self.validate_format_8()?;
         self.validate_approval()?;
         self.base.base.validate()?;
         self.base.validate_policy_fields()?;
@@ -1071,6 +1106,37 @@ impl DecisionRecordV4 {
         Ok(())
     }
 
+    /// What exists from format 8 only: `strategy_choice`. The version record names the same
+    /// profile, and the profile id is `trend_following@1` before format 8.
+    fn validate_format_8(&self) -> Result<(), RecordError> {
+        let named = &self.base.base.versions.strategy_profile;
+        if self.base.base.versions.record_format < RECORD_FORMAT_V8 {
+            if self.strategy_choice.is_some() {
+                return Err(RecordError::new(
+                    STRATEGY_CHOICE_FIELD,
+                    "is written only in a format 8 or later record",
+                ));
+            }
+            if named != STRATEGY_PROFILE {
+                return Err(RecordError::new(
+                    "versions.strategy_profile",
+                    format!("must be \"{STRATEGY_PROFILE}\" before format 8"),
+                ));
+            }
+            return Ok(());
+        }
+        let Some(choice) = self.strategy_choice else {
+            return Err(RecordError::new(STRATEGY_CHOICE_FIELD, "is missing"));
+        };
+        if *named != choice.profile().id() {
+            return Err(RecordError::new(
+                "versions.strategy_profile",
+                "must name the profile of strategy_choice",
+            ));
+        }
+        Ok(())
+    }
+
     /// `approval_request_id` is present exactly when the outcome reason is `awaiting_approval`,
     /// which exists from format 6 only.
     fn validate_approval(&self) -> Result<(), RecordError> {
@@ -1112,6 +1178,12 @@ impl DecisionRecordV4 {
                 serde_json::to_value(self.initiator).map_err(fail)?,
             );
         }
+        if let Some(choice) = &self.strategy_choice {
+            object.insert(
+                STRATEGY_CHOICE_FIELD.into(),
+                serde_json::to_value(choice).map_err(fail)?,
+            );
+        }
         if let Some(request) = self.approval_request_id {
             object.insert(
                 APPROVAL_REQUEST_ID_FIELD.into(),
@@ -1144,6 +1216,10 @@ impl DecisionRecordV4 {
             .map(|v| serde_json::from_value::<Initiator>(v).map_err(fail))
             .transpose()?
             .unwrap_or_default();
+        let strategy_choice = object
+            .remove(STRATEGY_CHOICE_FIELD)
+            .map(|v| serde_json::from_value::<StrategyChoice>(v).map_err(fail))
+            .transpose()?;
         let mut take = |name: &'static str| {
             object
                 .remove(name)
@@ -1163,6 +1239,7 @@ impl DecisionRecordV4 {
             discard,
             approval_request_id,
             initiator,
+            strategy_choice,
         };
         record.validate()?;
         Ok(record)
@@ -1278,10 +1355,11 @@ impl DecisionRecordV2 {
                 | RECORD_FORMAT_V5
                 | RECORD_FORMAT_V6
                 | RECORD_FORMAT_V7
+                | RECORD_FORMAT_V8
         ) {
             return Err(RecordError::new(
                 "versions.record_format",
-                "must be 2, 3, 4, 5, 6 or 7",
+                "must be 2, 3, 4, 5, 6, 7 or 8",
             ));
         }
         self.validate_providers()?;
@@ -1382,10 +1460,10 @@ impl DecisionRecordV2 {
                 "a cycle without agents has no reports, usage, invocations or agent versions",
             ));
         }
-        if self.versions.strategy_profile != STRATEGY_PROFILE {
+        if StrategyProfile::parse_id(&self.versions.strategy_profile).is_none() {
             return Err(RecordError::new(
                 "versions.strategy_profile",
-                format!("must be \"{STRATEGY_PROFILE}\""),
+                "must be a shipped strategy profile id such as \"trend_following@1\"",
             ));
         }
         let answered = |report: &AgentReport| -> Result<bool, RecordError> {

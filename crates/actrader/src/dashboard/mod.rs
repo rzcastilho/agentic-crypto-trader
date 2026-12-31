@@ -38,6 +38,7 @@ pub mod html;
 mod instance_page;
 mod record_view;
 pub mod risk_panel;
+pub mod settings_page;
 pub mod source;
 mod sse;
 pub mod view;
@@ -128,6 +129,10 @@ pub fn router_with_control(
         .route("/api/approval/{request_id}/reject", post(api_reject))
         .route("/api/control/{action}/preview", post(control::preview))
         .route("/api/control/{action}", post(control::act))
+        .route("/settings", any(settings_page::settings))
+        .route("/api/settings", get(settings_page::api_settings))
+        .route("/api/settings/{key}/preview", post(settings_page::preview))
+        .route("/api/settings/{key}", post(settings_page::change))
         .route("/api/records/{record_id}/live", get(record_live))
         .route("/events", get(events))
         .route("/assets/{file}", get(asset))
@@ -1025,7 +1030,8 @@ async fn record_live(State(app): State<App>, Path(record_id): Path<String>) -> R
 }
 
 async fn events(State(app): State<App>) -> Response {
-    match sse::events(app.source) {
+    let settings = app.control.as_ref().map(|c| c.settings_events());
+    match sse::events(app.source, settings) {
         Some(stream) => axum::response::IntoResponse::into_response(stream),
         None => not_found().await,
     }
@@ -1408,6 +1414,7 @@ mod tests {
             pid: 1,
             started_at: "2026-12-20T12:00:00Z".to_owned(),
             stopped_at: None,
+            settings_snapshot: None,
         }
     }
 

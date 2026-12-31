@@ -44,6 +44,7 @@ fn record() -> Record {
         pid: 1,
         started_at: "2026-12-21T09:00:00Z".to_owned(),
         stopped_at: None,
+        settings_snapshot: None,
     }
 }
 

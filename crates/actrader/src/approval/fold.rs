@@ -287,6 +287,7 @@ mod tests {
                     evaluation: &first,
                     pair: "BTC/USDT".parse().unwrap(),
                     interval: Interval::M15,
+                    expiry: crate::approval::request::EXPIRY_CAP,
                     time_exit_candles: None,
                     rationale: "Because.".to_owned(),
                     concerns: vec![],

@@ -111,6 +111,7 @@ fn kill_entry(rig: &Rig) -> OperatorActionEntry {
         }),
         decision_ref: None,
         evaluation: None,
+        settings: None,
         at: AT,
     }
 }
@@ -230,7 +231,7 @@ fn an_operator_action_that_breaks_its_own_rules_is_refused() {
     let rig = Rig::new();
     type Edit = Box<dyn Fn(&mut OperatorActionEntry)>;
     let cases: Vec<(&str, Edit)> = vec![
-        ("v", Box::new(|e| e.v = 2)),
+        ("v", Box::new(|e| e.v = 3)),
         (
             "confirmation_given",
             Box::new(|e| e.confirmation_given = false),
@@ -286,9 +287,9 @@ fn a_higher_operator_action_body_version_is_unsupported() {
     let rig = Rig::new();
     let mut entry = kill_entry(&rig);
     rig.writer().append_operator_action(&entry).unwrap();
-    entry.v = 2;
+    entry.v = 3;
     let envelope = envelopes(&rig.trail).remove(0);
-    let body = envelope.entry_bytes().replace("\"v\":1", "\"v\":2");
+    let body = envelope.entry_bytes().replace("\"v\":1", "\"v\":3");
     let sealed = Envelope::seal(
         1,
         envelope.seq,
@@ -299,7 +300,7 @@ fn a_higher_operator_action_body_version_is_unsupported() {
     .unwrap();
     assert_eq!(
         decode_operator_action(&sealed).unwrap_err(),
-        DecodeError::Unsupported { version: 2 }
+        DecodeError::Unsupported { version: 3 }
     );
 }
 
@@ -418,4 +419,104 @@ fn the_committed_older_fixtures_still_verify_unchanged() {
         assert_eq!(report.result, VerifyResult::Pass, "{name}: {report:#?}");
         assert_eq!(std::fs::read(&trail).unwrap(), before, "{name} untouched");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature 011: body v2 of the `operator_action` entry rides in a format 8 envelope.
+// ---------------------------------------------------------------------------------------------
+
+fn limit_change(rig: &Rig) -> OperatorActionEntry {
+    use actrader::audit::record::{SettingsChange, SettingsChangeKind};
+    let mut entry = kill_entry(rig);
+    entry.v = 2;
+    entry.action_type = ActionType::LimitChange;
+    entry.kill = None;
+    entry.outcome = Outcome::Pending;
+    entry.confirmation_text = "Instance daily loss 3 % → 5 %.".to_owned();
+    entry.settings = Some(SettingsChange {
+        setting: "instance_daily_loss".to_owned(),
+        previous: "3%".to_owned(),
+        new: "5%".to_owned(),
+        in_force_before: "3%".to_owned(),
+        kind: SettingsChangeKind::Loosen,
+        bound: None,
+        figures_used: vec![(
+            "Instance capital at start of UTC day".to_owned(),
+            "500 USDT".to_owned(),
+        )],
+        profile: None,
+        profile_values: None,
+        promoted: None,
+    });
+    entry.after = entry.before.clone();
+    entry
+}
+
+#[test]
+fn a_settings_action_is_a_body_v2_entry_in_a_format_8_envelope_and_reads_back() {
+    let rig = Rig::new();
+    let entry = limit_change(&rig);
+    rig.writer().append_operator_action(&entry).unwrap();
+    let envelope = envelopes(&rig.trail).remove(0);
+    assert_eq!(envelope.v, 8);
+    let body: Value = serde_json::from_str(envelope.entry_bytes()).unwrap();
+    assert_eq!(body["v"], 2);
+    assert_eq!(body["action_type"], "limit_change");
+    assert_eq!(body["outcome"], "pending");
+    assert_eq!(body["settings"]["kind"], "loosen");
+    assert_eq!(decode_operator_action(&envelope).unwrap(), entry);
+    rig.assert_verifies(1);
+    // A 010 entry keeps its bytes: body v1 in a version 1 envelope, no `settings` key.
+    rig.writer()
+        .append_operator_action(&kill_entry(&rig))
+        .unwrap();
+    let old = envelopes(&rig.trail).remove(1);
+    assert_eq!(old.v, 1);
+    assert!(!old.entry_bytes().contains("\"settings\""));
+}
+
+#[test]
+fn a_settings_action_needs_body_v2_and_its_settings_and_a_promotion_needs_its_ids() {
+    let rig = Rig::new();
+    type Edit = Box<dyn Fn(&mut OperatorActionEntry)>;
+    let cases: Vec<(&str, Edit)> = vec![
+        ("v", Box::new(|e| e.v = 1)),
+        ("settings", Box::new(|e| e.settings = None)),
+        (
+            "settings",
+            Box::new(|e| {
+                e.action_type = ActionType::Kill;
+                e.outcome = Outcome::Done;
+            }),
+        ),
+        (
+            "confirmation_given",
+            Box::new(|e| e.action_type = ActionType::SettingsPromoted),
+        ),
+    ];
+    for (field, edit) in cases {
+        let mut entry = limit_change(&rig);
+        edit(&mut entry);
+        match rig.writer().append_operator_action(&entry) {
+            Err(TrailError::Rejected(e)) => assert_eq!(e.field, field),
+            other => panic!("{field}: {other:?}"),
+        }
+    }
+    // A promotion is the system's own entry: unconfirmed, no text, and it names what it promoted.
+    let mut promoted = limit_change(&rig);
+    promoted.action_type = ActionType::SettingsPromoted;
+    promoted.outcome = Outcome::Done;
+    promoted.confirmation_given = false;
+    promoted.confirmation_text = String::new();
+    match rig.writer().append_operator_action(&promoted) {
+        Err(TrailError::Rejected(e)) => assert_eq!(e.field, "settings.promoted"),
+        other => panic!("{other:?}"),
+    }
+    promoted.settings.as_mut().unwrap().promoted =
+        Some(actrader::audit::record::SettingsPromoted {
+            action_ids: vec![Uuid::now_v7()],
+            in_force_from: AT,
+        });
+    rig.writer().append_operator_action(&promoted).unwrap();
+    rig.assert_verifies(1);
 }

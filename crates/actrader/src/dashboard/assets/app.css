@@ -127,3 +127,9 @@ button:disabled, button[disabled] { opacity: .5; cursor: not-allowed; text-decor
 .manual-control { margin: .4rem 0; }
 .manual-reason { color: var(--muted, #666); }
 .action-mark { margin-right: .3rem; }
+main.settings .setting { margin: 1rem 0; padding: .6rem 0; border-top: 1px solid var(--muted, #ccc); }
+main.settings .badge { font-weight: bold; }
+main.settings .setting-form { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+main.settings .setting-form input:disabled, main.settings .setting-form button:disabled { opacity: .6; cursor: not-allowed; }
+main.settings .confirmation { flex-basis: 100%; margin-top: .5rem; padding: .6rem; border: 1px solid var(--muted, #ccc); }
+main.settings .confirmation .warning { font-weight: bold; }

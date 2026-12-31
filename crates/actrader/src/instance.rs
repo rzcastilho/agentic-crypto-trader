@@ -21,6 +21,7 @@ use crate::audit::oplog::Oplog;
 use crate::audit::trail::TrailError;
 use crate::clock::Clock;
 use crate::config::ResolvedConfig;
+use crate::config::settings::{SettingsInForce, SettingsSnapshot};
 use crate::control::desk::{
     ControlDesk, ControlEnv, DeskConfig as ControlDeskConfig, DeskHandle as ControlDeskHandle,
 };
@@ -627,7 +628,9 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
     // cycle runner owns, so it starts below and takes what was queued meanwhile.
     let (desk_handle, desk_inbox) = DeskHandle::channel();
     // The same for the control desk: the routes hold its handle, the desk starts below.
-    let (control_handle, control_inbox) = ControlDesk::channel();
+    // `SettingsInForce₀`: the desk publishes every later snapshot; cycles read it from the handle.
+    let settings_in_force = Arc::new(SettingsInForce::from_resolved(config, deps.clock.now()));
+    let (control_handle, control_inbox) = ControlDesk::channel(Arc::clone(&settings_in_force));
     let control_routes = dashboard::control::ControlRoutes::new(
         control_handle.clone(),
         Arc::new(RandomTokenSource),
@@ -706,6 +709,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 Arc::clone(&audit_head),
             )
             .with_oplog(&oplog)
+            .with_settings(control_handle.clone())
             .with_lifecycle(Arc::new(PolicyLifecycle {
                 owned: Arc::clone(&owned),
                 oplog: oplog.clone(),
@@ -806,13 +810,14 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                     .unwrap_or_else(|| {
                         Arc::new(std::sync::Mutex::new(runner.risk_state().clone()))
                     }),
-                limits: crate::policy::input::PolicyLimits::from_resolved(config),
+                settings: control_handle.settings(),
                 interval,
                 base_asset: config.pair.value.base().to_owned(),
                 quote_asset: config.pair.value.quote().to_owned(),
                 resumes: std::sync::OnceLock::new(),
                 cycle_gate,
                 cycle_requests: std::sync::OnceLock::new(),
+                profiles_dir: deps.paths.profiles_dir(),
             };
             let control_env = Arc::new(control_env);
             let control_fold = execution.as_ref().map(|_| {
@@ -849,6 +854,8 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                             approvals: Some(desk_handle.clone()),
                             kill: Some(Arc::clone(&kill_signal)),
                             fold,
+                            settings: Arc::clone(&settings_in_force),
+                            interval,
                         },
                         control_inbox,
                     );
@@ -948,7 +955,8 @@ struct InstanceControlEnv {
     clock: Arc<dyn Clock>,
     market: SharedMarket,
     risk: crate::execution::task::RiskStateHandle,
-    limits: crate::policy::input::PolicyLimits,
+    /// The settings in force, published by the control desk (feature 011, R1).
+    settings: tokio::sync::watch::Receiver<Arc<SettingsInForce>>,
     interval: crate::domain::interval::Interval,
     base_asset: String,
     quote_asset: String,
@@ -961,6 +969,8 @@ struct InstanceControlEnv {
     cycle_gate: Arc<crate::audit::cycle::CycleGate>,
     /// Where a requested cycle goes: the cycle runner's task. Set once it exists.
     cycle_requests: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// The account's `profiles` directory (feature 011, user story 6).
+    profiles_dir: std::path::PathBuf,
 }
 
 impl InstanceControlEnv {
@@ -1005,6 +1015,7 @@ impl InstanceControlEnv {
                 }
             }
         }
+        let limits = self.limits();
         ConfirmFigures {
             position_qty: held.map_or_default(|p| p.quantity),
             base_asset: self.base_asset.clone(),
@@ -1017,10 +1028,10 @@ impl InstanceControlEnv {
             open_orders,
             pending_approval: None,
             limits: LimitFigures {
-                per_trade_risk: self.limits.risk_per_trade,
-                daily_loss: self.limits.instance_daily_loss,
-                drawdown: self.limits.instance_drawdown,
-                entries_per_day: self.limits.entries_per_day,
+                per_trade_risk: limits.risk_per_trade,
+                daily_loss: limits.instance_daily_loss,
+                drawdown: limits.instance_drawdown,
+                entries_per_day: limits.entries_per_day,
             },
             autonomy_threshold: threshold,
             daily_loss_measured: rust_decimal::Decimal::ZERO,
@@ -1047,7 +1058,65 @@ impl InstanceControlEnv {
     }
 }
 
+impl InstanceControlEnv {
+    /// The limits in force now: the settings the control desk last published.
+    fn limits(&self) -> crate::policy::input::PolicyLimits {
+        self.settings.borrow().policy_limits()
+    }
+}
+
 impl ControlEnv for InstanceControlEnv {
+    fn consequence_figures(
+        &self,
+        _position: &crate::execution::position::PositionSnapshot,
+    ) -> crate::control::consequence::ConsequenceFigures {
+        use rust_decimal::Decimal;
+        let summary = self
+            .risk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .summary();
+        let view = self.view();
+        let limits = self.limits();
+        let capital = summary.capital.unwrap_or(summary.capital_day_start);
+        let last_price = view.as_ref().and_then(|v| v.book.as_ref().map(|b| b.bid));
+        // The 24 h traded value, spread evenly over the candles of a day.
+        let candles_per_day = Decimal::from(24 * 60 * 60 / self.interval.duration().as_secs());
+        let avg_traded_value_per_interval = view
+            .as_ref()
+            .and_then(|v| v.volume.last_24h)
+            .zip(last_price)
+            .map(|(volume, price)| volume * price / candles_per_day);
+        crate::control::consequence::ConsequenceFigures {
+            quote_asset: self.quote_asset.clone(),
+            allocation: capital,
+            capital,
+            capital_day_start: summary.capital_day_start,
+            peak_equity: summary.peak_equity,
+            loss_today: (-summary.result_today).max(Decimal::ZERO),
+            drawdown_now: (summary.peak_equity - summary.equity).max(Decimal::ZERO),
+            entries_today: summary.entries_today,
+            last_price,
+            avg_traded_value_per_interval,
+            interval: self.interval,
+            risk_per_trade_pct: limits.risk_per_trade,
+            position_value_cap_pct: limits.position_value_cap,
+            daily_loss_pct: limits.instance_daily_loss,
+            drawdown_pct: limits.instance_drawdown,
+        }
+    }
+
+    fn profiles_dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.profiles_dir.clone())
+    }
+
+    fn settings_changed(&self, snapshot: &SettingsSnapshot) {
+        if let Err(error) = self.owned.persist_settings(snapshot.clone()) {
+            // The record file could not be written: readers still see the snapshot (in memory).
+            tracing::warn!(%error, "cannot persist the settings snapshot");
+        }
+    }
+
     fn facts(
         &self,
         position: &crate::execution::position::PositionSnapshot,
@@ -1196,7 +1265,7 @@ impl ControlEnv for InstanceControlEnv {
             phase,
             evaluated_at: self.clock.now(),
             action,
-            limits: self.limits.clone(),
+            limits: self.limits(),
             rules: view
                 .as_ref()
                 .map(audit::policy_inputs::exchange_rules_of)
