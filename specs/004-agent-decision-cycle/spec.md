@@ -175,6 +175,7 @@ A cycle uses at most 6 agent invocations, must finish within 25% of the interval
 - **Strategist outputs both an entry and a Position Action, or neither.** Invalid output (exactly one outcome required).
 - **Stop distance zero or negative.** Invalid proposal; discarded.
 - **Instance capital is zero or unknown.** No agent invoked; no action with reason; never a proposal.
+- **The longer interval's candle closes at the same moment.** The cycle waits for that candle (up to 8 seconds after the close, asking the exchange for it after 2 seconds), so the agents never see the previous one as the latest. If it cannot be had in time, no agent runs and the outcome is "no action" (market data stale).
 - **Candle revised after close.** The cycle starts only on a confirmed closed candle (EC-2.8); a later revision does not restart the cycle.
 - **Announcement text contains the credential value or an account identifier by coincidence.** The gateway's refusal applies to the whole request (User Story 3).
 - **The record store becomes unwritable during a cycle.** The audit trail feature's halt rule applies; the cycle's outcome is not acted on.

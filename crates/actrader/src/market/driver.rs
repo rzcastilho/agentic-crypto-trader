@@ -63,8 +63,8 @@ const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(1);
 /// Klines requested per required series: 200 closed candles plus the one that may still be open.
 const WARM_UP_FETCH: u32 = 201;
 
-/// A candle of the Instance's own interval closed: what the audit cycle needs, copied by value at
-/// the moment of the close (003 research A8, A16).
+/// A candle of the Instance's own interval closed: what the audit cycle needs, copied by value when
+/// its cycle may start (003 research A8, A16).
 #[derive(Debug, Clone)]
 pub struct CandleClose {
     pub close_time: OffsetDateTime,
@@ -694,12 +694,12 @@ async fn dispatch<E: ExchangeAdapter>(
                 }));
             }
             Action::RecheckPairStatus => queue.extend(recheck_pair(shared, exchange).await),
-            Action::CandleClosed { close_time } => {
+            Action::CandleClosed { .. } => {
                 // The tick for this close goes first, so a consumer of both has the candle
                 // before the close that reports it.
                 shared.send_ticks().await;
-                shared.forward_close(close_time);
             }
+            Action::StartCycle { close_time } => shared.forward_close(close_time),
         }
     }
 }
@@ -1565,6 +1565,62 @@ mod tests {
         );
         pass(&s.clock, Duration::from_secs(3600)).await;
         assert!(closes.try_recv().is_ok());
+        driver.stop().await;
+    }
+
+    /// When the 1h candle opened that closes at [`T0`], together with a 4h one.
+    const LAST_HOUR: OffsetDateTime = datetime!(2026-12-20 11:00:00 UTC);
+
+    /// Everything that had closed before 12:00, read a moment before then.
+    async fn before_noon(s: &mut Setup) -> (MarketDriver, mpsc::UnboundedReceiver<CandleClose>) {
+        for interval in [Interval::H1, Interval::H4] {
+            let past = closed_candles(interval, 250).into_iter().skip(1).collect();
+            s.exchange.set_history(&pair(), interval, past);
+        }
+        let (tx, closes) = mpsc::unbounded_channel();
+        s.config.closes = Some(tx);
+        let driver = MarketDriver::start(s.exchange.clone(), s.clock.clone(), s.config.clone())
+            .await
+            .unwrap();
+        pass(&s.clock, Duration::from_millis(10)).await;
+        (driver, closes)
+    }
+
+    fn last_4h_close(close: &CandleClose) -> Option<OffsetDateTime> {
+        close.candles[&Interval::H4].last_close_time
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_close_carries_the_longer_candle_that_closed_with_it() {
+        let mut s = setup();
+        let (driver, mut closes) = before_noon(&mut s).await;
+        let own = candle_at(Interval::H1, LAST_HOUR);
+        assert!(s.exchange.inject_event(MarketEvent::Candle(own)));
+        pass(&s.clock, Duration::from_millis(10)).await;
+        assert!(closes.try_recv().is_err(), "the 4h candle is on its way");
+        let longer = candle_at(Interval::H4, T0 - time::Duration::hours(4));
+        assert!(s.exchange.inject_event(MarketEvent::Candle(longer)));
+        pass(&s.clock, Duration::from_millis(10)).await;
+        let close = closes.try_recv().expect("the cycle may start");
+        assert_eq!(close.close_time, T0);
+        assert_eq!(last_4h_close(&close), Some(T0));
+        assert!(closes.try_recv().is_err(), "once");
+        driver.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_longer_candle_the_feed_does_not_send_is_asked_for() {
+        let mut s = setup();
+        let (driver, mut closes) = before_noon(&mut s).await;
+        s.exchange
+            .set_history(&pair(), Interval::H4, closed_candles(Interval::H4, 250));
+        let own = candle_at(Interval::H1, LAST_HOUR);
+        assert!(s.exchange.inject_event(MarketEvent::Candle(own)));
+        for _ in 0..12 {
+            pass(&s.clock, Duration::from_millis(250)).await;
+        }
+        let close = closes.try_recv().expect("the cycle may start");
+        assert_eq!(last_4h_close(&close), Some(T0));
         driver.stop().await;
     }
 }

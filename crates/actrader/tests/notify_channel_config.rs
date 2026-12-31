@@ -16,6 +16,7 @@ mod notify_rig;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use actrader::alerts::{AlertType, Severity};
 use actrader::dashboard::notifications::NotificationSummary;
@@ -29,6 +30,7 @@ use actrader::notify::{DeliveryStatus, delivery_status};
 use actrader::paths::Paths;
 use actrader::secrets::{NOTIFICATION_DESTINATION_ENV_VAR, NOTIFICATION_DESTINATION_KEY};
 use common::approval::DashboardClient;
+use common::fake_binance::FakeBinance;
 use common::{Home, Response};
 use notify_rig::{LINK_BASE, Rig};
 use serde_json::{Value, json};
@@ -837,7 +839,13 @@ fn the_startup_summary_says_whether_a_channel_is_configured() {
 
 #[test]
 fn the_settings_page_and_the_status_route_of_a_running_instance_show_the_channel() {
-    let home = Home::new();
+    // The clock agrees with the exchange and the feed is live, so the running Instance has no
+    // health alert to add to the account log while `status` is checked against it.
+    let exchange = FakeBinance::start();
+    exchange.set_clock_skew(0);
+    let home = Home::new()
+        .with_rest_url(&exchange.url)
+        .with_stream_url(&exchange.ws_url);
     write_secret_destination(&home, URL_C);
     let started = home.start(&["BTC/USDT", "1h"]);
 
@@ -864,7 +872,17 @@ fn the_settings_page_and_the_status_route_of_a_running_instance_show_the_channel
 
     // `status` reads the same: only the masked form, and it never appends to the account log.
     let log = Paths::from_home(home.path()).account_store_file();
-    let before = std::fs::read(&log).unwrap_or_default();
+    // The Instance itself writes its health measurements there, at most once a minute: let the
+    // first one land.
+    let measured = || {
+        std::fs::read_to_string(&log)
+            .is_ok_and(|text| text.contains("\"kind\":\"health_measured\""))
+    };
+    assert!(
+        exchange.wait_until(Duration::from_secs(20), |_| measured()),
+        "no health measurement was written"
+    );
+    let before = std::fs::read(&log).expect("account log");
     let doc: Value = serde_json::from_str(&status_of(&home, &started.id, true)).expect("JSON");
     assert_eq!(doc["notifications"]["configured"], true, "{doc}");
     assert_eq!(doc["notifications"]["masked"], "…5d02");
@@ -873,7 +891,10 @@ fn the_settings_page_and_the_status_route_of_a_running_instance_show_the_channel
     let text = status_of(&home, &started.id, false);
     assert!(text.contains("Notifications: configured (…5d02)"), "{text}");
     assert!(!text.contains("LEAKCHECK"));
-    assert_eq!(std::fs::read(&log).unwrap_or_default(), before);
+    assert_eq!(
+        String::from_utf8_lossy(&std::fs::read(&log).expect("account log")),
+        String::from_utf8_lossy(&before)
+    );
 }
 
 #[test]

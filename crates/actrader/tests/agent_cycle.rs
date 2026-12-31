@@ -717,6 +717,35 @@ async fn the_instructions_name_every_figure_of_the_evidence_index() {
     }
 }
 
+/// A 4h series whose newest candle closed at `last`.
+fn four_hour_series(last: OffsetDateTime) -> AgentSeries {
+    AgentSeries {
+        last_close_time: Some(last),
+        ..AgentSeries::default()
+    }
+}
+
+#[tokio::test]
+async fn a_missing_longer_candle_ends_the_cycle_without_running_the_agents() {
+    let mut rig = rig();
+    let mut close = ready_close(4);
+    let due = Interval::H4.last_close_by(close.close_time);
+    close
+        .candles
+        .insert(Interval::H4, four_hour_series(due - TimeDuration::hours(4)));
+    rig.clock.set_wall(close.close_time);
+    rig.runner.handle_async(close).await.unwrap();
+    let r = rig.records().pop().unwrap();
+    assert_eq!(r.outcome, Outcome::NoAction);
+    let reason = r.outcome_reason.unwrap();
+    assert_eq!(
+        reason.reason,
+        Reason::NoAction(NoActionReason::MarketDataStale)
+    );
+    assert!(reason.detail.contains("the 4h candle"), "{}", reason.detail);
+    assert!(!r.agents_ran && rig.provider.captured().is_empty());
+}
+
 #[tokio::test]
 async fn an_operator_requested_cycle_runs_the_same_team_and_is_recorded_as_requested() {
     use actrader::audit::record::Trigger;

@@ -140,6 +140,13 @@ intervals stop at `1d`; `Cargo.lock` has no SHA-2 or time-zone crate.
   → outcome `no_action`, else `skipped` with reason `candle_close_learned_late`, `written_late =
   true`. Backfilled candles arrive in close-time order, so missed candles get one record each,
   in order. Cycle duration = monotonic delta from handling start to record assembled.
+- **Amendment (longer candle)**: some closes are shared with the next longer interval (a 1h and a
+  4h candle both close at 00:00 UTC), and the exchange sends the two candles as separate messages.
+  `CandleClosed` still reaches the execution task at once, but the cycle runner now consumes
+  `Action::StartCycle { close_time }`, which waits until the longer candle is in the series. A
+  candle still missing after 2 s is requested, and the wait ends 8 s after the close, inside the
+  10 s grace. A cycle that starts without it is recorded as `no_action` with reason
+  `market_data_stale` and runs no agents (004 FR-008).
 - **Rationale**: Reuses 002's single source of truth for candle closes; keeps the record writer
   out of the pure market state; the 10 s grace is 002's candle-missed grace (one constant shared).
 - **Alternatives considered**: own timer at expected close (duplicates 002 logic, races the

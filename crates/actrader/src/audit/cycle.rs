@@ -409,6 +409,22 @@ struct CycleMode {
     allowed: AllowedOutcomes,
 }
 
+/// Why the cycle on `close` cannot run the agents when the longer interval's candle that had closed
+/// by then is not among the candles they would be shown. The market side waits for it, so this is
+/// the case where it could not be had in time.
+fn missing_longer(close: &CandleClose) -> Option<OutcomeReason> {
+    let longer = close.view.interval.next_longer()?;
+    let last = close.candles.get(&longer)?.last_close_time?;
+    let due = longer.last_close_by(close.close_time);
+    (last < due).then(|| OutcomeReason {
+        reason: Reason::NoAction(NoActionReason::MarketDataStale),
+        detail: format!(
+            "the {longer} candle that closed at {} has not arrived",
+            format_rfc3339(due)
+        ),
+    })
+}
+
 /// Whole milliseconds between two monotonic readings.
 fn millis_between(from: Duration, to: Duration) -> u64 {
     u64::try_from(to.saturating_sub(from).as_millis()).unwrap_or(u64::MAX)
@@ -1235,7 +1251,10 @@ impl CycleRunner {
                 ),
             })
         } else {
-            self.gate(&close)
+            // An event cycle reuses the last close's candles between two closes; what they had to
+            // hold was judged at that close.
+            let missing = event.is_none().then(|| missing_longer(&close)).flatten();
+            self.gate(&close).or(missing)
         };
         if let Some(reason) = gate {
             record.outcome_reason = Some(reason);
