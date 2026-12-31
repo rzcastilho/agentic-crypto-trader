@@ -252,6 +252,10 @@ pub struct FakeEnv {
     pub equity: Mutex<Decimal>,
     /// Today's loss in quote currency, for the consequence figures.
     pub loss_today: Mutex<Decimal>,
+    /// The 30-day AI spend halt, while the test says it is active, and how many resumes the desk
+    /// applied to it (feature 012).
+    pub ai_spend_halt: Mutex<Option<actrader::control::validate::AiSpendHaltFacts>>,
+    pub ai_spend_resumed: AtomicU32,
     /// The peak choices the desk applied, in order.
     pub resumed: Mutex<Vec<PeakFlag>>,
     /// A decision cycle is running now, and how many the desk asked the runner for.
@@ -283,6 +287,8 @@ impl FakeEnv {
             peak: Mutex::new(dec("1000")),
             equity: Mutex::new(dec("1000")),
             loss_today: Mutex::new(dec("0")),
+            ai_spend_halt: Mutex::new(None),
+            ai_spend_resumed: AtomicU32::new(0),
             resumed: Mutex::new(Vec::new()),
             cycle_running: AtomicBool::new(false),
             cycle_requests: AtomicU32::new(0),
@@ -364,6 +370,7 @@ impl ControlEnv for FakeEnv {
             drawdown_halt_active: self.drawdown_halt.load(Ordering::SeqCst),
             drawdown_measured: *self.drawdown_measured.lock().unwrap(),
             drawdown_limit: *self.drawdown_limit.lock().unwrap(),
+            ai_spend_halt: self.ai_spend_halt.lock().unwrap().clone(),
         }
     }
 
@@ -393,6 +400,11 @@ impl ControlEnv for FakeEnv {
             values.peak = Some(*self.equity.lock().unwrap());
         }
         values
+    }
+
+    fn resume_ai_spend(&self) {
+        self.ai_spend_resumed.fetch_add(1, Ordering::SeqCst);
+        *self.ai_spend_halt.lock().unwrap() = None;
     }
 
     fn resume_drawdown(&self, peak: PeakFlag) {
@@ -468,6 +480,15 @@ pub struct DeskRig {
 impl DeskRig {
     /// A desk whose trail fails the first `fail_first` append attempts.
     pub fn start(rig: ExecRig, fail_first: u32) -> Self {
+        Self::start_with_config(
+            rig,
+            fail_first,
+            &ResolvedConfig::with_defaults("BTC/USDT".parse().unwrap(), Interval::H1),
+        )
+    }
+
+    /// [`DeskRig::start`] with the settings in force taken from `config`.
+    pub fn start_with_config(rig: ExecRig, fail_first: u32, config: &ResolvedConfig) -> Self {
         let env = Arc::new(FakeEnv::new());
         let ids = Arc::new(RecordingIds::new(rig.harness.ids.clone()));
         let trail = Arc::new(ScriptedTrail::new(rig.trail.clone(), fail_first));
@@ -481,11 +502,9 @@ impl DeskRig {
             approvals: None,
             kill: None,
             fold: ControlFold::new(),
-            settings: Arc::new(SettingsInForce::from_resolved(
-                &ResolvedConfig::with_defaults("BTC/USDT".parse().unwrap(), Interval::H1),
-                T0,
-            )),
+            settings: Arc::new(SettingsInForce::from_resolved(config, T0)),
             interval: Interval::H1,
+            allocation: Decimal::from(1000),
         });
         Self {
             rig,

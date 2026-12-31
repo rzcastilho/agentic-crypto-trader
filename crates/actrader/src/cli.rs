@@ -285,6 +285,10 @@ pub struct StartArgs {
     /// risk_manager; standard or advanced); repeatable
     #[arg(long, value_name = "ROLE=TIER")]
     pub tier: Vec<String>,
+    /// Daily AI spend cap in quote-asset units: above 0, at most 2 decimal places, not above the
+    /// allocation, e.g. 3.60 (default: proposed from the interval)
+    #[arg(long, value_name = "DECIMAL", allow_hyphen_values = true)]
+    pub ai_daily_cap: Option<String>,
     /// Name of a profile in the account's `profiles` directory, layered over `config.toml`
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
@@ -363,6 +367,7 @@ impl StartArgs {
             event_move: self.event_move.clone(),
             strategy_profile: self.strategy_profile.clone(),
             tiers: self.tier.clone(),
+            ai_daily_cap: self.ai_daily_cap.clone(),
         };
         let (layer, layer_errors) = raw.parse(&source);
         errors.extend(layer_errors);
@@ -400,6 +405,7 @@ mod tests {
             event_move: None,
             strategy_profile: None,
             tier: Vec::new(),
+            ai_daily_cap: None,
             profile: None,
         }
     }
@@ -530,6 +536,83 @@ mod tests {
                 .render()
                 .contains('\u{1b}')
         );
+    }
+
+    #[test]
+    fn the_daily_cap_option_is_stamped_as_command_line() {
+        let mut a = args("BTC/USDT", "1h");
+        a.ai_daily_cap = Some("3.60".into());
+        let c = a.resolve_command_line().unwrap();
+        let cap = c.ai.daily_spend_cap.unwrap();
+        assert_eq!(cap.value.to_string(), "3.60");
+        assert_eq!(cap.source, Source::CommandLine);
+        assert_eq!(cap.source.label(), "command line");
+        let none = args("BTC/USDT", "1h").resolve_command_line().unwrap();
+        assert_eq!(none.ai.daily_spend_cap, None);
+    }
+
+    #[test]
+    fn the_daily_cap_option_parses_a_negative_value_so_it_can_be_refused_by_name() {
+        let cli = Cli::try_parse_from([
+            "actrader",
+            "start",
+            "BTC/USDT",
+            "1h",
+            "--ai-daily-cap",
+            "-1",
+        ])
+        .unwrap();
+        let Command::Start(start) = cli.command else {
+            panic!("expected start")
+        };
+        assert_eq!(start.ai_daily_cap.as_deref(), Some("-1"));
+        let text = start.resolve_command_line().unwrap_err().render();
+        assert!(
+            text.contains("setting: --ai-daily-cap (from command line)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn bad_daily_caps_are_refused_with_the_option_and_the_accepted_form() {
+        for (value, why) in [
+            ("0", "not above zero"),
+            ("-1", "not above zero"),
+            ("1.234", "more than 2 decimal places"),
+            ("three", "not a decimal number"),
+            ("1000.01", "above the allocation 1000"),
+        ] {
+            let mut a = args("BTC/USDT", "1h");
+            a.ai_daily_cap = Some(value.into());
+            let err = a.resolve_command_line().unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{value}");
+            let text = err.render();
+            assert!(text.contains("--ai-daily-cap"), "{text}");
+            assert!(text.contains(why), "{value}: {text}");
+            assert!(
+                text.contains("positive amount with at most 2 decimal places"),
+                "{text}"
+            );
+            assert!(text.contains("done: no Instance was started"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_cap_equal_to_the_command_line_allocation_is_accepted() {
+        let mut a = args("BTC/USDT", "1h");
+        a.allocation = Some("50".into());
+        a.ai_daily_cap = Some("50".into());
+        assert!(a.resolve_command_line().is_ok());
+        a.ai_daily_cap = Some("50.01".into());
+        assert!(a.resolve_command_line().is_err());
+    }
+
+    #[test]
+    fn the_thresholds_have_no_option() {
+        for option in ["--ai-spend-warning-pct", "--ai-spend-halt-pct"] {
+            let text = usage(&["actrader", "start", "BTC/USDT", "1h", option, "3"]).render();
+            assert!(text.contains(option), "{text}");
+        }
     }
 
     #[test]

@@ -450,7 +450,34 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
             .map(|fold| output::ThresholdLine::of(&fold.threshold, record.pair.quote()))
             .ok();
     let kill = kill_view(paths, &record);
+    // The AI spend, warning and halts come from the trail and the record (feature 012, FR-027).
+    let trail = paths.trail_file(&record.id);
+    let replay = actrader::spend::ThirtyDayReplay::from_trail(&trail);
+    let spend_settings = actrader::spend::report::SpendSettings::read(&record, &trail);
+    let mut halt_rules: Vec<String> = halts
+        .iter()
+        .map(|h| h.rule.as_str().to_owned())
+        .filter(|rule| rule.starts_with("ai-spend"))
+        .collect();
+    let thirty_day = actrader::policy::risk_state::HaltRule::AiSpend30Day.as_str();
+    if replay.halt.is_some() && !halt_rules.iter().any(|rule| rule == thirty_day) {
+        halt_rules.push(thirty_day.to_owned());
+    }
+    let mut spend_report =
+        actrader::spend::report::CostsReport::build(&actrader::spend::report::ReportInputs {
+            trail: &trail,
+            now: time::OffsetDateTime::now_utc(),
+            mode: record.mode.to_string(),
+            quote: record.pair.quote().to_owned(),
+            allocation: record.allocation.get(),
+            settings: &spend_settings,
+            halts: halt_rules,
+            warning: replay.warning,
+        });
+    spend_report.estimate =
+        actrader::spend::report::estimate_view(&spend_settings, &record, &trail);
     print_stdout(&if json {
+        let text = output::with_ai_spend_json(&text, &spend_report);
         let text = output::with_ai_json(&text, ai.as_ref());
         let text = match &threshold {
             Some(line) => output::with_threshold_json(&text, line),
@@ -458,6 +485,7 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
         };
         output::with_kill_and_halts_json(&text, kill.as_ref(), &halts, true)
     } else {
+        let text = output::with_ai_spend_text(&text, &spend_report);
         let text = output::with_ai_text(&text, ai.as_ref());
         let text = match &threshold {
             Some(line) => output::with_threshold_text(&text, line),
@@ -969,6 +997,9 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
         let key = secrets::resolve(&paths, std::env::var_os(secrets::ENV_VAR))?;
         instance::AiAccess::ApiKey(key)
     };
+    // An Anthropic start whose tiers are not all priced is refused before anything is created: its
+    // spend could not be capped (012 FR-004). A new Instance has no earlier cycles to measure.
+    let spend_plan = actrader::spend::StartPlan::resolve(&config, &[])?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let agents = instance::production_agents(
         access,
@@ -1003,6 +1034,7 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
             &snapshot,
             &started.records_dir(&deps.paths),
         ));
+        print_stdout(&output::spend_summary(&spend_plan));
         print_stdout(&output::market_summary(&started.market_view()));
         if config.ai.provider.value == PROVIDER_CLAUDE_CODE {
             print_stdout(output::CLAUDE_CODE_NOTICE);

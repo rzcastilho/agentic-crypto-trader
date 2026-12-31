@@ -318,9 +318,110 @@ pub fn consequence(
     }
 }
 
+/// The confirmation a raised daily AI spend cap needs (feature 012, FR-009): the old and new cap,
+/// the most the Instance may then spend per day, and that amount as a share of the allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapRaise {
+    pub text: String,
+    /// The most that can be spent on AI per day with the new cap.
+    pub max_per_day: Decimal,
+    /// `max_per_day` as a percentage of the allocation, two decimal places; `0` with no
+    /// allocation.
+    pub pct_of_allocation: Decimal,
+    pub figures_used: Vec<(String, String)>,
+}
+
+/// Words and figures for raising the daily AI spend cap from `old` to `new` on `allocation`, in
+/// `quote`. A change takes effect at the next promotion, after the pending cap rules of 011.
+pub fn cap_raise(old: Decimal, new: Decimal, allocation: Decimal, quote: &str) -> CapRaise {
+    let pct = if allocation > Decimal::ZERO {
+        (new * Decimal::ONE_HUNDRED / allocation).round_dp(2)
+    } else {
+        Decimal::ZERO
+    };
+    let show = |value: Decimal| format!("{} {quote}", value.normalize());
+    let text = format!(
+        "Daily AI spend cap from {} to {}. The Instance may then spend up to {} per day on AI, \
+         which is {} % of the allocation of {}. It takes effect at the next candle close, and a \
+         cap that was already reached clears only then.",
+        show(old),
+        show(new),
+        show(new),
+        pct.normalize(),
+        show(allocation),
+    );
+    CapRaise {
+        text,
+        max_per_day: new,
+        pct_of_allocation: pct,
+        figures_used: vec![
+            ("Previous cap".to_owned(), show(old)),
+            ("New cap".to_owned(), show(new)),
+            ("Most spent per day".to_owned(), show(new)),
+            (
+                "Share of the allocation".to_owned(),
+                format!("{} %", pct.normalize()),
+            ),
+            ("Allocation".to_owned(), show(allocation)),
+        ],
+    }
+}
+
+/// What the Operator reads before resuming after the 30-day AI spend halt (feature 012,
+/// FR-016): the spend, the limit, the allocation, whether the spend is above or below the limit,
+/// and when the halt can trip again.
+pub fn resume_ai_spend_text(
+    facts: &crate::control::validate::AiSpendHaltFacts,
+    quote: &str,
+) -> String {
+    let show = |value: Decimal| format!("{} {quote}", value.normalize());
+    let limit = facts.threshold_pct;
+    let position = if facts.above {
+        format!("above the {limit} % limit")
+    } else {
+        format!("at or below the {limit} % limit")
+    };
+    let retrip = if facts.above {
+        format!(
+            "Because it is still above the limit, the halt will not trip again at once: it can \
+             trip again only after the spend has fallen to {limit} % or below and then passes \
+             {limit} % again."
+        )
+    } else {
+        format!("The halt trips again if the spend passes {limit} % of the allocation.")
+    };
+    format!(
+        "Resume entries after the 30-day AI spend halt. AI spend over the last 30 days is {} \
+         ({} % of the allocation of {}), {position}. {retrip} Entries are allowed again as soon \
+         as you confirm.",
+        show(facts.rolling_30d),
+        facts.pct.round_dp(2).normalize(),
+        show(facts.allocation),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cap_raise_states_old_new_the_most_per_day_and_its_share_of_the_allocation() {
+        let raise = cap_raise(
+            "3".parse().unwrap(),
+            "5.50".parse().unwrap(),
+            "1000".parse().unwrap(),
+            "USDT",
+        );
+        assert_eq!(raise.max_per_day, "5.50".parse::<Decimal>().unwrap());
+        assert_eq!(raise.pct_of_allocation, "0.55".parse::<Decimal>().unwrap());
+        for part in [
+            "from 3 USDT to 5.5 USDT",
+            "up to 5.5 USDT per day",
+            "0.55 % of the allocation of 1000 USDT",
+        ] {
+            assert!(raise.text.contains(part), "{part}: {}", raise.text);
+        }
+    }
 
     fn dec(s: &str) -> Decimal {
         s.parse().unwrap()

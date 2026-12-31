@@ -14,7 +14,11 @@ async fn the_page_lists_ten_limits_the_strategy_and_four_tiers_with_their_facts(
     let page = rig.settings_json().await;
     assert_eq!(page["controls"], true);
     let rows = page["settings"].as_array().unwrap();
-    assert_eq!(rows.len(), 15, "ten limits, one strategy, four tiers");
+    assert_eq!(
+        rows.len(),
+        20,
+        "ten limits, one strategy, four tiers, four prices, the read-only 30-day thresholds"
+    );
 
     let risk = rig.row("risk_per_trade").await;
     assert_eq!(risk["value"], "1");
@@ -94,7 +98,7 @@ async fn a_stopped_instance_shows_its_settings_read_only_and_refuses_every_chang
 
     let page = json_of(&client.get("/api/settings").await);
     assert_eq!(page["controls"], false);
-    assert_eq!(page["settings"].as_array().unwrap().len(), 15);
+    assert_eq!(page["settings"].as_array().unwrap().len(), 20);
     let refused = client
         .post(
             "/api/settings/risk_per_trade",

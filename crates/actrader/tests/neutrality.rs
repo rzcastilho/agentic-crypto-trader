@@ -202,6 +202,26 @@ fn the_audit_module_is_scanned_and_names_no_exchange_specifics() {
 }
 
 #[test]
+fn the_spend_module_is_scanned_and_names_no_exchange_specifics() {
+    // 012 (T052): the spend ledger and guard are priced in the quote asset, not an exchange's.
+    let files: Vec<_> = outside_the_adapter()
+        .into_iter()
+        .filter(|p| p.components().any(|c| c.as_os_str() == "spend"))
+        .collect();
+    for name in ["ledger.rs", "guard.rs", "estimate.rs", "mod.rs"] {
+        assert!(
+            files.iter().any(|p| p.ends_with(name)),
+            "the scan must cover spend/{name}"
+        );
+    }
+    for file in files {
+        let text = fs::read_to_string(&file).expect("read spend source file");
+        let leaks = violations(&text);
+        assert!(leaks.is_empty(), "{}: {leaks:?}", file.display());
+    }
+}
+
+#[test]
 fn the_adapter_directory_does_hold_the_exchange_specifics() {
     // Guards the scan itself: if the adapter held nothing, the exclusion would prove nothing.
     let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/exchange/binance");

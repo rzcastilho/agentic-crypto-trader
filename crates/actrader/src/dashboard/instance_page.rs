@@ -115,6 +115,29 @@ fn no_action_note(state: &InstanceViewState) -> String {
         })
 }
 
+/// The mark on a reduced cycle (feature 012, FR-019, FR-020): present only when the latest cycle
+/// ran reduced, with why when it went on as a full one; a full cycle is left unmarked.
+pub fn cycle_mode_note(note: Option<&crate::dashboard::view::CycleModeNote>) -> String {
+    let Some(note) = note else {
+        return String::new();
+    };
+    let mut out = format!(
+        "<section id=\"cycle-mode\" data-mode=\"{}\">\n<p><strong data-field=\"cycle-mode-label\">{}</strong> {}",
+        esc(&note.mode),
+        esc(&note.mode),
+        esc(&note.text)
+    );
+    if let Some(why) = &note.escalation_reason {
+        let _ = write!(
+            out,
+            " Why: <span data-field=\"cycle-mode-reason\">{}</span>.",
+            esc(why)
+        );
+    }
+    out.push_str("</p>\n</section>\n");
+    out
+}
+
 /// The stopped Instance's final state (FR-025): why it stopped, as of when, and what remains.
 fn final_state(state: &InstanceViewState) -> String {
     let Some(fin) = &state.final_state else {
@@ -362,6 +385,26 @@ pub fn halts(halts: &[HaltBanner]) -> String {
     let hidden = if halts.is_empty() { " hidden" } else { "" };
     let mut out = format!("<section id=\"halts\" role=\"alert\"{hidden}>\n");
     for halt in halts {
+        if halt.rule == "ai_spend_daily_cap" {
+            let _ = writeln!(
+                out,
+                "<div class=\"halt\" data-rule=\"{}\"><strong>{}.</strong> Spent <span \
+                 data-field=\"halt-measured\">{}</span> of the daily cap <span \
+                 data-field=\"halt-limit\">{}</span>, since {}. Resumes: {}. {}</div>",
+                esc(&halt.rule),
+                esc(&halt.cause),
+                esc(halt.measured.trim_end_matches('%')),
+                esc(halt
+                    .limit
+                    .trim_start_matches('≤')
+                    .trim()
+                    .trim_end_matches('%')),
+                esc(&halt.since),
+                esc(&halt.resume),
+                EXITS_KEEP_WORKING,
+            );
+            continue;
+        }
         let _ = writeln!(
             out,
             "<div class=\"halt\" data-rule=\"{}\"><strong>Halted: {}.</strong> \
@@ -378,6 +421,67 @@ pub fn halts(halts: &[HaltBanner]) -> String {
     }
     out.push_str("</section>\n");
     out
+}
+
+/// The pause the daily AI spend cap puts on entries (feature 012, FR-018): that entries are
+/// paused, when they resume, and what the Operator can do. Hidden and empty while the cap does not
+/// hold, so the script can fill it when it starts and clear it at the reset.
+pub fn spend_pause(state: &InstanceViewState) -> String {
+    let Some(pause) = &state.spend_pause else {
+        return "<section id=\"spend-pause\" role=\"status\" hidden></section>\n".to_owned();
+    };
+    format!(
+        "<section id=\"spend-pause\" role=\"status\"><strong data-field=\"spend-pause-message\">{}</strong> \
+         Spent <span data-field=\"spend-pause-measured\">{}</span> of the daily cap <span \
+         data-field=\"spend-pause-cap\">{}</span>; resumes at <time data-field=\"spend-pause-resumes\" \
+         datetime=\"{}\">{}</time>. <span data-field=\"spend-pause-todo\">{}</span></section>\n",
+        esc(&pause.message),
+        esc(&pause.measured),
+        esc(&pause.cap),
+        esc(&pause.resumes_at),
+        esc(&pause.resumes_at),
+        esc(&pause.what_to_do),
+    )
+}
+
+/// The 30-day AI spend warning (feature 012, FR-015): present only while the warning is raised.
+pub fn spend_warning(state: &InstanceViewState) -> String {
+    let Some(warning) = &state.spend_warning else {
+        return "<section id=\"spend-warning\" role=\"status\" hidden></section>\n".to_owned();
+    };
+    format!(
+        "<section id=\"spend-warning\" role=\"status\"><strong data-field=\"spend-warning-message\">{}</strong></section>\n",
+        esc(&warning.message),
+    )
+}
+
+/// The 30-day AI spend halt and how to resume it (feature 012, FR-016): the halt banner names the
+/// `ai-spend-30-day` reason and carries the resume dialog trigger; the dialog shows the text the
+/// server writes, needs an acknowledgement, and Dismiss sends nothing. Hidden while the halt is
+/// not active.
+pub fn resume_ai_spend(halts: &[HaltBanner]) -> String {
+    let halt = halts.iter().find(|h| h.rule == "ai_spend_30_day");
+    let hidden = if halt.is_some() { "" } else { " hidden" };
+    let (measured, since) = halt.map_or((String::new(), String::new()), |h| {
+        (h.measured.clone(), h.since.clone())
+    });
+    format!(
+        "<section id=\"resume-ai-spend\" role=\"alert\"{hidden}>\n\
+         <h3>Halted: <span data-field=\"ai-spend-halt-rule\">ai-spend-30-day</span></h3>\n\
+         <p>AI spend over the last 30 days is <span data-field=\"ai-spend-halt-measured\">{}</span> of \
+         the allocation, over the {} % limit, since {}. Entries stay halted until you resume. {}</p>\n\
+         <button type=\"button\" id=\"resume-ai-spend-button\">Resume after the AI spend halt</button>\n\
+         <div id=\"resume-ai-spend-confirm\" role=\"alertdialog\" aria-labelledby=\"resume-ai-spend-text\" hidden>\n\
+         <p id=\"resume-ai-spend-text\"></p>\n\
+         <label><input type=\"checkbox\" id=\"resume-ai-spend-ack\"> I have read the spend above and want to resume</label>\n\
+         <button type=\"button\" id=\"resume-ai-spend-yes\" disabled>Confirm</button>\n\
+         <button type=\"button\" id=\"resume-ai-spend-no\">Dismiss</button>\n</div>\n\
+         <p id=\"resume-ai-spend-result\" role=\"status\"></p>\n</section>\n",
+        esc(&measured),
+        crate::spend::HALT_PCT,
+        esc(&since),
+        EXITS_KEEP_WORKING,
+    )
 }
 
 /// The Approval Request waiting for the Operator, at the top of the Instance view (feature 009,
@@ -873,6 +977,21 @@ pub fn banner(state: &InstanceViewState) -> String {
     };
     out.push_str(">\n");
     for halt in &banner.halts {
+        if halt.rule_id == "ai-spend-daily-cap" {
+            let _ = writeln!(
+                out,
+                "<div class=\"banner-halt\" data-rule=\"{}\"><strong>{}.</strong> Spent {} of the \
+                 daily cap {}, tripped {}. {}: {}</div>",
+                esc(&halt.rule_id),
+                esc(&halt.rule_name),
+                esc(&halt.measured),
+                esc(&halt.limit),
+                esc(&halt.tripped_at),
+                help_term("resume-condition", "Resume condition"),
+                esc(resume_condition_text(&halt.resume_condition)),
+            );
+            continue;
+        }
         let _ = writeln!(
             out,
             "<div class=\"banner-halt\" data-rule=\"{}\"><strong>{}.</strong> Measured {} % against a \
@@ -1008,6 +1127,7 @@ pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String 
     );
     let mut body = String::new();
     body.push_str("<main>\n");
+    body.push_str("<p id=\"costs-link\"><a href=\"/costs\">Costs: fees and AI spend</a></p>\n");
     // The 001-004 status sections come first (the market header is the first `<header>`).
     body.push_str(legacy);
     body.push_str(&header(state));
@@ -1021,9 +1141,16 @@ pub fn render(state: &InstanceViewState, session: &str, legacy: &str) -> String 
     body.push_str(&manual_controls(state));
     body.push_str(&operator_actions(state));
     body.push_str(&halts(&state.halts));
+    body.push_str(&spend_pause(state));
+    body.push_str(&spend_warning(state));
+    if state.mode_label == "live" {
+        // A stored page shows no controls.
+        body.push_str(&resume_ai_spend(&state.halts));
+    }
     body.push_str(&ai_unavailable(state.ai_unavailable.as_ref()));
     body.push_str(&first_cycle(state));
     body.push_str(&no_action_note(state));
+    body.push_str(&cycle_mode_note(state.cycle_mode_note.as_ref()));
     let last_data = state.connection.last_market_data_at.as_deref();
     let chart_wait = if state.chart.candles.is_empty() {
         skeleton(last_data)

@@ -29,6 +29,7 @@ pub mod rule {
     pub const TIGHTEN_BID: &str = "control-tighten-best-bid";
     pub const TIGHTEN_INCREMENT: &str = "control-tighten-price-increment";
     pub const REQUEST_CYCLE: &str = "control-request-cycle";
+    pub const RESUME_AI_SPEND_STATE: &str = "control-resume-ai-spend-state";
 }
 
 /// What the Instance looks like right now, as far as the controls care. The desk builds it from
@@ -68,6 +69,23 @@ pub struct ControlFacts {
     pub drawdown_measured: Decimal,
     /// The drawdown limit in force, in percent.
     pub drawdown_limit: Decimal,
+    /// The 30-day AI spend halt, while it is active (feature 012).
+    pub ai_spend_halt: Option<AiSpendHaltFacts>,
+}
+
+/// The figures a resume after the 30-day AI spend halt is shown and recorded with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiSpendHaltFacts {
+    /// The known AI spend of the last 30 days, in the quote asset.
+    pub rolling_30d: Decimal,
+    /// That spend as a percent of the allocation, exact to four places.
+    pub pct: Decimal,
+    /// The Instance's allocation.
+    pub allocation: Decimal,
+    /// The halt limit, in percent of the allocation.
+    pub threshold_pct: u32,
+    /// Whether the spend is still above the halt limit.
+    pub above: bool,
 }
 
 /// The daily-loss halt as shown in a refusal: measured, limit, reset time (display text).
@@ -115,6 +133,7 @@ pub fn check(action: &ControlAction, facts: &ControlFacts) -> Applicability {
         ControlAction::CancelEntry { order_id } => check_cancel_entry(*order_id, facts),
         ControlAction::TightenStop { new_stop } => check_tighten_stop(*new_stop, facts),
         ControlAction::RequestCycle => check_request_cycle(facts),
+        ControlAction::ResumeAiSpend { .. } => check_resume_ai_spend(facts),
         // A profile is a file, not the Instance: always applicable (the desk checks the name).
         ControlAction::ConfigProfileDelete { .. } => Applicability::Applicable,
     }
@@ -237,6 +256,20 @@ fn check_resume_killed(facts: &ControlFacts) -> Applicability {
         );
     }
     resume_blocked(facts).unwrap_or(Applicability::Applicable)
+}
+
+/// A resume after the 30-day AI spend halt: it clears only that halt, so it needs that halt to be
+/// active; a second concurrent screen finds it already cleared (feature 012, FR-016).
+fn check_resume_ai_spend(facts: &ControlFacts) -> Applicability {
+    if !is_live(facts.state) {
+        return not_running(rule::RESUME_AI_SPEND_STATE, facts.state, "the resume");
+    }
+    if facts.ai_spend_halt.is_none() {
+        return Applicability::NoChange(
+            "The 30-day AI spend halt is already cleared. Nothing was changed; no action is needed.".to_owned(),
+        );
+    }
+    Applicability::Applicable
 }
 
 fn check_resume_drawdown(peak: PeakFlag, facts: &ControlFacts) -> Applicability {
@@ -560,6 +593,7 @@ mod tests {
             daily_halt_active: false,
             daily_halt: None,
             drawdown_halt_active: false,
+            ai_spend_halt: None,
             drawdown_measured: dec("0"),
             drawdown_limit: dec("8"),
         }

@@ -32,10 +32,11 @@ pub mod activity;
 pub mod approval_view;
 pub mod chart;
 pub mod control;
+pub mod costs_page;
 pub mod glossary;
 pub mod guard;
 pub mod html;
-mod instance_page;
+pub mod instance_page;
 mod record_view;
 pub mod risk_panel;
 pub mod settings_page;
@@ -129,6 +130,8 @@ pub fn router_with_control(
         .route("/api/approval/{request_id}/reject", post(api_reject))
         .route("/api/control/{action}/preview", post(control::preview))
         .route("/api/control/{action}", post(control::act))
+        .route("/costs", any(costs_page::costs))
+        .route("/api/costs", get(costs_page::api_costs))
         .route("/settings", any(settings_page::settings))
         .route("/api/settings", get(settings_page::api_settings))
         .route("/api/settings/{key}/preview", post(settings_page::preview))

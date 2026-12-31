@@ -80,9 +80,9 @@ fn the_fixture_is_unchanged_by_verification() {
 fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tampering() {
     let (_dir, trail, checkpoint) = copy_of_fixture();
     let id = instance_id(&trail);
-    // Entry 7 claims `v` = 9 and carries a field this program has never heard of.
+    // Entry 7 claims `v` = 10 and carries a field this program has never heard of.
     modify_line(&trail, 6, |l| {
-        l.replacen("\"v\":1", "\"v\":9", 1)
+        l.replacen("\"v\":1", "\"v\":10", 1)
             .replace("\"seq\":7,", "\"seq\":7,\"future\":true,")
     });
     let report = verify(&id, &trail, &checkpoint, None);
@@ -90,7 +90,7 @@ fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tamper
     let failure = report.failure.expect("a failure");
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
     assert_eq!(failure.position, Some(7));
-    assert_eq!(failure.format_version, Some(9));
+    assert_eq!(failure.format_version, Some(10));
     assert_eq!(report.entries_checked, 6);
 }
 
@@ -567,6 +567,7 @@ fn generate_fixtures_v1_v2_v3_v4_v5_v6_v7() {
         }),
         decision_ref: None,
         evaluation: None,
+        ai_spend: None,
         settings: None,
         at: stamp(),
     };
@@ -859,6 +860,7 @@ fn generate_fixtures_v1_v2_v3_v4_v5_v6_v7_v8() {
         kill: None,
         decision_ref: None,
         evaluation: None,
+        ai_spend: None,
         settings: Some(settings),
         at,
     };
@@ -930,4 +932,119 @@ fn generate_fixtures_v1_v2_v3_v4_v5_v6_v7_v8() {
         stamp(),
     );
     writer.append_operator_action(&saved).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format 9 (feature 012): a committed v8 trail with usage entries still verifies, reads as v9
+// with the new fields absent, and its spend figures are recomputed from the stored usage, where a
+// usage with no computable cost is unknown, never zero (contracts/trail-entries-v9.md, QS24).
+// ---------------------------------------------------------------------------------------------
+
+/// Where the committed v8 trail with usage entries lives.
+fn v8_to_v9_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit/v8_to_v9")
+}
+
+/// Entries in the committed `v8_to_v9` trail: three cycles of three usage entries each.
+const V8_TO_V9_ENTRIES: u64 = 3;
+
+/// `(known sum, unknown count)` over every usage entry of the trail's decisions.
+fn recomputed_spend(trail: &Path) -> (rust_decimal::Decimal, usize) {
+    let mut known = rust_decimal::Decimal::ZERO;
+    let mut unknown = 0;
+    for line in read_lines(trail) {
+        let envelope = decode_envelope(line.as_bytes()).unwrap();
+        if envelope.kind != EntryKind::Decision {
+            continue;
+        }
+        for usage in decode_decision_v4(&envelope).unwrap().base.base.usage {
+            match usage.cost.parse::<rust_decimal::Decimal>() {
+                Ok(cost) => known += cost,
+                Err(_) => unknown += 1,
+            }
+        }
+    }
+    (known, unknown)
+}
+
+#[test]
+fn the_committed_v8_to_v9_trail_verifies_unchanged() {
+    let dir = v8_to_v9_fixture_dir();
+    let trail = dir.join("trail.jsonl");
+    let before = std::fs::read(&trail).unwrap();
+    let report = verify(
+        &instance_id(&trail),
+        &trail,
+        &dir.join("checkpoint.json"),
+        None,
+    );
+    assert_eq!(report.result, VerifyResult::Pass, "{report:#?}");
+    assert!(report.notes.is_empty(), "{report:#?}");
+    assert_eq!(report.entries_checked, V8_TO_V9_ENTRIES);
+    assert_eq!(std::fs::read(&trail).unwrap(), before);
+}
+
+#[test]
+fn the_v8_to_v9_trail_recomputes_spend_with_the_uncomputable_usage_as_unknown() {
+    let trail = v8_to_v9_fixture_dir().join("trail.jsonl");
+    let (known, unknown) = recomputed_spend(&trail);
+    assert_eq!(unknown, 1, "exactly one usage has no computable cost");
+    assert_eq!(known.to_string(), "0.0095");
+    for line in read_lines(&trail) {
+        let envelope = decode_envelope(line.as_bytes()).unwrap();
+        assert_eq!(envelope.v, 8);
+        let record = decode_decision_v4(&envelope).unwrap();
+        assert_eq!(record.base.base.versions.record_format, 8);
+        assert!(record.ai_spend.is_none(), "format 8 has no ai_spend block");
+    }
+}
+
+/// Writes the committed v8 trail with usage entries. Run while the program still writes format 8;
+/// refuses to overwrite.
+#[test]
+#[ignore = "writes the committed fixture"]
+fn generate_fixtures_v8_to_v9() {
+    let dir = v8_to_v9_fixture_dir();
+    assert!(
+        !dir.join("trail.jsonl").exists(),
+        "{} is committed and must never be rewritten",
+        dir.display()
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    use actrader::agents::strategy_profiles::StrategyChoice;
+    use actrader::audit::checkpoint::Checkpoint;
+    use actrader::gateway::usage::ai_cost;
+
+    let clock = Arc::new(ManualClock::new(datetime!(2026-12-30 09:00:00 UTC)));
+    let trail = dir.join("trail.jsonl");
+    let checkpoint = dir.join("checkpoint.json");
+    Checkpoint::create_empty(&checkpoint, clock.as_ref()).unwrap();
+    let mut writer = TrailWriter::open(&trail, &checkpoint, clock).unwrap();
+    let ids = SequenceIdGenerator::new();
+    let instance = ids.next_id();
+    let at = datetime!(2026-12-30 09:00:00 UTC);
+    let cycles = [
+        ["0.001", "0.002", "0.0035"],
+        ["0.001", "unknown", "0.002"],
+        ["0", "0", "0"],
+    ];
+    for (index, costs) in cycles.into_iter().enumerate() {
+        let mut record = decision_v6(&ids, instance, index as u64, V2Kind::Declined);
+        record.base.base.versions.record_format = 8;
+        let when = at + time::Duration::minutes(15 * index as i64);
+        let usage: Vec<_> = record
+            .base
+            .base
+            .usage
+            .iter()
+            .zip(costs)
+            .map(|(u, cost)| common::spend::usage_entry(u.role, cost, when))
+            .collect();
+        assert_eq!(usage.len(), costs.len());
+        record.base.base.ai_cost = ai_cost(&usage);
+        record.base.base.usage = usage;
+        writer
+            .append_decision_v6(&record.with_strategy(StrategyChoice::default()))
+            .unwrap();
+    }
 }

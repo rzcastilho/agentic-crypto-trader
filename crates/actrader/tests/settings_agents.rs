@@ -175,7 +175,7 @@ impl Rig {
             .filter(|envelope| envelope.kind == EntryKind::Decision)
             .map(|envelope| {
                 assert!(envelope.hash_matches());
-                assert_eq!(envelope.v, 8);
+                assert_eq!(envelope.v, 9);
                 decode_decision(&envelope).unwrap()
             })
             .collect()

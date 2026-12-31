@@ -78,6 +78,10 @@ pub enum ControlAction {
         new_stop: Decimal,
     },
     RequestCycle,
+    /// Resume after the 30-day AI spend halt (feature 012); sent by the dashboard only.
+    ResumeAiSpend {
+        acknowledged: bool,
+    },
     /// Delete the Configuration Profile `name` (feature 011); sent by the command line only.
     ConfigProfileDelete {
         name: String,
@@ -95,6 +99,7 @@ impl ControlAction {
             Self::CancelEntry { .. } => ActionType::CancelEntry,
             Self::TightenStop { .. } => ActionType::TightenStop,
             Self::RequestCycle => ActionType::RequestCycle,
+            Self::ResumeAiSpend { .. } => ActionType::ResumeAiSpend,
             Self::ConfigProfileDelete { .. } => ActionType::ConfigProfileDeleted,
         }
     }
@@ -109,7 +114,8 @@ impl ControlAction {
             Self::ClosePosition
             | Self::CancelEntry { .. }
             | Self::TightenStop { .. }
-            | Self::RequestCycle => origin.is_dashboard(),
+            | Self::RequestCycle
+            | Self::ResumeAiSpend { .. } => origin.is_dashboard(),
         }
     }
 }
@@ -134,6 +140,12 @@ pub enum ActionType {
     ConfigProfileDeleted,
     /// The system's own entry when pending changes come into force.
     SettingsPromoted,
+    /// Body v3 (feature 012): a tier's AI price changed.
+    AiPriceChange,
+    /// Body v3: the daily AI spend cap changed.
+    AiDailyCapChange,
+    /// Body v3: the Operator resumed after an AI spend halt.
+    ResumeAiSpend,
 }
 
 /// A request about the settings, handed to the desk in process (feature 011). Not a
@@ -404,6 +416,9 @@ impl ControlRequest {
             | ControlAction::ResumeDrawdown {
                 acknowledged: false,
                 ..
+            }
+            | ControlAction::ResumeAiSpend {
+                acknowledged: false,
             } => fail("acknowledged", "must be true"),
             ControlAction::TightenStop { new_stop } if *new_stop <= Decimal::ZERO => {
                 fail("new_stop", "must be a positive price")

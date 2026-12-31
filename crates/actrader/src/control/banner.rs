@@ -91,13 +91,15 @@ fn percent(value: Decimal) -> String {
 }
 
 fn notice(halt: &Halt, input: &BannerInput<'_>) -> HaltNotice {
-    let live = input.summary.map(|s| match halt.rule {
-        HaltRule::InstanceDailyLoss => s.daily_loss_pct,
-        HaltRule::InstanceDrawdown => s.drawdown_pct,
+    let live = input.summary.and_then(|s| match halt.rule {
+        HaltRule::InstanceDailyLoss => Some(s.daily_loss_pct),
+        HaltRule::InstanceDrawdown => Some(s.drawdown_pct),
+        // The spend halts measure AI spend, which the risk summary does not carry.
+        HaltRule::AiSpendDailyCap | HaltRule::AiSpend30Day => None,
     });
     let reset = next_daily_reset(input.now);
     let resume_condition = match halt.rule {
-        HaltRule::InstanceDailyLoss => ResumeConditionView::DailyReset {
+        HaltRule::InstanceDailyLoss | HaltRule::AiSpendDailyCap => ResumeConditionView::DailyReset {
             at: format_rfc3339(reset),
             in_seconds: (reset - input.now).whole_seconds(),
             text: "clears by itself at the daily reset, 00:00 universal time".to_owned(),
@@ -105,12 +107,18 @@ fn notice(halt: &Halt, input: &BannerInput<'_>) -> HaltNotice {
         HaltRule::InstanceDrawdown => ResumeConditionView::NeedsResumePeakChoice {
             text: "resume as the Operator and choose: reset the peak to current equity, or keep it (only allowed once the drawdown is under the limit)".to_owned(),
         },
+        // No dedicated view yet: the Operator resumes with an acknowledgement of the spend.
+        HaltRule::AiSpend30Day => ResumeConditionView::NeedsResumePeakChoice {
+            text: "resume as the Operator and acknowledge the AI spend of the last 30 days".to_owned(),
+        },
     };
     HaltNotice {
         rule_id: halt.rule.as_str().to_owned(),
         rule_name: match halt.rule {
             HaltRule::InstanceDailyLoss => "Daily loss limit",
             HaltRule::InstanceDrawdown => "Drawdown limit",
+            HaltRule::AiSpendDailyCap => "AI daily spend cap",
+            HaltRule::AiSpend30Day => "AI 30-day spend limit",
         }
         .to_owned(),
         measured: live.map_or_else(|| halt.measured.clone(), percent),
@@ -192,8 +200,10 @@ mod tests {
             limit: "8".to_owned(),
             since: datetime!(2026-06-01 12:00:00 UTC),
             resume: match rule {
-                HaltRule::InstanceDailyLoss => ResumeCondition::DailyReset,
-                HaltRule::InstanceDrawdown => ResumeCondition::Operator,
+                HaltRule::InstanceDailyLoss | HaltRule::AiSpendDailyCap => {
+                    ResumeCondition::DailyReset
+                }
+                HaltRule::InstanceDrawdown | HaltRule::AiSpend30Day => ResumeCondition::Operator,
             },
         }
     }

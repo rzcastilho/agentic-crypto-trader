@@ -44,7 +44,8 @@ use super::request::{
 };
 use super::validate::{self, Applicability, ControlFacts};
 use crate::audit::operator_action::{
-    OPERATOR_ACTION_ENTRY_VERSION, SettingsChange, SettingsChangeKind, SettingsPromoted,
+    AiSpendChange, OPERATOR_ACTION_ENTRY_VERSION, SettingsChange, SettingsChangeKind,
+    SettingsPromoted,
 };
 use crate::audit::record::{
     ActionValues, ExecutionEvent, FlattenAttempt, FlattenAttemptOutcome, KillDetail,
@@ -57,7 +58,8 @@ use crate::config::file::{self, PROFILE_NAME_FORM};
 use crate::config::limits::{self, ChangeKind, LimitKey};
 use crate::config::settings::{
     AgentRole, ModelTier, Promotion, SettingKey, SettingValue, SettingsAnswer, SettingsBook,
-    SettingsInForce, SettingsSnapshot, Transition,
+    SettingsInForce, SettingsSnapshot, SpendChange, Transition, check_spend_bounds,
+    classify_spend_change,
 };
 use crate::domain::interval::Interval;
 use crate::domain::state::InstanceState;
@@ -139,6 +141,9 @@ pub trait ControlEnv: Send + Sync {
     /// Lift the drawdown halt with the Operator's peak choice, in the risk state and the
     /// lifecycle. Called only after the control is recorded.
     fn resume_drawdown(&self, peak: PeakFlag);
+    /// Lift the 30-day AI spend halt (feature 012), in the risk state and the lifecycle. Called
+    /// only after the control is recorded.
+    fn resume_ai_spend(&self) {}
     /// The Policy Engine input for `action` in `phase` under the control cycle `cycle_id`.
     fn evaluation_input(&self, action: Action, phase: Phase, cycle_id: Uuid) -> EvaluationInput;
     /// Move the Instance to `to` with `reason` (every transition carries one).
@@ -180,6 +185,8 @@ pub struct DeskConfig {
     pub settings: Arc<SettingsInForce>,
     /// The Instance's interval: pending settings come into force at the next candle close.
     pub interval: Interval,
+    /// The Instance's allocated capital: the most a daily AI spend cap may be (feature 012).
+    pub allocation: Decimal,
 }
 
 /// A request waits with the place its answer goes.
@@ -697,6 +704,70 @@ impl ControlDesk {
             (SettingKey::StrategyProfile | SettingKey::Tier(_), _) => {
                 (SettingsChangeKind::Unchanged, ChangeDirection::Neutral)
             }
+            // A price is never a loosening (feature 012, R2): no confirmation, in force at the
+            // next promotion. The change is recorded as an `AiPriceChange` before it is acted on.
+            (SettingKey::Price(..), SettingValue::Price(_)) => {
+                if let Err(error) = check_spend_bounds(key, change.value, Decimal::ZERO) {
+                    let message = format!(
+                        "{error} Nothing was changed; the {} stays at {in_force_text}.",
+                        setting_label(key)
+                    );
+                    return self
+                        .refuse(
+                            &change,
+                            (
+                                SettingsRefusal::OutOfBounds {
+                                    bound: error.to_string(),
+                                },
+                                message,
+                            ),
+                            &in_force_text,
+                            &previous_text,
+                            &new_text,
+                        )
+                        .await;
+                }
+                match classify_spend_change(key, in_force.value(key), change.value) {
+                    Some(SpendChange::Tighten) => {
+                        (SettingsChangeKind::Tighten, ChangeDirection::Tighten)
+                    }
+                    _ => (SettingsChangeKind::Unchanged, ChangeDirection::Neutral),
+                }
+            }
+            // The daily AI spend cap (feature 012, FR-009): a raise is a loosening and is
+            // confirmed with its consequence; a lowering is not. It is recorded as an
+            // `AiDailyCapChange` and comes into force at the next promotion.
+            (SettingKey::DailySpendCap, SettingValue::DailyCap(_)) => {
+                if let Err(error) = check_spend_bounds(key, change.value, self.config.allocation) {
+                    let message = format!(
+                        "{error} Nothing was changed; the {} stays at {in_force_text}.",
+                        setting_label(key)
+                    );
+                    return self
+                        .refuse(
+                            &change,
+                            (
+                                SettingsRefusal::OutOfBounds {
+                                    bound: error.to_string(),
+                                },
+                                message,
+                            ),
+                            &in_force_text,
+                            &previous_text,
+                            &new_text,
+                        )
+                        .await;
+                }
+                match classify_spend_change(key, in_force.value(key), change.value) {
+                    Some(SpendChange::Loosen) => {
+                        (SettingsChangeKind::Loosen, ChangeDirection::Loosen)
+                    }
+                    Some(SpendChange::Tighten) => {
+                        (SettingsChangeKind::Tighten, ChangeDirection::Tighten)
+                    }
+                    _ => (SettingsChangeKind::Unchanged, ChangeDirection::Neutral),
+                }
+            }
             _ => {
                 return SettingsOutcome::Refused {
                     refusal: SettingsRefusal::Unsupported,
@@ -726,7 +797,9 @@ impl ControlDesk {
             // now, what the Operator read is no longer true (FR-017).
             let current = in_force.value(key);
             let stale = match (change.confirmed_against, current) {
-                (Some(shown), SettingValue::Limit(now)) => shown != now,
+                (Some(shown), SettingValue::Limit(now) | SettingValue::DailyCap(Some(now))) => {
+                    shown != now
+                }
                 _ => true,
             };
             if stale {
@@ -922,13 +995,38 @@ impl ControlDesk {
             SettingKey::Limit(_) => ControlActionType::LimitChange,
             SettingKey::StrategyProfile => ControlActionType::StrategyProfileChange,
             SettingKey::Tier(_) => ControlActionType::ModelTierChange,
+            // The desk does not accept the spend keys yet (feature 012 T018/T031 add their
+            // action types); this arm only keeps the match exhaustive.
+            SettingKey::Price(..) => ControlActionType::AiPriceChange,
+            SettingKey::DailySpendCap => ControlActionType::AiDailyCapChange,
+        };
+        let shown = (settings.in_force_before.clone(), settings.new.clone());
+        // A price change carries its body v3 `ai_spend` part and no `settings` part.
+        let (settings, ai_spend) = match change.key {
+            SettingKey::Price(tier, _) => (
+                None,
+                Some(AiSpendChange::AiPrice {
+                    tier: tier.to_string(),
+                    kind: settings.kind,
+                    previous: settings.previous.clone(),
+                    new: settings.new.clone(),
+                }),
+            ),
+            SettingKey::DailySpendCap => (
+                None,
+                Some(AiSpendChange::AiDailyCap {
+                    previous: settings.previous.clone(),
+                    new: settings.new.clone(),
+                    kind: settings.kind,
+                }),
+            ),
+            _ => (Some(settings), None),
         };
         let text = if change.confirmation_text.is_empty() {
+            let (before, new) = shown.clone();
             format!(
-                "Change {} from {} to {}.",
+                "Change {} from {before} to {new}.",
                 setting_label(change.key),
-                settings.in_force_before,
-                settings.new
             )
         } else {
             change.confirmation_text.clone()
@@ -949,7 +1047,8 @@ impl ControlDesk {
             kill: None,
             decision_ref: None,
             evaluation: None,
-            settings: Some(settings),
+            ai_spend,
+            settings,
             at: self.now(),
         }
     }
@@ -1193,6 +1292,7 @@ impl ControlDesk {
             kill: None,
             decision_ref: None,
             evaluation: None,
+            ai_spend: None,
             settings: Some(SettingsChange {
                 setting: "profile".to_owned(),
                 previous: profile.to_owned(),
@@ -1256,6 +1356,7 @@ impl ControlDesk {
             kill: None,
             decision_ref: None,
             evaluation: None,
+            ai_spend: None,
             settings: Some(SettingsChange {
                 setting: first.form_key(),
                 previous: String::new(),
@@ -1384,6 +1485,16 @@ impl ControlDesk {
                     .await
             }
             ControlAction::RequestCycle => self.request_cycle(request, before, &snapshot).await,
+            ControlAction::ResumeAiSpend { acknowledged } => {
+                self.resume_ai_spend(
+                    request,
+                    *acknowledged,
+                    facts.ai_spend_halt,
+                    before,
+                    &snapshot,
+                )
+                .await
+            }
             ControlAction::ConfigProfileDelete { .. } => unreachable!("handled before the check"),
         }
     }
@@ -1602,7 +1713,10 @@ impl ControlDesk {
         snapshot: &PositionSnapshot,
     ) -> ControlAnswer {
         let facts = self.config.env.facts(snapshot, &self.fold);
-        let (to, reason) = if facts.daily_halt_active || facts.drawdown_halt_active {
+        let (to, reason) = if facts.daily_halt_active
+            || facts.drawdown_halt_active
+            || facts.ai_spend_halt.is_some()
+        {
             (
                 InstanceState::Halted,
                 "resumed from killed by the Operator; a halt is still active",
@@ -1648,6 +1762,47 @@ impl ControlDesk {
             return self.trail_unwritable(request, snapshot);
         }
         self.config.env.resume_drawdown(peak);
+        let after = self.config.execution.snapshot().await;
+        self.answer(request, Outcome::Done, None, &after)
+    }
+
+    /// Lift the 30-day AI spend halt: the Operator's acknowledgement is required (checked by the
+    /// request), the Operator Action is recorded first with the text shown and the figures the
+    /// halt stood at, and only then is the halt cleared. A Killed Instance stays Killed; the kill
+    /// resume leaves this halt in force and the reverse (feature 012, FR-016).
+    async fn resume_ai_spend(
+        &mut self,
+        request: &ControlRequest,
+        acknowledged: bool,
+        halt: Option<validate::AiSpendHaltFacts>,
+        before: ActionValues,
+        snapshot: &PositionSnapshot,
+    ) -> ControlAnswer {
+        let halt = halt.unwrap_or(validate::AiSpendHaltFacts {
+            rolling_30d: Decimal::ZERO,
+            pct: Decimal::ZERO,
+            allocation: Decimal::ZERO,
+            threshold_pct: 0,
+            above: false,
+        });
+        let mut after = before.clone();
+        if after.state == InstanceState::Halted {
+            after.state = InstanceState::Running;
+        }
+        let mut entry = self.entry(request, Outcome::Done, None, before, after);
+        entry.ai_spend = Some(AiSpendChange::Resume {
+            acknowledged,
+            shown_text: request.confirmation_text.clone(),
+            rolling_30d: halt.rolling_30d.normalize().to_string(),
+            pct: halt.pct.normalize().to_string(),
+            threshold: halt.threshold_pct.to_string(),
+            allocation: halt.allocation.normalize().to_string(),
+            above: halt.above,
+        });
+        if self.append(&mut entry).is_none() {
+            return self.trail_unwritable(request, snapshot);
+        }
+        self.config.env.resume_ai_spend();
         let after = self.config.execution.snapshot().await;
         self.answer(request, Outcome::Done, None, &after)
     }
@@ -1876,8 +2031,26 @@ impl ControlDesk {
         before: ActionValues,
         after: ActionValues,
     ) -> OperatorActionEntry {
+        // A resume after the spend halt is a body v3 entry whichever way it ends; the figures are
+        // filled in by the resume itself, a refusal or "already cleared" records none.
+        let resume = match &request.action {
+            ControlAction::ResumeAiSpend { acknowledged } => Some(AiSpendChange::Resume {
+                acknowledged: *acknowledged,
+                shown_text: request.confirmation_text.clone(),
+                rolling_30d: "not recorded here".to_owned(),
+                pct: "not recorded here".to_owned(),
+                threshold: "not recorded here".to_owned(),
+                allocation: "not recorded here".to_owned(),
+                above: false,
+            }),
+            _ => None,
+        };
         OperatorActionEntry {
-            v: crate::audit::record::OPERATOR_ACTION_ENTRY_V1,
+            v: if resume.is_some() {
+                OPERATOR_ACTION_ENTRY_VERSION
+            } else {
+                crate::audit::record::OPERATOR_ACTION_ENTRY_V1
+            },
             record_id: self.config.ids.next_id(),
             instance_id: self.config.instance_id,
             action_id: request.request_id,
@@ -1900,6 +2073,7 @@ impl ControlDesk {
             },
             decision_ref: None,
             evaluation: None,
+            ai_spend: resume,
             settings: None,
             at: self.now(),
         }
@@ -2067,6 +2241,8 @@ fn setting_label(key: SettingKey) -> String {
         SettingKey::Limit(limit) => limit.spec().label.to_owned(),
         SettingKey::StrategyProfile => "strategy profile".to_owned(),
         SettingKey::Tier(role) => format!("model tier of the {} role", role.as_str()),
+        SettingKey::Price(tier, kind) => format!("{tier} tier {} price", kind.key()),
+        SettingKey::DailySpendCap => "daily AI spend cap".to_owned(),
     }
 }
 

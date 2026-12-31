@@ -23,4 +23,5 @@ pub mod policy;
 pub mod profile_cmd;
 pub mod secrets;
 pub mod sizing;
+pub mod spend;
 pub mod store;

@@ -18,6 +18,7 @@ use crate::approval::threshold::ThresholdState;
 use crate::audit::ai_availability_file::{Reported, UNKNOWN_DETAIL};
 use crate::audit::execution_entry::{ExecOrigin, ExitType, OrderSide, PositionStatus};
 use crate::audit::records::RecordIndex;
+use crate::audit::spend_entry::CycleMode;
 use crate::audit::trades::{TradePosition, Trades};
 use crate::clock::format_rfc3339;
 use crate::config::limits::LimitKey;
@@ -143,7 +144,7 @@ pub struct HaltBanner {
 /// Said under every halt.
 pub const EXITS_KEEP_WORKING: &str = "Exits and protective stops keep working.";
 
-fn halts(state: Option<&InstanceRiskState>) -> Vec<HaltBanner> {
+pub fn halts(state: Option<&InstanceRiskState>) -> Vec<HaltBanner> {
     state.map_or_else(Vec::new, |state| {
         state
             .active_halts
@@ -153,6 +154,8 @@ fn halts(state: Option<&InstanceRiskState>) -> Vec<HaltBanner> {
                 cause: match halt.rule {
                     HaltRule::InstanceDailyLoss => "daily loss limit reached",
                     HaltRule::InstanceDrawdown => "drawdown limit reached",
+                    HaltRule::AiSpendDailyCap => "AI daily spend cap reached",
+                    HaltRule::AiSpend30Day => "AI spend over 5 % of the allocation in 30 days",
                 }
                 .to_owned(),
                 measured: format!("{}%", halt.measured),
@@ -256,6 +259,45 @@ pub struct NoActionNote {
     pub latest_record: String,
 }
 
+/// How the latest cycle was run when it ran reduced (feature 012, FR-019, FR-020): a quiet one
+/// asked the Market Analyst alone; an escalated one went on to a full cycle, and says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CycleModeNote {
+    /// `reduced` or `reduced_escalated`.
+    pub mode: String,
+    pub text: String,
+    /// Why a reduced cycle went on as a full one; absent for a quiet reduced cycle.
+    pub escalation_reason: Option<String>,
+}
+
+impl CycleModeNote {
+    /// The note for a cycle that ran in `mode`; `None` for every mode but the reduced ones, so a
+    /// full cycle is left unmarked.
+    pub fn of(mode: CycleMode, escalation_reason: Option<&str>) -> Option<Self> {
+        let (label, text) = match mode {
+            CycleMode::Reduced => (
+                "reduced",
+                "The latest cycle was reduced: the market was quiet, so only the Market Analyst ran.",
+            ),
+            CycleMode::ReducedEscalated => (
+                "reduced_escalated",
+                "The latest cycle started reduced and went on as a full cycle.",
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            mode: label.to_owned(),
+            text: text.to_owned(),
+            escalation_reason: escalation_reason.map(str::to_owned),
+        })
+    }
+}
+
+fn cycle_mode_note(inputs: &Inputs<'_>) -> Option<CycleModeNote> {
+    let (mode, why) = inputs.cycle_mode?;
+    CycleModeNote::of(mode, why)
+}
+
 /// A stopped Instance's final state (FR-025).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FinalState {
@@ -339,9 +381,18 @@ pub struct InstanceViewState {
     pub connection: Connection,
     pub integrity: Integrity,
     pub halts: Vec<HaltBanner>,
+    /// The daily AI spend cap holds entries (feature 012); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_pause: Option<risk_panel::SpendPause>,
+    /// The 30-day AI spend warning is raised (feature 012); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_warning: Option<risk_panel::SpendWarning>,
     pub ai_unavailable: Option<AiBanner>,
     pub first_cycle: Option<FirstCycle>,
     pub no_action_note: Option<NoActionNote>,
+    /// The latest cycle ran reduced (feature 012); absent for a full cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_mode_note: Option<CycleModeNote>,
     pub position: PositionPanel,
     pub orders: Vec<OpenOrderRow>,
     pub capital: CapitalPanel,
@@ -654,6 +705,8 @@ pub struct Inputs<'a> {
     pub ai: Option<&'a Reported>,
     /// The latest policy evaluation on the trail, for the per-action limits.
     pub latest: Option<&'a PolicyEvaluation>,
+    /// How the latest cycle ran against the AI spend controls, and why it escalated.
+    pub cycle_mode: Option<(CycleMode, Option<&'a str>)>,
     /// The limit in force for each key (the Instance's own settings).
     pub limit_of: &'a dyn Fn(LimitKey) -> Decimal,
     /// The latest audit-trail verification result (research D13).
@@ -992,9 +1045,12 @@ pub fn build(inputs: &Inputs<'_>, previous: Option<&InstanceViewState>) -> Insta
         connection: connection(inputs.market),
         integrity: inputs.integrity.clone(),
         halts: halts(inputs.risk_state),
+        spend_pause: risk_panel::spend_pause(inputs.risk_state, inputs.now),
+        spend_warning: risk_panel::spend_warning(inputs.risk_state),
         ai_unavailable: ai_banner(inputs.ai),
         first_cycle: first_cycle(inputs),
         no_action_note: no_action_note(inputs),
+        cycle_mode_note: cycle_mode_note(inputs),
         final_state: final_state(inputs, &position),
         position,
         orders: order_rows,
@@ -1143,6 +1199,7 @@ mod tests {
             risk_state: None,
             ai: None,
             latest: None,
+            cycle_mode: None,
             limit_of: &default_limit,
             record,
             market: None,

@@ -20,6 +20,12 @@ fn write_account(home: &Home, text: &str) -> PathBuf {
     let dir = config_dir(home);
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
+    // An Anthropic start needs every tier priced (012): add prices unless the test sets them.
+    let text = if text.contains("ai.price") {
+        text.to_owned()
+    } else {
+        format!("{text}\n{}", common::DEFAULT_PRICES)
+    };
     fs::write(&path, text).unwrap();
     path
 }

@@ -105,8 +105,8 @@ fn the_record_holds_every_setting_in_force_with_its_source_from_the_start() {
     let snapshot = rig.on_disk();
     assert_eq!(
         snapshot.in_force.len(),
-        15,
-        "ten limits, the profile, four tiers"
+        19,
+        "ten limits, the profile, four tiers, four prices"
     );
     assert_eq!(in_force(&snapshot, "risk_per_trade"), "1%");
     assert_eq!(in_force(&snapshot, "strategy_profile"), "trend_following@1");

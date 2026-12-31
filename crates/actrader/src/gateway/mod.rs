@@ -223,6 +223,9 @@ pub struct Gateway {
     provider: Arc<dyn ModelProvider>,
     clock: Arc<dyn Clock>,
     config: GatewayConfig,
+    /// The unit prices of the cycle now running: replaced at each cycle start from the settings
+    /// snapshot, so a price changed mid-run applies from the next cycle (feature 012, R2).
+    prices: std::sync::Mutex<PriceTable>,
     availability: watch::Sender<Option<AiAvailability>>,
 }
 
@@ -256,12 +259,24 @@ impl Gateway {
         clock: Arc<dyn Clock>,
         config: GatewayConfig,
     ) -> Self {
+        let prices = std::sync::Mutex::new(config.prices);
         Self {
             provider,
             clock,
             config,
+            prices,
             availability: watch::Sender::new(None),
         }
+    }
+
+    /// Use `prices` for every request from now on: the table of the cycle that is starting.
+    pub fn set_prices(&self, prices: PriceTable) {
+        *self.prices.lock().unwrap_or_else(|e| e.into_inner()) = prices;
+    }
+
+    /// The unit prices in force for the cycle now running.
+    pub fn prices(&self) -> PriceTable {
+        *self.prices.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether the provider answered the latest request; `None` until one fails.
@@ -372,7 +387,7 @@ impl Gateway {
         if self.provider.holds_secret_in(&request.system)
             || self.provider.holds_secret_in(&request.content)
         {
-            let price = self.config.prices.for_tier(tier);
+            let price = self.prices().for_tier(tier);
             let at = self.clock.now();
             let kind = UsageOutcome::RefusedSecret;
             usage.push(
@@ -409,7 +424,7 @@ impl Gateway {
                 u64::try_from(self.clock.monotonic().saturating_sub(began).as_millis())
                     .unwrap_or(u64::MAX);
             let at = self.clock.now();
-            let price = self.config.prices.for_tier(tier);
+            let price = self.prices().for_tier(tier);
             match outcome {
                 Ok(response) => {
                     let kind = match response.reply {

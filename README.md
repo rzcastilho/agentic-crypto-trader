@@ -143,6 +143,7 @@ An `[ai]` table in the account or profile configuration (the same layers as the 
 ```toml
 [ai]
 provider = "anthropic"                    # or "claude_code", see "Claude Code provider"
+daily_spend_cap = "3.60"                  # most AI spend per UTC day, in the quote asset
 
 [ai.model]
 standard = "claude-sonnet-5-5"            # analysts
@@ -155,6 +156,36 @@ market_analyst = "standard"               # move a role to another tier
 input_per_mtok = "3"
 output_per_mtok = "15"
 ```
+
+### AI spend controls
+
+Every Instance has a daily cap on what its agents may spend. Set it with `ai.daily_spend_cap` in a
+configuration layer or with `actrader start <PAIR> <INTERVAL> --ai-daily-cap <AMOUNT>` (the option
+wins). It is a positive amount with at most two decimal places, not above the allocation; zero,
+negative, malformed or too large is refused at start with the reason on stderr. With no cap given,
+the startup summary shows a proposed one, labelled "proposed from interval". A cap is never off.
+
+- **Prices are required to enforce a cap.** The cost of a request is `tokens × ai.price.<tier>.*`
+  in the quote asset (convert yourself if your provider bills in another currency). With the
+  Anthropic provider every tier in use must be priced or `start` is refused. With the
+  `claude_code` provider unpriced tiers are allowed: the cap is then "not enforced" (or "partly
+  enforced" when only some tiers are priced) and `status` and the startup summary say so.
+- **Daily cap reached.** No agent is invoked for a new entry until 00:00 UTC; the Instance still
+  looks after an open position with a smaller set of agents and its stops, which are never
+  paused. Raising the cap takes effect from the next cycle and asks for the settings-page
+  confirmation, which states the most the Instance may then spend per day. Lowering needs none.
+- **30-day spend.** AI spend over the rolling 30 days raises a warning above 2 % of the
+  allocation and halts entries above 5 %. These two percentages are fixed. A halt ends only when
+  you resume it on the costs page with an explicit acknowledgement (`resume_ai_spend`); it clears
+  that halt alone and never a drawdown, daily-loss or audit-write halt.
+- **Costs page.** The dashboard serves `/costs` (and `/api/costs` as JSON): today against the cap,
+  the 30-day figure against both thresholds, per-day fees and AI spend, per-role and per-trade AI
+  spend, and the total cost as a share of the allocation. `actrader status` shows the same
+  figures under `AI spend` (`ai_spend` in `--json`). A request whose cost cannot be computed is
+  counted and marked "unknown", never guessed.
+
+No agent output, news item or announcement can change a cap, a price or a threshold, or halt or
+resume the Instance; an attempt is ignored and recorded in the Decision Record.
 
 ## Claude Code provider
 

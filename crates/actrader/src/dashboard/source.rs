@@ -22,6 +22,7 @@ use crate::audit::cycle::SharedAudit;
 use crate::audit::latest;
 use crate::audit::records::{RecordIndex, RecordsError};
 use crate::audit::risk_state_file;
+use crate::audit::spend_entry::CycleMode;
 use crate::audit::trades::{Trades, fold_trail};
 use crate::audit::verify;
 use crate::clock::Clock;
@@ -157,6 +158,9 @@ impl DashboardSource {
 /// Reads that are repeated every refresh, kept between refreshes so that only changed files are
 /// read again: the record index extends incrementally, and the trail and candle files are
 /// re-decoded only when their length changed.
+/// How the latest cycle ran against the AI spend controls, and why it escalated.
+type LatestCycleMode = (CycleMode, Option<String>);
+
 #[derive(Default)]
 pub struct Gatherer {
     index: Option<RecordIndex>,
@@ -165,6 +169,7 @@ pub struct Gatherer {
     control: Option<(u64, crate::control::fold::ControlFold)>,
     candles: Option<(u64, Vec<Candle>)>,
     evaluation: Option<(u64, Option<PolicyEvaluation>)>,
+    cycle_mode: Option<(u64, Option<LatestCycleMode>)>,
     integrity: Option<Verified>,
 }
 
@@ -271,6 +276,19 @@ impl Gatherer {
         self.evaluation.as_ref().and_then(|(_, e)| e.clone())
     }
 
+    /// How the latest cycle ran against the AI spend controls, re-read only when the trail grew.
+    fn latest_cycle_mode(&mut self, trail: &Path, trail_len: u64) -> Option<LatestCycleMode> {
+        if self
+            .cycle_mode
+            .as_ref()
+            .is_none_or(|(len, _)| *len != trail_len)
+        {
+            let latest = latest::latest_cycle_mode(trail).ok().flatten();
+            self.cycle_mode = Some((trail_len, latest));
+        }
+        self.cycle_mode.as_ref().and_then(|(_, m)| m.clone())
+    }
+
     /// Build the live view from the Instance's files and shared state. Read-only: nothing is
     /// written and nothing is sent to the execution task (FR-003).
     pub fn gather(
@@ -358,6 +376,7 @@ impl Gatherer {
         }
         let risk_state = risk_state_file::read(records_dir).ok().flatten();
         let latest = self.latest_evaluation(&trail, trail_len);
+        let cycle_mode = self.latest_cycle_mode(&trail, trail_len);
         let ai = ai_availability_file::report(records_dir, record.state);
         let limits = limits_of(record);
         let stored = self.candles.as_ref().map_or(&[][..], |(_, c)| c.as_slice());
@@ -385,6 +404,9 @@ impl Gatherer {
                 now,
                 risk_state: risk_state.as_ref(),
                 latest: latest.as_ref(),
+                cycle_mode: cycle_mode
+                    .as_ref()
+                    .map(|(mode, why)| (*mode, why.as_deref())),
                 ai: ai.as_ref(),
                 limit_of: &|key| limits(key),
                 integrity,

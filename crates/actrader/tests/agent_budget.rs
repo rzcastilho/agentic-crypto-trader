@@ -167,7 +167,7 @@ impl Rig {
             .map(|line| {
                 let envelope = Envelope::parse(line).unwrap();
                 assert!(envelope.hash_matches());
-                assert_eq!(envelope.v, 8);
+                assert_eq!(envelope.v, 9);
                 decode_decision(&envelope).unwrap()
             })
             .collect()
@@ -603,7 +603,7 @@ async fn a_snapshot_over_64_kib_drops_the_oldest_candles_and_keeps_the_newest() 
         .as_u64()
         .unwrap();
     assert!(dropped > 0, "{}", snapshot["truncation"]);
-    assert!(snapshot.to_string().len() <= 64 * 1024 + 300);
+    assert!(snapshot.to_string().len() <= 64 * 1024);
     let shown = snapshot["candles"]["1h"].as_array().unwrap();
     assert_eq!(
         shown.last().unwrap()["open_time"],
@@ -649,5 +649,107 @@ async fn every_exit_writes_exactly_one_record() {
     assert_eq!(
         records.iter().map(|r| r.outcome).collect::<Vec<_>>(),
         [Outcome::Abandoned, Outcome::NoAction, Outcome::Skipped]
+    );
+}
+
+/// 20 announcements of about 2 KB each: more than the news block may take once the candles are
+/// at their floor.
+fn fat_news() -> Arc<dyn actrader::news::NewsSource> {
+    struct Fat;
+    impl actrader::news::NewsSource for Fat {
+        fn recent(&self, _since: OffsetDateTime) -> actrader::news::NewsFuture<'_> {
+            Box::pin(async {
+                Ok((0..20)
+                    .map(|i| actrader::news::RawNews {
+                        source: "binance-announcements".to_owned(),
+                        published_at: T0 + TimeDuration::hours(1) - TimeDuration::minutes(60 - i),
+                        headline: format!("BTC item {i:02} {}", "h".repeat(900)),
+                        excerpt: "e".repeat(1000),
+                        assets: vec!["BTC".to_owned()],
+                    })
+                    .collect())
+            })
+        }
+    }
+    Arc::new(Fat)
+}
+
+#[tokio::test]
+async fn qs19_the_snapshot_never_exceeds_64_kib_and_drops_candles_before_announcements() {
+    let mut rig = rig_with_news(fat_news());
+    both_analysts(&rig);
+    rig.script(AgentRole::Strategist, declines());
+    let mut close = ready_close(1);
+    let fat: Vec<Value> = (0..30)
+        .map(|i| json!({"open_time": format!("c{i:05}"), "pad": "x".repeat(4000)}))
+        .collect();
+    close
+        .candles
+        .get_mut(&Interval::H1)
+        .unwrap()
+        .candles
+        .clone_from(&fat);
+    rig.clock
+        .set_wall(T0 + TimeDuration::hours(1) + TimeDuration::milliseconds(200));
+    rig.runner.handle_async(close).await.unwrap();
+    let r = &rig.records()[0];
+    let snapshot = r.agent_snapshot.as_ref().unwrap();
+    assert!(
+        snapshot.to_string().len() <= 65_536,
+        "{} bytes with the truncation note",
+        snapshot.to_string().len()
+    );
+    let truncation = &snapshot["truncation"];
+    assert_eq!(
+        truncation["candles_dropped"]["1h"], 20,
+        "the candles go first, down to ten: {truncation}"
+    );
+    let news_dropped = truncation["news_dropped"].as_u64().unwrap();
+    assert!(news_dropped > 0, "{truncation}");
+    let items = snapshot["news"]["items"].as_array().unwrap();
+    assert_eq!(items.len() as u64 + news_dropped, 20);
+    assert!(
+        items[0]["headline"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("item {news_dropped:02}")),
+        "the oldest announcements are the ones dropped"
+    );
+    assert!(
+        items.last().unwrap()["headline"]
+            .as_str()
+            .unwrap()
+            .contains("item 19"),
+        "the newest stays"
+    );
+    assert_eq!(r.outcome, Outcome::NoAction, "the cycle still decides");
+}
+
+#[tokio::test]
+async fn qs19_a_seventh_invocation_is_never_made() {
+    let mut rig = rig();
+    // market: bad then good (2); news (1); strategist: bad then good (2) = 5; risk vetoes (6);
+    // a seventh answer waits in the script and must stay there.
+    rig.script(AgentRole::MarketAnalyst, json!({"view": "sideways"}));
+    rig.script(AgentRole::MarketAnalyst, market("bullish"));
+    rig.script(AgentRole::NewsAnalyst, news("no_data"));
+    rig.script(AgentRole::Strategist, json!({"decision": "maybe"}));
+    rig.script(AgentRole::Strategist, entry());
+    rig.script(AgentRole::RiskManager, verdict("veto"));
+    rig.script(AgentRole::Strategist, entry());
+    rig.close(1).await;
+    let r = &rig.records()[0];
+    assert_eq!(r.invocations, 6);
+    assert_eq!(r.outcome, Outcome::NoAction);
+    assert_eq!(
+        reason_of(r),
+        Reason::NoAction(NoActionReason::InvocationLimitReached),
+        "{r:?}"
+    );
+    assert_eq!(rig.provider.captured().len(), 6);
+    assert_eq!(
+        rig.provider.remaining(),
+        1,
+        "the seventh answer was never asked for"
     );
 }
