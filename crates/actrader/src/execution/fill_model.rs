@@ -257,7 +257,7 @@ mod tests {
     use super::*;
     use crate::exchange::types::{FeeSchedule, FeeSource};
     use crate::execution::Costs;
-    use crate::execution::client_id::{ClientOrderId, CycleKey};
+    use crate::execution::client_id::ClientOrderId;
     use crate::execution::order::OrderStatus;
     use crate::execution::order::{NewOrder, OrderPurpose, Origin};
     use time::macros::datetime;
@@ -312,13 +312,7 @@ mod tests {
         let mut order = Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(1),
-                client_id: ClientOrderId::derive(
-                    "i",
-                    CycleKey::Cycle(Uuid::from_u128(1)),
-                    "d",
-                    OrderPurpose::Entry,
-                    0,
-                ),
+                client_id: ClientOrderId::derive("i", "d", OrderPurpose::Entry, 0),
                 purpose: OrderPurpose::Entry,
                 kind: OrderKind::Limit,
                 entry_method: Some(OrderMethod::Limit),
@@ -526,13 +520,7 @@ mod tests {
         let mut order = Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(2),
-                client_id: ClientOrderId::derive(
-                    "i",
-                    CycleKey::System,
-                    "p",
-                    OrderPurpose::ProtectiveStop,
-                    0,
-                ),
+                client_id: ClientOrderId::derive("i", "p", OrderPurpose::ProtectiveStop, 0),
                 purpose: OrderPurpose::ProtectiveStop,
                 kind: OrderKind::StopMarket,
                 entry_method: None,

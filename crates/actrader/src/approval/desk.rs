@@ -18,6 +18,8 @@
 //! tokens from the injected [`TokenSource`] (FR-031).
 
 use std::collections::HashMap;
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +30,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::decision::{DecisionError, OperatorAction, OperatorDecision, validate_note};
+use super::fold::fold_trail;
 use super::recheck::RecheckSource;
 use super::request::{ApprovalRequest, RequestDraft, RequestId, Status};
 use super::threshold::{AutonomyThreshold, ThresholdChange, ThresholdState, TokenSource};
@@ -926,6 +929,74 @@ impl ApprovalDesk {
     }
 }
 
+/// What [`settle_pending_at_restart`] recorded: the ids of the requests it settled, as text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartApprovalOutcome {
+    /// Requests whose stored expiry had passed: recorded `expired` at that time.
+    pub expired: Vec<String>,
+    /// Requests still inside their window: recorded `cancelled`, reason `instance_restarted`.
+    pub cancelled: Vec<String>,
+}
+
+/// Settle every Approval Request the stored trail at `trail_path` still holds as pending, before
+/// the restarted Instance's desk starts (feature 014, FR-014). A request whose stored expiry has
+/// passed at `now` is `expired`, recorded at that expiry time; any other is `cancelled` with the
+/// reason `instance_restarted`, recorded at `now`. Nothing is placed.
+///
+/// The desk of a restarted Instance starts with nothing pending, so the Operator's approval of
+/// any of these requests is refused as unknown (FR-014). A rerun folds the trail, finds nothing
+/// pending and records nothing, so it is safe to repeat after an interrupted recovery (FR-015).
+/// Each status is appended (durable) before the next request is looked at; an append that fails
+/// stops the settling with the requests recorded so far still recorded.
+pub fn settle_pending_at_restart(
+    trail_path: &Path,
+    trail: &SharedTrail,
+    mode: Mode,
+    instance_id: InstanceId,
+    ids: &dyn IdGenerator,
+    now: OffsetDateTime,
+) -> io::Result<RestartApprovalOutcome> {
+    let fold = fold_trail(trail_path, mode)?;
+    let mut outcome = RestartApprovalOutcome::default();
+    for pending in fold.outcomes.iter().filter(|o| o.status == Status::Pending) {
+        let request_id = pending.request.request_id;
+        let expires_at = pending.request.expires_at;
+        let expired = expires_at <= now;
+        let (at, status, reason) = if expired {
+            (expires_at, Status::Expired, None)
+        } else {
+            (
+                now,
+                Status::Cancelled,
+                Some(StatusReason::InstanceRestarted),
+            )
+        };
+        let entry = ApprovalEntry::new(
+            ids.next_id(),
+            instance_id,
+            at,
+            ApprovalEvent::Status(StatusEvent {
+                request_id,
+                status,
+                reason,
+                failed_rules: Vec::new(),
+                approved_quantity: None,
+            }),
+        );
+        trail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append_approval(&entry)
+            .map_err(io::Error::other)?;
+        if expired {
+            outcome.expired.push(request_id.to_string());
+        } else {
+            outcome.cancelled.push(request_id.to_string());
+        }
+    }
+    Ok(outcome)
+}
+
 /// Re-size the entry in `input` to the reduced `quantity`: the stop, target and every other field
 /// stay as proposed, and the attached figures are recomputed so the re-check judges the order that
 /// would be placed (FR-014).
@@ -1294,5 +1365,158 @@ mod tests {
         assert!(rig.trail.lock().unwrap().is_failed());
         pass(Duration::from_millis(600)).await;
         assert!(handle.snapshot().await.unwrap().pending.is_some());
+    }
+
+    /// Store `request` as `created` in the rig's trail, the way a crashed run left it.
+    fn store_pending(rig: &Rig) -> RequestId {
+        let request = request(rig);
+        let request_id = request.request_id;
+        let entry = ApprovalEntry::new(
+            rig.ids.next_id(),
+            rig.instance,
+            T0,
+            ApprovalEvent::Created(Box::new(request)),
+        );
+        rig.trail.lock().unwrap().append_approval(&entry).unwrap();
+        request_id
+    }
+
+    fn settle(rig: &Rig, now: OffsetDateTime) -> RestartApprovalOutcome {
+        settle_pending_at_restart(
+            &rig.trail_path,
+            &rig.trail,
+            Mode::Paper,
+            rig.instance,
+            rig.ids.as_ref(),
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_request_past_its_expiry_is_expired_at_its_stored_expiry() {
+        let rig = Rig::new();
+        let request_id = store_pending(&rig);
+        let outcome = settle(&rig, datetime!(2026-12-27 11:45:00 UTC));
+        assert_eq!(outcome.expired, vec![request_id.to_string()]);
+        assert!(outcome.cancelled.is_empty());
+        let fold = fold_trail(&rig.trail_path, Mode::Paper).unwrap();
+        let settled = fold.outcome(request_id).unwrap();
+        assert_eq!(settled.status, Status::Expired);
+        assert_eq!(
+            settled.resolved_at,
+            Some(datetime!(2026-12-27 10:30:00 UTC))
+        );
+        assert!(fold.pending().is_none());
+    }
+
+    #[test]
+    fn a_request_inside_its_window_is_cancelled_as_instance_restarted() {
+        let rig = Rig::new();
+        let request_id = store_pending(&rig);
+        let now = datetime!(2026-12-27 10:20:00 UTC);
+        let outcome = settle(&rig, now);
+        assert!(outcome.expired.is_empty());
+        assert_eq!(outcome.cancelled, vec![request_id.to_string()]);
+        let fold = fold_trail(&rig.trail_path, Mode::Paper).unwrap();
+        let settled = fold.outcome(request_id).unwrap();
+        assert_eq!(settled.status, Status::Cancelled);
+        assert_eq!(settled.reason, Some(StatusReason::InstanceRestarted));
+        assert_eq!(settled.resolved_at, Some(now));
+    }
+
+    #[test]
+    fn a_request_expiring_exactly_now_is_expired() {
+        let rig = Rig::new();
+        store_pending(&rig);
+        let outcome = settle(&rig, datetime!(2026-12-27 10:30:00 UTC));
+        assert_eq!(outcome.expired.len(), 1);
+        assert!(outcome.cancelled.is_empty());
+    }
+
+    #[test]
+    fn settling_twice_records_nothing_the_second_time() {
+        let rig = Rig::new();
+        store_pending(&rig);
+        let now = datetime!(2026-12-27 10:20:00 UTC);
+        assert_eq!(settle(&rig, now).cancelled.len(), 1);
+        let lines = std::fs::read_to_string(&rig.trail_path)
+            .unwrap()
+            .lines()
+            .count();
+        // A rerun, even much later, finds the request settled and writes nothing.
+        let again = settle(&rig, datetime!(2026-12-28 10:20:00 UTC));
+        assert_eq!(again, RestartApprovalOutcome::default());
+        let after = std::fs::read_to_string(&rig.trail_path)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(lines, after);
+    }
+
+    #[test]
+    fn an_empty_trail_settles_nothing() {
+        let rig = Rig::new();
+        assert_eq!(
+            settle(&rig, T0),
+            RestartApprovalOutcome::default(),
+            "no request, nothing recorded"
+        );
+        assert!(
+            !rig.trail_path.exists()
+                || std::fs::read_to_string(&rig.trail_path).unwrap().is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failed_append_is_an_error_and_the_request_stays_pending_in_the_trail() {
+        let rig = Rig::new();
+        let request_id = store_pending(&rig);
+        rig.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = settle_pending_at_restart(
+            &rig.trail_path,
+            &rig.trail,
+            Mode::Paper,
+            rig.instance,
+            rig.ids.as_ref(),
+            datetime!(2026-12-27 10:20:00 UTC),
+        );
+        assert!(result.is_err());
+        let fold = fold_trail(&rig.trail_path, Mode::Paper).unwrap();
+        assert_eq!(fold.outcome(request_id).unwrap().status, Status::Pending);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_restarted_desk_refuses_an_approval_of_a_settled_request() {
+        for now in [
+            datetime!(2026-12-27 10:20:00 UTC),
+            datetime!(2026-12-27 11:00:00 UTC),
+        ] {
+            let rig = Rig::new();
+            let request_id = store_pending(&rig);
+            settle(&rig, now);
+            // The desk of the restarted Instance holds nothing, so the Operator cannot approve
+            // what it does not hold (FR-014), and nothing more is recorded.
+            let (handle, _task) = rig.start(Mode::Paper);
+            let lines = std::fs::read_to_string(&rig.trail_path)
+                .unwrap()
+                .lines()
+                .count();
+            let approve = OperatorAction {
+                decision: OperatorDecision::Approve,
+                session: "1f2e3d4c5b6a7988".to_owned(),
+                received_at: now,
+            };
+            assert_eq!(
+                handle.decide(request_id, approve).await,
+                Err(DeskError::UnknownRequest)
+            );
+            assert!(handle.snapshot().await.unwrap().pending.is_none());
+            let after = std::fs::read_to_string(&rig.trail_path)
+                .unwrap()
+                .lines()
+                .count();
+            assert_eq!(lines, after);
+        }
     }
 }

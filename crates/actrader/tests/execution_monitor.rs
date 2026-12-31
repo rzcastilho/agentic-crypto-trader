@@ -18,8 +18,8 @@ use actrader::execution::executor::ExecutableAction;
 use actrader::execution::fill_model::Observation;
 use actrader::execution::monitor::{MonitorContext, MonitorState, on_tick};
 use actrader::execution::{
-    ClientOrderId, Costs, CycleKey, FaultPlan, Fill, FillDraft, FillTrigger, Liquidity, NewOrder,
-    Order, OrderKind, OrderPurpose, Origin, PaperVenue, Position, RecordRef,
+    ClientOrderId, Costs, FaultPlan, Fill, FillDraft, FillTrigger, Liquidity, NewOrder, Order,
+    OrderKind, OrderPurpose, Origin, PaperVenue, Position, RecordRef,
 };
 use actrader::market::MarketTick;
 use actrader::policy::input::OrderMethod;
@@ -377,7 +377,7 @@ fn protected_position() -> (PaperVenue, Position) {
     let entry = Order::new(
         NewOrder {
             order_id: Uuid::from_u128(100),
-            client_id: ClientOrderId::derive("i", CycleKey::System, "p", OrderPurpose::Entry, 0),
+            client_id: ClientOrderId::derive("i", "p", OrderPurpose::Entry, 0),
             purpose: OrderPurpose::Entry,
             kind: OrderKind::Limit,
             entry_method: None,
@@ -437,7 +437,12 @@ fn protected_position() -> (PaperVenue, Position) {
         let order = Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(u128::from(seed) + 100),
-                client_id: ClientOrderId::derive("i", CycleKey::System, "p", purpose, seed),
+                client_id: ClientOrderId::derive(
+                    "i",
+                    &format!("p:{}", purpose.as_str()),
+                    purpose,
+                    seed,
+                ),
                 purpose,
                 kind,
                 entry_method: None,

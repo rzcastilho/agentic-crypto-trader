@@ -112,9 +112,16 @@ impl AlertEvaluator {
     /// alerts show as not yet stored, the sender still sends them, and they are appended with the
     /// next successful write. The failure itself is the Action-required `alert_store_unwritable`.
     pub fn evaluate(&self, now: OffsetDateTime) -> Result<Vec<AccountEntry>, StoreError> {
-        let observations = extract(&(self.provider)());
+        let snapshot = (self.provider)();
+        let observations = extract(&snapshot);
+        let siblings_scanned = snapshot.siblings_scanned;
         let scope = Scope::Instance(self.instance_id);
-        let owns = |key: &ConditionKey| key.scope == scope && OWNED.contains(&key.alert_type);
+        // Every evaluator judges a failed sibling from the same files, so any of them may clear
+        // the alert once the Instance runs again or is superseded (R12).
+        let owns = |key: &ConditionKey| {
+            (key.scope == scope && OWNED.contains(&key.alert_type))
+                || (siblings_scanned && key.alert_type == AlertType::InstanceStoppedUnexpectedly)
+        };
         let point_cursor = observations
             .iter()
             .filter(|o| o.is_point_event())

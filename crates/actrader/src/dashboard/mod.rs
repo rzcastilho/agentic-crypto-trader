@@ -41,6 +41,7 @@ pub mod html;
 pub mod instance_page;
 pub mod notifications;
 mod record_view;
+pub mod recovery_view;
 pub mod risk_panel;
 pub mod settings_page;
 pub mod source;
@@ -140,6 +141,14 @@ pub fn router_with_alerts(
         .route("/records/latest", any(records_latest))
         .route("/records/{record_id}", any(record_page))
         .route("/api/state", get(api_state))
+        .route(
+            "/instances/{id}/reconcile",
+            post(control::reconcile_instance),
+        )
+        .route(
+            "/instances/{id}/recovery/dismiss",
+            post(control::dismiss_recovery),
+        )
         .route("/api/threshold", post(api_threshold))
         .route("/api/approval/{request_id}/approve", post(api_approve))
         .route("/api/approval/{request_id}/reject", post(api_reject))
@@ -785,16 +794,31 @@ async fn api_state(
         return not_found().await;
     }
     match view_for(&app.source, trades_page(&query)) {
-        Some(state) => reply(
-            StatusCode::OK,
-            "application/json",
-            serde_json::to_string(&*state).expect("view state serialises"),
-        ),
+        Some(state) => {
+            // The restart and recovery blocks (feature 014) are read from the trail beside the
+            // view state, so they are always as current as the trail.
+            let mut body = serde_json::to_value(&*state).expect("view state serialises");
+            if let Some(object) = body.as_object_mut() {
+                object.extend(
+                    recovery_view::RecoveryView::read(records_dir_of(&app.source)).json_blocks(),
+                );
+            }
+            reply(StatusCode::OK, "application/json", body.to_string())
+        }
         None => reply(
             StatusCode::SERVICE_UNAVAILABLE,
             "text/plain; charset=utf-8",
             "the Instance has not published its state yet; retry in a moment\n".to_owned(),
         ),
+    }
+}
+
+/// The Instance's record store, `state/records/<id>`.
+fn records_dir_of(source: &DashboardSource) -> &std::path::Path {
+    match source {
+        DashboardSource::Live { records_dir, .. } | DashboardSource::Stored { records_dir, .. } => {
+            records_dir
+        }
     }
 }
 
@@ -1149,21 +1173,29 @@ async fn root(
                             };
                             let legacy =
                                 legacy_sections(&record, market.as_ref(), Some(&audit), false);
+                            let recovery =
+                                recovery_view::RecoveryView::read(records_dir_of(&app.source));
+                            let report = app
+                                .alerts
+                                .as_ref()
+                                .and_then(|a| a.health_report())
+                                .map(|report| health_panel::with_recovery(report, &recovery));
                             instance_page::render(
                                 &state,
                                 &app.session,
                                 &legacy,
                                 &format!(
-                                    "{}{}",
+                                    "{}{}{}{}",
                                     alerts_page::summary_line(
                                         app.alerts.as_ref().and_then(|a| a.counts()),
                                     ),
-                                    health_panel::section(
-                                        app.alerts
-                                            .as_ref()
-                                            .and_then(|a| a.health_report())
-                                            .as_ref(),
+                                    instance_page::recovery_panel(
+                                        &recovery,
+                                        app.source.is_live(),
+                                        &record.id.to_string(),
                                     ),
+                                    instance_page::offline_history(&recovery),
+                                    health_panel::section(report.as_ref()),
                                 ),
                             )
                         }
@@ -1470,6 +1502,10 @@ mod tests {
             started_at: "2026-12-20T12:00:00Z".to_owned(),
             stopped_at: None,
             settings_snapshot: None,
+            superseded_by: None,
+            orderly_stop: None,
+            last_liveness_at: None,
+            recovery: None,
         }
     }
 

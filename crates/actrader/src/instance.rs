@@ -47,7 +47,8 @@ use crate::market::driver::{DriverConfig, MarketDriver, SharedMarket, Stage, Sta
 use crate::market::matching::close_matches;
 use crate::market::snapshot::MarketView;
 use crate::paths::Paths;
-use crate::store::{OwnedInstance, Record};
+use crate::recovery::liveness::{LivenessKind, LivenessLog};
+use crate::store::{LivenessSink, OwnedInstance, Record};
 
 /// Everything the run loop needs from the outside world.
 pub struct Deps {
@@ -114,6 +115,9 @@ fn production_news() -> Arc<dyn crate::news::NewsSource> {
 /// Loading the trading rules and the warm-up history may take this long, rate-limit pauses
 /// included, before the start is abandoned (FR-014).
 pub const MARKET_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often the running Instance writes a liveness line (research R3). Fixed.
+pub const LIVENESS_TICK: Duration = Duration::from_secs(15);
 
 /// How often the run loop looks for the stop file (research R14).
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -193,12 +197,18 @@ pub struct Started {
     control_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     /// What the dashboard says about the trail.
     audit: SharedAudit,
+    /// What recovery did, when this start resumed an Instance (feature 014).
+    recovery: Option<crate::recovery::RecoveryOutcome>,
+    /// What a fresh start left behind of the Instance it superseded (feature 014).
+    left_behind: Option<crate::recovery::fresh::LeftBehind>,
     /// Compacts old bid/ask observations at start and every 24 hours; aborted on stop.
     retention: JoinHandle<()>,
     /// Writes the AI availability sidecar on each change; ended with the Instance.
     availability: Option<AvailabilityWriter>,
     /// The Instance's operational log (`oplog.jsonl`).
     oplog: Oplog,
+    /// Appends a liveness line every [`LIVENESS_TICK`]; ended with the Instance.
+    liveness: Option<LivenessTicker>,
     /// SIGINT and SIGTERM, registered before the Instance reports Running so no signal is missed.
     signals: Option<(Signal, Signal)>,
     /// The alert evaluator (feature 013): reads views of the Instance, writes only the account
@@ -210,6 +220,16 @@ pub struct Started {
 }
 
 impl Started {
+    /// What recovery did when this start resumed an Instance; `None` for a new one.
+    pub fn recovery(&self) -> Option<&crate::recovery::RecoveryOutcome> {
+        self.recovery.as_ref()
+    }
+
+    /// What a fresh start left behind of the Instance it replaced; `None` otherwise.
+    pub fn left_behind(&self) -> Option<&crate::recovery::fresh::LeftBehind> {
+        self.left_behind.as_ref()
+    }
+
     pub fn address(&self) -> SocketAddr {
         self.address
     }
@@ -345,6 +365,8 @@ impl Started {
     /// Stopping → release the port → Stopped → remove the stop marker; returns the final record.
     /// The lock is released only after the terminal state is on disk (the record is dropped last).
     pub async fn stop(self, cause: StopCause) -> Result<Record, AppError> {
+        // Ticks end with the run; the state changes below still write their own lines.
+        drop(self.liveness);
         transition(
             &self.owned,
             &self.oplog,
@@ -433,6 +455,196 @@ impl Default for AuditFaults {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The Instance's liveness log, written by the state changes and by the ticker.
+struct InstanceLiveness {
+    log: std::sync::Mutex<LivenessLog>,
+    clock: Arc<dyn Clock>,
+}
+
+impl InstanceLiveness {
+    fn append(&self, kind: LivenessKind, state: InstanceState) -> Option<String> {
+        let mono_ms = u64::try_from(self.clock.monotonic().as_millis()).unwrap_or(u64::MAX);
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        match log.append(kind, state, self.clock.now(), mono_ms) {
+            Ok(line) => Some(line.at),
+            Err(error) => {
+                tracing::warn!(%error, "a liveness line could not be written");
+                None
+            }
+        }
+    }
+}
+
+impl LivenessSink for InstanceLiveness {
+    fn state_changed(&self, state: InstanceState) -> Option<String> {
+        self.append(LivenessKind::StateChange, state)
+    }
+}
+
+/// What the liveness ticker watches and tells (feature 014, FR-017): the gate it closes, the
+/// channel recovery requests go to, and the market view whose freshness says whether the exchange
+/// can be reached.
+#[derive(Clone)]
+struct GapWatch {
+    gate: Arc<crate::recovery::RecoveryGate>,
+    gaps: tokio::sync::mpsc::UnboundedSender<crate::recovery::Gap>,
+    market: SharedMarket,
+}
+
+/// Write the open offline period for the dashboard and `status` (best effort: they only show it).
+fn write_open_offline(
+    path: &std::path::Path,
+    since: time::OffsetDateTime,
+    reason: audit::record::OfflineReason,
+) {
+    let text = serde_json::json!({
+        "since": crate::clock::format_rfc3339(since),
+        "reason": reason,
+    });
+    if let Err(error) = crate::paths::write_private_file_atomic(path, text.to_string().as_bytes()) {
+        tracing::warn!(%error, "the open offline period could not be written");
+    }
+}
+
+/// The ticker's task; it ends when dropped.
+struct LivenessTicker(JoinHandle<()>);
+
+impl Drop for LivenessTicker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Open the Instance's liveness log, write the line for its first state and start the ticker
+/// (feature 014, FR-017): one line every [`LIVENESS_TICK`] on `tokio::time::interval`, and one at
+/// every state change (the record store calls the sink). A tick the task was too late for is
+/// skipped, never made up. An Instance whose liveness log cannot be opened runs without one and
+/// says so: its offline time is then read from the record's mirror.
+fn spawn_liveness(
+    owned: &Arc<OwnedInstance>,
+    deps: &Deps,
+    oplog: &Oplog,
+    siblings: crate::recovery::siblings::StoppedSiblings,
+    watch: GapWatch,
+) -> Option<LivenessTicker> {
+    use tracing::instrument::WithSubscriber as _;
+    let owned_id = owned.snapshot().id;
+    let dir = deps.paths.liveness_dir(&owned.snapshot().id);
+    let log = match LivenessLog::open(&dir, uuid::Uuid::now_v7()) {
+        Ok(log) => log,
+        Err(error) => {
+            tracing::warn!(path = %dir.display(), %error, "the liveness log cannot be opened");
+            return None;
+        }
+    };
+    let liveness = Arc::new(InstanceLiveness {
+        log: std::sync::Mutex::new(log),
+        clock: Arc::clone(&deps.clock),
+    });
+    if let Err(error) = owned.attach_liveness(Arc::clone(&liveness) as Arc<dyn LivenessSink>) {
+        eprint!("{}", error.render());
+    }
+    // A weak handle: the ticker must not keep the lifecycle lock alive past the Instance.
+    let owned = Arc::downgrade(owned);
+    // Armed here rather than in the task, so the first tick is a period after the start whenever
+    // the task is first polled.
+    let mut every =
+        tokio::time::interval_at(tokio::time::Instant::now() + LIVENESS_TICK, LIVENESS_TICK);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let clock = Arc::clone(&deps.clock);
+    let offline_file = deps.paths.offline_open_file(&owned_id);
+    let paths = deps.paths.clone();
+    let others = crate::store::Store::new(deps.paths.clone(), Arc::clone(&deps.clock));
+    let mono_now =
+        |clock: &Arc<dyn Clock>| u64::try_from(clock.monotonic().as_millis()).unwrap_or(u64::MAX);
+    let mut monitor =
+        crate::recovery::liveness::LivenessMonitor::new(clock.now(), mono_now(&clock));
+    let mut lost_since: Option<time::OffsetDateTime> = None;
+    let task = async move {
+        use crate::audit::record::{DetectedBy, OfflineReason};
+        use crate::recovery::liveness::Observation;
+        loop {
+            every.tick().await;
+            let Some(owned) = owned.upgrade() else { break };
+            liveness.append(LivenessKind::Tick, owned.snapshot().state);
+            let now = clock.now();
+            // Look at the other Instances without touching them (FR-020, R12); read-only, so a
+            // sibling's cycles never wait for it.
+            let stopped = crate::recovery::siblings::scan(&paths, &others, owned_id, now);
+            *siblings.lock().unwrap_or_else(|e| e.into_inner()) = Some(stopped);
+            let observed = monitor.tick(now, mono_now(&clock));
+            match observed {
+                Observation::Gap { since, until } => {
+                    // A sleep: the gate closes at once, so no close that arrives on waking runs
+                    // a late cycle (FR-017); recovery runs between cycles.
+                    watch
+                        .gate
+                        .open_offline(since, OfflineReason::AsleepOrSuspended);
+                    write_open_offline(&offline_file, since, OfflineReason::AsleepOrSuspended);
+                    lost_since = None;
+                    let _ = watch.gaps.send(crate::recovery::Gap {
+                        since,
+                        until,
+                        detected_by: DetectedBy::LivenessGap,
+                        part: 1,
+                        woke_at: Some(until),
+                    });
+                    continue;
+                }
+                Observation::ClockBackwards { last, now } => {
+                    // Unsure, not an offline period: the handler holds the state.
+                    let _ = watch.gaps.send(crate::recovery::Gap {
+                        since: last,
+                        until: now,
+                        detected_by: DetectedBy::LivenessGap,
+                        part: 1,
+                        woke_at: None,
+                    });
+                    continue;
+                }
+                Observation::Steady => {}
+            }
+            // A reconciliation the start left pending is tried again on every tick (FR-010).
+            if let Some(pending) = watch.gate.pending() {
+                let _ = watch.gaps.send(crate::recovery::Gap {
+                    until: now,
+                    part: 2,
+                    ..pending
+                });
+                continue;
+            }
+            // Quotes silent past the tolerance with no gap: the exchange cannot be reached.
+            let lost = watch
+                .market
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|view| crate::market::health::connectivity_lost_in(&view.stale));
+            match (lost, lost_since) {
+                (true, None) if !watch.gate.is_closed() => {
+                    lost_since = Some(now);
+                    watch.gate.open_offline(now, OfflineReason::NoConnectivity);
+                    write_open_offline(&offline_file, now, OfflineReason::NoConnectivity);
+                }
+                (false, Some(since)) => {
+                    lost_since = None;
+                    let _ = watch.gaps.send(crate::recovery::Gap {
+                        since,
+                        until: now,
+                        detected_by: DetectedBy::Freshness,
+                        part: 1,
+                        woke_at: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+    };
+    Some(LivenessTicker(tokio::spawn(
+        task.with_subscriber(oplog.dispatch()),
+    )))
 }
 
 /// Move to `to` on disk and say so in the operational log (error level for Halted and Failed).
@@ -545,6 +757,414 @@ fn reason_what(reason: &str) -> String {
         .to_owned()
 }
 
+/// What a resumed Instance was doing when it stopped, read before anything of this run is
+/// written (feature 014, data-model.md §1): the last time it is known to have been alive, and
+/// whether it ended with a normal stop.
+struct PriorRun {
+    since: time::OffsetDateTime,
+    stopped_normally: bool,
+    /// The Instance was Halted when it stopped (the last of Running/Halted it reached): a halt
+    /// that has no entry in the risk state, such as an audit-write halt, still holds (FR-013).
+    halted_with: Option<String>,
+}
+
+impl PriorRun {
+    fn read(owned: &OwnedInstance, deps: &Deps) -> Self {
+        let record = owned.snapshot();
+        let stopped_normally = record
+            .transitions
+            .last()
+            .and_then(|last| last.from)
+            .is_some_and(|from| from == InstanceState::Stopped);
+        let trail = deps.paths.trail_file(&record.id);
+        let since = crate::recovery::liveness::last_liveness(
+            &deps.paths.liveness_dir(&record.id),
+            record.last_liveness_at.as_deref(),
+            || crate::recovery::reconcile::scan_trail(&trail).last_entry_time,
+        )
+        .ok()
+        .flatten()
+        .map(|last| last.at)
+        .unwrap_or_else(|| deps.clock.now());
+        let halted_with = record
+            .transitions
+            .iter()
+            .rev()
+            .find(|t| matches!(t.to, InstanceState::Running | InstanceState::Halted))
+            .filter(|t| t.to == InstanceState::Halted)
+            .map(|t| t.reason.clone());
+        Self {
+            since,
+            stopped_normally,
+            halted_with,
+        }
+    }
+}
+
+/// The world recovery acts on during a start: the cycle runner (which writes Decision Records),
+/// the trail, and the executor (which replays the offline candles).
+struct StartRecovery<'a> {
+    runner: &'a mut CycleRunner,
+    trail: crate::execution::task::SharedTrail,
+    execution: ExecutionHandle,
+    market: SharedMarket,
+    instance_id: crate::ids::InstanceId,
+    mode: crate::domain::mode::Mode,
+    ids: Arc<dyn IdGenerator>,
+    clock: Arc<dyn Clock>,
+    stored: std::collections::HashSet<String>,
+    base_asset: String,
+    after: String,
+    /// The marker of a scheduled cycle that was running (FR-014).
+    in_flight: std::path::PathBuf,
+}
+
+/// A stored chain that fails verification at start, or a record of a kind this version does not
+/// know (FR-022). An interrupted final write is the quarantine's business, a missing checkpoint
+/// is a legacy Instance's; neither is unsure.
+fn verify_trail_failure(
+    id: &crate::ids::InstanceId,
+    trail: &std::path::Path,
+    paths: &crate::paths::Paths,
+) -> Option<crate::recovery::unsure::Unsure> {
+    verify_chain(id, trail, &paths.checkpoint_file(id))
+}
+
+/// [`verify_trail_failure`] with the checkpoint named.
+fn verify_chain(
+    id: &crate::ids::InstanceId,
+    trail: &std::path::Path,
+    checkpoint: &std::path::Path,
+) -> Option<crate::recovery::unsure::Unsure> {
+    use crate::audit::verify::FailureKind;
+    use crate::policy::risk_state::UnreconciledCause;
+    if !trail.exists() {
+        return None;
+    }
+    let report = crate::audit::verify::verify(id, trail, checkpoint, None);
+    let failure = report.failure?;
+    let cause = match failure.kind {
+        FailureKind::InterruptedFinalWrite
+        | FailureKind::CheckpointMissing
+        | FailureKind::TrailNotFound => return None,
+        FailureKind::UnsupportedFormatVersion => UnreconciledCause::UnknownRecordKind,
+        FailureKind::UnreadableEntry => UnreconciledCause::StateUnreadable,
+        _ => UnreconciledCause::IntegrityFailed,
+    };
+    let location = failure.position.map_or_else(
+        || "the audit trail".to_owned(),
+        |n| format!("audit trail entry {n}"),
+    );
+    Some(crate::recovery::unsure::Unsure::new(
+        cause,
+        "verifying the audit trail's chain",
+        location,
+        failure.message,
+    ))
+}
+
+fn describe_position(
+    base: &str,
+    position: &Option<crate::execution::position::PositionView>,
+) -> String {
+    match position {
+        Some(p) => format!("{} {base} open (stop {})", p.quantity, p.stop_price),
+        None => "flat".to_owned(),
+    }
+}
+
+impl crate::recovery::RecoveryEnv for StartRecovery<'_> {
+    fn stored(&self, record_id: &crate::ids::InstanceId) -> bool {
+        self.stored.contains(&record_id.to_string())
+    }
+
+    fn write_skipped(
+        &mut self,
+        close_time: time::OffsetDateTime,
+        record_id: crate::ids::InstanceId,
+        reason: audit::record::SkipReason,
+    ) -> Result<(), TrailError> {
+        let view = self
+            .market
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                TrailError::Rejected(audit::record::RecordError::new(
+                    "snapshot",
+                    "the market is not loaded",
+                ))
+            })?;
+        self.runner
+            .write_offline_cycle(&view, close_time, record_id, reason)
+    }
+
+    fn write_abandoned(
+        &mut self,
+        close_time: time::OffsetDateTime,
+        record_id: crate::ids::InstanceId,
+    ) -> Result<(), TrailError> {
+        let view = self
+            .market
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                TrailError::Rejected(audit::record::RecordError::new(
+                    "snapshot",
+                    "the market is not loaded",
+                ))
+            })?;
+        self.runner
+            .write_abandoned_cycle(&view, close_time, record_id)
+    }
+
+    fn clear_in_flight(&mut self) {
+        let _ = std::fs::remove_file(&self.in_flight);
+    }
+
+    fn append(
+        &mut self,
+        record_id: crate::ids::InstanceId,
+        event: audit::record::RecoveryEvent,
+    ) -> Result<(), TrailError> {
+        let entry =
+            audit::record::RecoveryEntry::new(record_id, self.instance_id, self.clock.now(), event);
+        self.trail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append_recovery(&entry)
+            .map(|_| ())
+    }
+
+    async fn resolve_intents(&mut self) -> crate::execution::task::IntentResolution {
+        self.execution.resolve_open_intents().await
+    }
+
+    async fn replay(
+        &mut self,
+        candles: Vec<crate::exchange::types::Candle>,
+    ) -> crate::execution::task::ReplayOutcome {
+        let outcome = self.execution.replay_offline_outcome(candles).await;
+        self.after = describe_position(&self.base_asset, &self.execution.snapshot().await.position);
+        outcome
+    }
+
+    fn settle_approvals(&mut self, now: time::OffsetDateTime) -> audit::record::SummaryApprovals {
+        let path = self
+            .trail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .path()
+            .to_path_buf();
+        let settled = crate::approval::desk::settle_pending_at_restart(
+            &path,
+            &self.trail,
+            self.mode,
+            self.instance_id,
+            self.ids.as_ref(),
+            now,
+        )
+        .unwrap_or_default();
+        audit::record::SummaryApprovals {
+            expired: settled.expired,
+            cancelled: settled.cancelled,
+        }
+    }
+
+    fn position_after(&self) -> String {
+        self.after.clone()
+    }
+
+    async fn differences(&mut self) -> Vec<audit::record::ReconciliationDifference> {
+        let path = self
+            .trail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .path()
+            .to_path_buf();
+        // The trail fold is the records' side; without a readable fold there is nothing to
+        // compare against.
+        let Ok(Some(records)) = audit::paper_account_file::rebuild_from_trail(&path) else {
+            return Vec::new();
+        };
+        let held = self
+            .execution
+            .snapshot()
+            .await
+            .position
+            .map(|position| (position.quantity, position.stop_price));
+        let increment = self
+            .market
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or_else(Default::default, |view| view.rules.quantity_increment);
+        crate::recovery::reconcile::position_differences(
+            crate::recovery::reconcile::recorded_position(records.position.as_ref()),
+            held,
+            increment,
+        )
+    }
+}
+
+/// How long a reconciliation waits for the exchange before it goes on with the Instance Running
+/// and entries held (FR-010).
+const RECONCILE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What a recovery pass in a living process needs (FR-017): the world the start path gave
+/// `StartRecovery`, kept for the Instance's lifetime.
+struct GapCtx<E: ExchangeAdapter> {
+    exchange: Arc<E>,
+    pair: Pair,
+    interval: crate::domain::interval::Interval,
+    execution: ExecutionHandle,
+    market: SharedMarket,
+    id: crate::ids::InstanceId,
+    mode: crate::domain::mode::Mode,
+    ids: Arc<dyn IdGenerator>,
+    clock: Arc<dyn Clock>,
+    paths: crate::paths::Paths,
+    gate: Arc<crate::recovery::RecoveryGate>,
+    base_asset: String,
+    /// Weak: the hook lives in the cycle task and must not keep the lifecycle lock alive.
+    owned: std::sync::Weak<OwnedInstance>,
+    oplog: Oplog,
+}
+
+/// Recovery in a living process after a liveness gap or restored connectivity (FR-017): the same
+/// steps as a start, between cycles, ending in a closed offline period and a summary. When the
+/// exchange cannot be reached the pass is pending and tried again every tick (FR-010).
+async fn run_gap<E: ExchangeAdapter>(
+    ctx: &GapCtx<E>,
+    runner: &mut CycleRunner,
+    gap: crate::recovery::Gap,
+) -> Result<(), TrailError> {
+    use crate::recovery::{Recovery, RunMode};
+    let now = ctx.clock.now();
+    if gap.until < gap.since {
+        // The wall clock is behind the last check: an offline period cannot be measured, so the
+        // state is unsure, not offline (FR-022).
+        if let Some(unsure) = crate::recovery::unsure::clock_backwards(gap.since, gap.until) {
+            runner.hold_unreconciled(unsure.cause, now)?;
+            if let Some(owned) = ctx.owned.upgrade()
+                && owned.snapshot().state == InstanceState::Running
+            {
+                let _ = transition(
+                    &owned,
+                    &ctx.oplog,
+                    InstanceState::Halted,
+                    &unsure.message(&ctx.id.to_string()),
+                );
+            }
+        }
+        return Ok(());
+    }
+    let trail_path = ctx.paths.trail_file(&ctx.id);
+    let stored = crate::recovery::reconcile::scan_trail(&trail_path);
+    let fetched = tokio::time::timeout(
+        RECONCILE_DEADLINE,
+        crate::recovery::reconcile::offline_candles(
+            ctx.exchange.as_ref(),
+            &ctx.pair,
+            ctx.interval,
+            gap.since,
+            now,
+        ),
+    )
+    .await
+    .ok()
+    .flatten();
+    if fetched.is_none() && gap.part == 2 {
+        return Ok(());
+    }
+    let killed = crate::control::fold::fold_trail(&trail_path)
+        .map(|fold| fold.kill.is_some())
+        .unwrap_or(false);
+    let halts = runner.risk_state().active_halts.clone();
+    let last_cycle_close = runner
+        .shared_trail()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .head()
+        .last_close;
+    let inputs = crate::recovery::RecoveryInputs {
+        settings_not_applied: Vec::new(),
+        instance_id: ctx.id,
+        run_id: ctx.ids.next_id(),
+        interval: ctx.interval,
+        since: gap.since,
+        now,
+        stopped_normally: false,
+        detected_by: gap.detected_by,
+        last_cycle_close,
+        interrupted_close: None,
+        candles: fetched.clone().unwrap_or_default(),
+        reset_while_down: false,
+        killed,
+        halted: !halts.is_empty(),
+        halt_reason: halts.first().map(|halt| format!("{:?}", halt.rule)),
+        position_before: describe_position(
+            &ctx.base_asset,
+            &ctx.execution.snapshot().await.position,
+        ),
+        attempt: stored.reconciliations + 1,
+        unsure: Vec::new(),
+    };
+    let mut env = StartRecovery {
+        trail: runner.shared_trail(),
+        execution: ctx.execution.clone(),
+        market: ctx.market.clone(),
+        instance_id: ctx.id,
+        mode: ctx.mode,
+        ids: Arc::clone(&ctx.ids),
+        clock: Arc::clone(&ctx.clock),
+        stored: stored.record_ids,
+        base_asset: ctx.base_asset.clone(),
+        after: inputs.position_before.clone(),
+        in_flight: ctx.paths.cycle_in_flight_file(&ctx.id),
+        runner,
+    };
+    let mode = RunMode {
+        part: gap.part,
+        pending: fetched.is_none(),
+        woke_at: gap.woke_at,
+    };
+    let outcome = Recovery::run_with(&inputs, &mut env, ctx.ids.as_ref(), mode).await?;
+    if fetched.is_none() {
+        // Entries stay held; the ticker asks again every 15 s.
+        ctx.gate.set_pending(gap);
+    }
+    let owned = ctx.owned.upgrade();
+    if let Some(owned) = &owned
+        && let Err(error) = owned.persist_recovery(crate::store::RecoveryPointer {
+            summary_record_id: outcome.summary.summary_id.to_string(),
+            dismissed: false,
+            unresolved: outcome.summary.action_needed.is_some(),
+        })
+    {
+        eprint!("{}", error.render());
+    }
+    if fetched.is_some() {
+        if let Some(unsure) = &outcome.unsure {
+            runner.hold_unreconciled(unsure.cause, ctx.clock.now())?;
+            if let Some(owned) = &owned
+                && owned.snapshot().state == InstanceState::Running
+            {
+                let _ = transition(
+                    owned,
+                    &ctx.oplog,
+                    InstanceState::Halted,
+                    &outcome.summary.state_reason,
+                );
+            }
+        }
+        let _ = std::fs::remove_file(ctx.paths.offline_open_file(&ctx.id));
+        ctx.gate.finish();
+    }
+    Ok(())
+}
+
 /// Contracts/cli.md steps 2–4: the exchange answers, offers the interval, and lists the pair as
 /// tradable. Nothing is created yet, so every rejection leaves no trace.
 async fn validate_market<E: ExchangeAdapter>(
@@ -598,35 +1218,202 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
     fault: Option<&str>,
     audit_faults: Option<AuditFaults>,
 ) -> Result<Started, AppError> {
+    start_with_options(
+        deps,
+        exchange,
+        config,
+        fault,
+        audit_faults,
+        StartOptions::default(),
+    )
+    .await
+}
+
+/// What asks a start about the Instance it matched (feature 014, US5).
+pub type Decide<'a> =
+    dyn FnMut(&Record) -> Result<crate::recovery::choice::Plan, AppError> + Send + 'a;
+
+/// How a start treats the Instance of its resume key (feature 014, US5).
+#[derive(Default)]
+pub struct StartOptions<'a> {
+    /// `--fresh`: a new Instance whether or not one matches.
+    pub fresh: bool,
+    /// Asked about the matched Instance (not running) before it is claimed: resume it, or start
+    /// fresh and supersede it. Nothing is written before it answers.
+    pub decide: Option<&'a mut Decide<'a>>,
+}
+
+/// [`start_with_audit_faults`] with the start's `--fresh` and difference handling.
+pub async fn start_with_options<E: ExchangeAdapter>(
+    deps: &Deps,
+    exchange: Arc<E>,
+    config: &ResolvedConfig,
+    fault: Option<&str>,
+    audit_faults: Option<AuditFaults>,
+    options: StartOptions<'_>,
+) -> Result<Started, AppError> {
     validate_market(exchange.as_ref(), &config.pair.value, config.interval.value).await?;
 
     let port = config.port.as_ref().map_or(0, |p| p.value.get());
     let (listener, address) = bind(port)?;
     let url = format!("http://{address}/");
-    // The record store exists, with an empty trail and its checkpoint, before the Starting record.
+    // The same (exchange, pair, interval, mode) resumes the most recent Instance that is not
+    // running; one that is running refuses the start (feature 014, research R1, FR-001, FR-002).
+    use crate::recovery::choice::Plan;
+    let fresh = options.fresh;
+    let mut plan: Option<Plan> = None;
+    let matched = {
+        let StartOptions { decide, .. } = options;
+        let mut asked = decide.map(|decide| {
+            let plan = &mut plan;
+            move |record: &Record| {
+                let decided = decide(record)?;
+                let verdict = match decided {
+                    Plan::Resume { .. } => crate::recovery::matcher::Verdict::Resume,
+                    Plan::Fresh { .. } => crate::recovery::matcher::Verdict::Fresh,
+                };
+                *plan = Some(decided);
+                Ok(verdict)
+            }
+        });
+        let mode = if fresh {
+            crate::recovery::matcher::StartMode::Fresh
+        } else if let Some(asked) = asked.as_mut() {
+            crate::recovery::matcher::StartMode::Decide(asked)
+        } else {
+            crate::recovery::matcher::StartMode::Resume
+        };
+        crate::recovery::matcher::find_with(&deps.paths, &deps.clock, config, mode)?
+    };
+    if let crate::recovery::matcher::Match::Running { id, address } = &matched {
+        let place = address
+            .as_deref()
+            .map_or_else(String::new, |a| format!(" at {a}"));
+        return Err(AppError::runtime(
+            format!("Instance {id} already runs this exchange, pair, interval and mode{place}"),
+            "nothing was started and nothing was changed",
+            "stop it first, or open its dashboard; `--fresh` starts a separate Instance \
+             (a new simulated account) alongside it",
+        ));
+    }
+    // What a settled difference decided: the settings to run under, the values left out, and the
+    // `start_choice` action to record.
+    let (effective, settings_not_applied, start_choice) = match plan.take() {
+        Some(Plan::Resume {
+            config,
+            not_applied,
+            choice,
+        }) => (Some(*config), not_applied, choice),
+        Some(Plan::Fresh { choice }) => (None, Vec::new(), choice),
+        None => (None, Vec::new(), None),
+    };
+    let config = effective.as_ref().unwrap_or(config);
     let mut writer = None;
-    let owned = OwnedInstance::create_with(
-        &deps.paths,
-        Arc::clone(&deps.clock),
-        deps.ids.as_ref(),
-        config,
-        Some(url),
-        |id| {
-            writer = Some(audit::create_record_store(
-                &deps.paths,
-                id,
+    let mut left_behind = None;
+    let (owned, resumed) = match matched {
+        crate::recovery::matcher::Match::Resume(owned) => {
+            let id = owned.snapshot().id;
+            owned.persist_dashboard_address(Some(url))?;
+            let trail = audit::trail::TrailWriter::open_with_ids(
+                &deps.paths.trail_file(&id),
+                &deps.paths.checkpoint_file(&id),
                 Arc::clone(&deps.clock),
-            )?);
-            Ok(())
-        },
-    )?;
-    let writer = writer.expect("the record store is created before the Starting record");
+                deps.ids.as_ref(),
+                Some(id),
+            )
+            .map_err(TrailError::into_app_error)?;
+            writer = Some(trail);
+            (owned, true)
+        }
+        matched @ (crate::recovery::matcher::Match::None(_)
+        | crate::recovery::matcher::Match::Fresh(..)) => {
+            let (key_lock, prior) = match matched {
+                crate::recovery::matcher::Match::None(key_lock) => (key_lock, None),
+                crate::recovery::matcher::Match::Fresh(key_lock, prior) => (key_lock, Some(prior)),
+                _ => unreachable!("matched above"),
+            };
+            let owned = OwnedInstance::create_with(
+                &deps.paths,
+                Arc::clone(&deps.clock),
+                deps.ids.as_ref(),
+                config,
+                Some(url),
+                |id| {
+                    writer = Some(audit::create_record_store(
+                        &deps.paths,
+                        id,
+                        Arc::clone(&deps.clock),
+                    )?);
+                    Ok(())
+                },
+            )?;
+            if fresh || prior.is_some() {
+                let new_id = owned.snapshot().id;
+                // The earlier Instance is replaced while the key lock is still held, so a start
+                // at the same moment cannot match it.
+                let superseded = match &prior {
+                    Some(prior) => crate::recovery::fresh::supersede(
+                        &deps.paths,
+                        &deps.clock,
+                        deps.ids.as_ref(),
+                        &prior.record,
+                        new_id,
+                        config.pair.value.base(),
+                    )
+                    .map(Some),
+                    None => Ok(None),
+                };
+                let recorded = superseded.and_then(|left| {
+                    let trail = writer.as_mut().expect("the record store was just opened");
+                    crate::recovery::fresh::record_action(
+                        trail,
+                        deps.ids.as_ref(),
+                        deps.clock.now(),
+                        new_id,
+                        crate::audit::operator_action::RecoveryAction::StartFresh {
+                            prior_instance: prior.as_ref().map(|p| p.record.id),
+                        },
+                    )
+                    .map(|()| left)
+                });
+                match recorded {
+                    Ok(left) => left_behind = left,
+                    Err(error) => {
+                        let _ = owned.persist_transition(
+                            InstanceState::Failed,
+                            "the earlier Instance could not be superseded",
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+            drop(key_lock);
+            drop(prior);
+            (owned, false)
+        }
+        crate::recovery::matcher::Match::Running { .. } => unreachable!("returned above"),
+    };
+    // The settled difference, on the trail of the Instance that runs (before anything acts on it).
+    if let Some(action) = start_choice {
+        let trail = writer.as_mut().expect("the record store is opened above");
+        crate::recovery::fresh::record_action(
+            trail,
+            deps.ids.as_ref(),
+            deps.clock.now(),
+            owned.snapshot().id,
+            action,
+        )?;
+    }
+    let writer = writer.expect("the record store is opened before the Starting record");
     let writer = match audit_faults.clone() {
         Some(faults) => writer
             .with_failing_sink(faults.trail, faults.kind)
             .with_checkpoint_fault(faults.checkpoint),
         None => writer,
     };
+    // What a resumed Instance was doing when it stopped, read before the liveness log gets its
+    // first line of this run.
+    let prior = resumed.then(|| PriorRun::read(&owned, deps));
     let owned = Arc::new(owned);
     let oplog = Oplog::open(
         &deps.paths.oplog_file(&owned.snapshot().id),
@@ -638,6 +1425,21 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
     );
 
     let sink = SharedMarket::default();
+    let recovery_gate = Arc::new(crate::recovery::RecoveryGate::default());
+    let (gap_tx, gap_rx) = tokio::sync::mpsc::unbounded_channel::<crate::recovery::Gap>();
+    // What the liveness task finds about sibling Instances, for the alert evaluator (FR-020).
+    let siblings = crate::recovery::siblings::new_handle();
+    let liveness = spawn_liveness(
+        &owned,
+        deps,
+        &oplog,
+        Arc::clone(&siblings),
+        GapWatch {
+            gate: Arc::clone(&recovery_gate),
+            gaps: gap_tx,
+            market: Arc::clone(&sink),
+        },
+    );
     let audit_head = SharedAudit::default();
     // What the Instance does, for the dashboard's feed: the dashboard reads it, the cycle runner
     // and the execution task tell it after the fact (feature 007, D7).
@@ -756,9 +1558,16 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 tokio::time::sleep(pause).await;
             }
             // A stop requested while Starting skips Running: the run loop stops it right away.
-            if !owned.stop_requested() {
+            if !owned.stop_requested() && !resumed {
                 transition(&owned, &oplog, InstanceState::Running, "startup complete")?;
             }
+            // A risk state file that cannot be read is replaced by a fresh state by the runner;
+            // what it held (halts) is unknown, so the state is unsure (FR-022).
+            let risk_unreadable = prior.as_ref().and_then(|_| {
+                crate::audit::risk_state_file::read(&deps.paths.records_dir(&owned.snapshot().id))
+                    .err()
+                    .map(|error| error.to_string())
+            });
             // Closes before this moment get no record (FR-005).
             let runner = CycleRunner::new(
                 owned.snapshot().id,
@@ -769,6 +1578,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 Arc::clone(&audit_head),
             )
             .with_oplog(&oplog)
+            .with_in_flight_marker(deps.paths.cycle_in_flight_file(&owned.snapshot().id))
             .with_settings(control_handle.clone())
             .with_lifecycle(Arc::new(PolicyLifecycle {
                 owned: Arc::clone(&owned),
@@ -848,6 +1658,283 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             let recheck = recheck.with_executor_risk(Arc::clone(execution.0.risk()));
             let runner = runner.with_approval_desk(desk_handle.clone(), recheck.clone());
             let execution = Some(execution);
+            // Recovery in the living process: a liveness gap or restored connectivity closes the
+            // gate, and this hook runs recovery between cycles (FR-017).
+            let gap_ctx = Arc::new(GapCtx {
+                exchange: Arc::clone(&exchange),
+                pair: config.pair.value.clone(),
+                interval,
+                execution: execution.as_ref().expect("just set").0.clone(),
+                market: Arc::clone(&market_view),
+                id: owned.snapshot().id,
+                mode: config.mode.value,
+                ids: Arc::clone(&deps.ids),
+                clock: Arc::clone(&deps.clock),
+                paths: deps.paths.clone(),
+                gate: Arc::clone(&recovery_gate),
+                base_asset: config.pair.value.base().to_owned(),
+                owned: Arc::downgrade(&owned),
+                oplog: oplog.clone(),
+            });
+            let runner = runner.with_recovery(
+                Arc::clone(&recovery_gate),
+                crate::audit::cycle::GapHook {
+                    gaps: gap_rx,
+                    handler: Box::new(move |runner, gap| {
+                        let ctx = Arc::clone(&gap_ctx);
+                        Box::pin(async move { run_gap(&ctx, runner, gap).await })
+                    }),
+                },
+            );
+            // A resumed Instance recovers before any cycle, proposal or Operator action
+            // (FR-010): replay the offline candles, settle approvals, record the skipped cycles
+            // and the summary. Deterministic; no model call (FR-024).
+            let mut runner = runner;
+            live_text_routes.set_recovery_trail(runner.shared_trail());
+            let recovered = match (&prior, &execution) {
+                (Some(prior), Some((handle, _))) => {
+                    let id = owned.snapshot().id;
+                    let trail_path = deps.paths.trail_file(&id);
+                    let stored = crate::recovery::reconcile::scan_trail(&trail_path);
+                    let now = deps.clock.now();
+                    // The exchange gets 20 s; past it, or unreachable, the Instance goes on Running
+                    // with entries held and the reconciliation pending (FR-010).
+                    let fetched = tokio::time::timeout(
+                        RECONCILE_DEADLINE,
+                        crate::recovery::reconcile::offline_candles(
+                            exchange.as_ref(),
+                            &config.pair.value,
+                            interval,
+                            prior.since,
+                            now,
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    let pending_start = fetched.is_none() && now > prior.since;
+                    let mut unsure_found: Vec<crate::recovery::unsure::Unsure> = Vec::new();
+                    if let Some(error) = &risk_unreadable {
+                        unsure_found.push(crate::recovery::unsure::Unsure::new(
+                            crate::policy::risk_state::UnreconciledCause::StateUnreadable,
+                            "reading the risk state",
+                            "risk_state.json",
+                            error.clone(),
+                        ));
+                    }
+                    if let Some(cause) = handle
+                        .risk()
+                        .lock()
+                        .ok()
+                        .and_then(|risk| risk.unreconciled_cause())
+                    {
+                        // The executor found its own record unusable when it opened it.
+                        unsure_found.push(crate::recovery::unsure::Unsure::new(
+                            cause,
+                            "opening the simulated venue's record",
+                            "the venue log",
+                            "it could not be read or its chain does not verify",
+                        ));
+                    }
+                    if let Some(failure) = verify_trail_failure(&id, &trail_path, &deps.paths) {
+                        unsure_found.push(failure);
+                    }
+                    let candles = fetched.unwrap_or_default();
+                    let last_cycle_close = runner
+                        .shared_trail()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .head()
+                        .last_close;
+                    let killed = crate::control::fold::fold_trail(&trail_path)
+                        .map(|fold| fold.kill.is_some())
+                        .unwrap_or(false);
+                    // The daily reset runs as if the Instance had been up across midnight: it
+                    // clears the daily halts and counters and nothing else (FR-013).
+                    // A halt the risk state does not hold (an audit-write halt) survives as it is.
+                    let audit_halt = runner
+                        .risk_state()
+                        .active_halts
+                        .is_empty()
+                        .then(|| prior.halted_with.clone())
+                        .flatten();
+                    let reset_failed = if prior.since.date() != now.date() {
+                        runner.assess_risk_for_recovery(now).err()
+                    } else {
+                        None
+                    };
+                    let halts = runner.risk_state().active_halts.clone();
+                    let inputs = crate::recovery::RecoveryInputs {
+                        settings_not_applied: settings_not_applied.clone(),
+                        instance_id: id,
+                        run_id: deps.ids.next_id(),
+                        interval,
+                        since: prior.since,
+                        now,
+                        stopped_normally: prior.stopped_normally,
+                        detected_by: audit::record::DetectedBy::Start,
+                        last_cycle_close,
+                        interrupted_close: std::fs::read_to_string(
+                            deps.paths.cycle_in_flight_file(&id),
+                        )
+                        .ok()
+                        .and_then(|text| {
+                            time::OffsetDateTime::parse(
+                                text.trim(),
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .ok()
+                        }),
+                        candles,
+                        reset_while_down: prior.since.date() != now.date(),
+                        killed,
+                        halted: !halts.is_empty() || audit_halt.is_some(),
+                        halt_reason: halts
+                            .first()
+                            .map(|halt| format!("{:?}", halt.rule))
+                            .or_else(|| audit_halt.clone()),
+                        position_before: describe_position(
+                            config.pair.value.base(),
+                            &handle.snapshot().await.position,
+                        ),
+                        attempt: stored.reconciliations + 1,
+                        unsure: unsure_found,
+                    };
+                    let mut env = StartRecovery {
+                        trail: runner.shared_trail(),
+                        runner: &mut runner,
+                        execution: handle.clone(),
+                        market: market_view.clone(),
+                        instance_id: id,
+                        mode: config.mode.value,
+                        ids: Arc::clone(&deps.ids),
+                        clock: Arc::clone(&deps.clock),
+                        stored: stored.record_ids,
+                        base_asset: config.pair.value.base().to_owned(),
+                        after: inputs.position_before.clone(),
+                        in_flight: deps.paths.cycle_in_flight_file(&id),
+                    };
+                    match reset_failed {
+                        Some(error) => Err(error),
+                        None => {
+                            let mode = crate::recovery::RunMode {
+                                part: 1,
+                                pending: pending_start,
+                                woke_at: None,
+                            };
+                            if pending_start {
+                                // Closed until one reconciliation has succeeded; the liveness
+                                // ticker asks again every 15 s.
+                                let gap = crate::recovery::Gap {
+                                    since: prior.since,
+                                    until: now,
+                                    detected_by: audit::record::DetectedBy::Start,
+                                    part: 2,
+                                    woke_at: None,
+                                };
+                                recovery_gate.open_offline(
+                                    prior.since,
+                                    audit::record::OfflineReason::NoConnectivity,
+                                );
+                                write_open_offline(
+                                    &deps.paths.offline_open_file(&id),
+                                    prior.since,
+                                    audit::record::OfflineReason::NoConnectivity,
+                                );
+                                recovery_gate.set_pending(gap);
+                            }
+                            crate::recovery::Recovery::run_with(
+                                &inputs,
+                                &mut env,
+                                deps.ids.as_ref(),
+                                mode,
+                            )
+                            .await
+                            .map(Some)
+                        }
+                    }
+                }
+                _ => Ok(None),
+            };
+            // The Instance is Running, Halted or Killed only once recovery has finished (FR-010).
+            let recovered = if resumed {
+                if !owned.stop_requested() {
+                    transition(&owned, &oplog, InstanceState::Running, "recovery complete")?;
+                }
+                match recovered {
+                    Ok(Some(outcome)) => {
+                        // What recovery could not explain holds entries until the Operator
+                        // reconciles; the stop kept or restored stays in force (FR-022).
+                        if let Some(unsure) = &outcome.unsure {
+                            if let Err(error) =
+                                runner.hold_unreconciled(unsure.cause, deps.clock.now())
+                            {
+                                halt(&owned, &oplog, &error);
+                            }
+                            if let Some(store) = &account_store
+                                && let Err(error) = crate::alerts::sources::raise_unreconciled_state(
+                                    store,
+                                    deps.ids.as_ref(),
+                                    owned.snapshot().id,
+                                    &config.pair.value.to_string(),
+                                    None,
+                                    unsure.cause,
+                                )
+                            {
+                                tracing::warn!(%error, "the unreconciled-state alert was not written");
+                            }
+                        }
+                        if outcome.reached == crate::recovery::Reached::Halted
+                            && owned.snapshot().state == InstanceState::Running
+                        {
+                            transition(
+                                &owned,
+                                &oplog,
+                                InstanceState::Halted,
+                                &outcome.summary.state_reason,
+                            )?;
+                        }
+                        if let Err(error) = owned.persist_recovery(crate::store::RecoveryPointer {
+                            summary_record_id: outcome.summary.summary_id.to_string(),
+                            dismissed: false,
+                            unresolved: outcome.summary.action_needed.is_some(),
+                        }) {
+                            eprint!("{}", error.render());
+                        }
+                        if let Some(store) = &account_store {
+                            let seq = runner
+                                .shared_trail()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .head()
+                                .count;
+                            let event = crate::alerts::sources::instance_recovered_event(
+                                &outcome.summary,
+                                Some(&outcome.offline),
+                                seq,
+                            );
+                            if let Err(error) = crate::alerts::sources::raise_instance_recovered(
+                                store,
+                                deps.ids.as_ref(),
+                                owned.snapshot().id,
+                                &config.pair.value.to_string(),
+                                None,
+                                event,
+                            ) {
+                                tracing::warn!(%error, "the recovery alert was not written");
+                            }
+                        }
+                        Some(outcome)
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        halt(&owned, &oplog, &error);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let desk_task = ApprovalDesk::spawn(
                 desk_inbox,
                 DeskConfig {
@@ -880,8 +1967,10 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 ai_spend_resumes: std::sync::OnceLock::new(),
                 trail_path: deps.paths.trail_file(&owned.snapshot().id),
                 cycle_gate,
+                recovery_gate: Arc::clone(&recovery_gate),
                 cycle_requests: std::sync::OnceLock::new(),
                 profiles_dir: deps.paths.profiles_dir(),
+                checkpoint: deps.paths.checkpoint_file(&owned.snapshot().id),
             };
             let control_env = Arc::new(control_env);
             let control_fold = execution.as_ref().map(|_| {
@@ -1022,6 +2111,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                         .as_ref()
                         .map(|(handle, _)| Arc::clone(handle.risk())),
                     Arc::clone(&health),
+                    siblings,
                 )
             });
             let sender = sender_store.map(|store| {
@@ -1039,9 +2129,12 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 control,
                 control_in_flight: Arc::default(),
                 audit: audit_head,
+                recovery: recovered,
+                left_behind,
                 retention,
                 availability,
                 oplog,
+                liveness,
                 signals,
                 alerts,
                 sender,
@@ -1083,10 +2176,14 @@ struct InstanceControlEnv {
     trail_path: std::path::PathBuf,
     /// Whether a decision cycle runs now (a requested cycle is refused while one does).
     cycle_gate: Arc<crate::audit::cycle::CycleGate>,
+    /// Closed while recovery runs or the Instance is offline: a requested cycle waits (FR-017).
+    recovery_gate: Arc<crate::recovery::RecoveryGate>,
     /// Where a requested cycle goes: the cycle runner's task. Set once it exists.
     cycle_requests: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<()>>,
     /// The account's `profiles` directory (feature 011, user story 6).
     profiles_dir: std::path::PathBuf,
+    /// The trail's checkpoint, for the chain check a reconcile repeats (feature 014).
+    checkpoint: std::path::PathBuf,
 }
 
 impl InstanceControlEnv {
@@ -1298,7 +2395,7 @@ impl ControlEnv for InstanceControlEnv {
             best_bid: view.as_ref().and_then(|v| v.book.as_ref().map(|b| b.bid)),
             current_stop: position.position.as_ref().map(|p| p.stop_price),
             price_increment: view.as_ref().map_or_default(|v| v.rules.price_increment),
-            cycle_running: self.cycle_gate.is_running(),
+            cycle_running: self.cycle_gate.is_running() || self.recovery_gate.is_closed(),
             // Halted with no policy halt: the trail could not be written.
             audit_halt_active: state == InstanceState::Halted && halts.is_empty(),
             daily_halt_active: daily.is_some(),
@@ -1311,6 +2408,9 @@ impl ControlEnv for InstanceControlEnv {
             drawdown_measured: drawdown.map_or_default(|h| percent(&h.measured)),
             drawdown_limit: drawdown.map_or_default(|h| percent(&h.limit)),
             ai_spend_halt: self.ai_spend_halt_facts(),
+            unreconciled_halt: halts
+                .iter()
+                .any(|h| matches!(h.rule, HaltRule::Unreconciled { .. })),
         }
     }
 
@@ -1404,6 +2504,63 @@ impl ControlEnv for InstanceControlEnv {
         if let Some(resumes) = self.ai_spend_resumes.get() {
             let _ = resumes.send(());
         }
+    }
+
+    fn position_differences(
+        &self,
+        held: Option<(rust_decimal::Decimal, rust_decimal::Decimal)>,
+    ) -> Vec<String> {
+        let Ok(Some(records)) = audit::paper_account_file::rebuild_from_trail(&self.trail_path)
+        else {
+            return Vec::new();
+        };
+        let increment = self
+            .view()
+            .map_or_else(Default::default, |view| view.rules.quantity_increment);
+        crate::recovery::reconcile::position_differences(
+            crate::recovery::reconcile::recorded_position(records.position.as_ref()),
+            held,
+            increment,
+        )
+        .into_iter()
+        .map(|d| format!("{}: records {}, venue {}", d.field, d.records, d.venue))
+        .collect()
+    }
+
+    fn reconcile_problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Some(dir) = self.trail_path.parent()
+            && let Err(error) = crate::audit::risk_state_file::read(dir)
+        {
+            problems.push(format!(
+                "reading the risk state failed on risk_state.json: {error}"
+            ));
+        }
+        let id = self.owned.snapshot().id;
+        if let Some(found) = verify_chain(&id, &self.trail_path, &self.checkpoint) {
+            problems.push(found.what_happened());
+        }
+        problems
+    }
+
+    fn clear_unreconciled(&self) -> bool {
+        let now = self.clock.now();
+        let (cleared, rest, state) = {
+            let mut risk = self.risk.lock().unwrap_or_else(|e| e.into_inner());
+            let cleared = risk.clear_unreconciled(now).is_some();
+            if cleared && let Some(dir) = self.trail_path.parent() {
+                let _ = crate::audit::risk_state_file::write(dir, &risk);
+            }
+            (cleared, risk.is_halted(), risk.clone())
+        };
+        drop(state);
+        if cleared && !rest && self.owned.snapshot().state == InstanceState::Halted {
+            self.transition(
+                InstanceState::Running,
+                "reconciled: the Operator's reconciliation found the state consistent",
+            );
+        }
+        cleared
     }
 
     fn resume_drawdown(&self, peak: crate::control::request::PeakFlag) {
@@ -1627,6 +2784,7 @@ fn spawn_alert_evaluator(
     instance_id: crate::ids::InstanceId,
     risk: Option<crate::execution::task::RiskStateHandle>,
     health: Arc<HealthCollector>,
+    siblings: crate::recovery::siblings::StoppedSiblings,
 ) -> (tokio::sync::watch::Sender<bool>, JoinHandle<()>) {
     let trail = deps.paths.trail_file(&instance_id);
     let mode = config.mode.value;
@@ -1661,6 +2819,10 @@ fn spawn_alert_evaluator(
         }
         drop(since);
         snapshot.set_health(&health.report());
+        match siblings.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(stopped) => snapshot.stopped_unexpectedly.clone_from(stopped),
+            None => snapshot.siblings_scanned = false,
+        }
         if let Ok(fold) = crate::approval::fold::fold_trail(&trail, mode) {
             snapshot = snapshot.with_approvals(&fold);
         }

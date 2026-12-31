@@ -154,7 +154,7 @@ fn each_layer_overrides_the_previous_and_shows_its_source() {
     );
     drop(s);
 
-    let s = home.start(&["BTC/USDT", "1h", "--profile", "frugal"]);
+    let s = home.start(&["BTC/USDT", "15m", "--profile", "frugal"]);
     let status = status_json(&home, &s.id);
     let model = setting(&status, "ai.model.standard");
     assert_eq!(model["value"], "profile-model");

@@ -146,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn format_3_round_trips_the_new_position_fields() {
+    fn format_4_round_trips_the_new_position_fields() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = state();
         s.position = Some(OpenPosition {
@@ -157,15 +157,15 @@ mod tests {
             target_price: Some(Decimal::from(110)),
             opened_at: Some(datetime!(2026-06-01 12:05:00 UTC)),
         });
-        assert_eq!(s.format, 3);
+        assert_eq!(s.format, 4);
         write(dir.path(), &s).unwrap();
         let text = std::fs::read_to_string(file(dir.path())).unwrap();
-        assert!(text.contains("\"format\":3"), "{text}");
+        assert!(text.contains("\"format\":4"), "{text}");
         assert_eq!(read(dir.path()).unwrap(), Some(s));
     }
 
     #[test]
-    fn format_3_round_trips_the_spend_fields() {
+    fn format_4_round_trips_the_spend_fields() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = state();
         s.ai_spend_30d_armed = false;
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn a_migrated_file_keeps_its_halts_and_is_written_as_format_3() {
+    fn a_migrated_file_keeps_its_halts_and_is_written_as_format_4() {
         use crate::policy::risk_state::{Halt, HaltRule, ResumeCondition};
         let dir = tempfile::tempdir().unwrap();
         let mut s = state();
@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(migrated.active_halts, s.active_halts);
         write(dir.path(), &migrated).unwrap();
         let text = std::fs::read_to_string(file(dir.path())).unwrap();
-        assert!(text.contains("\"format\":3"), "{text}");
+        assert!(text.contains("\"format\":4"), "{text}");
     }
 
     #[test]

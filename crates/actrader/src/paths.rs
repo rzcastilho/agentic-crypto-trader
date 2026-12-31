@@ -157,6 +157,59 @@ impl Paths {
     pub fn sender_lock_file(&self) -> PathBuf {
         self.account_dir().join("sender.lock")
     }
+
+    /// Durable record of every simulated venue mutation (feature 014), mode 0600.
+    pub fn venue_log_file(&self, id: &InstanceId) -> PathBuf {
+        self.records_dir(id).join("venue.jsonl")
+    }
+
+    /// Liveness log directory of an Instance, one segment per UTC day, mode 0700.
+    /// Written when a scheduled cycle starts and removed when its Decision Record is stored: a
+    /// file left behind is a cycle the process ended in the middle of (feature 014, FR-014).
+    pub fn cycle_in_flight_file(&self, id: &InstanceId) -> PathBuf {
+        self.records_dir(id).join("cycle_in_flight")
+    }
+
+    /// The open offline period of a running Instance, `{since, reason}`: written when it begins
+    /// and removed when the reconciliation that closes it finishes (feature 014, FR-017). The
+    /// dashboard and `status` read it to say "offline since".
+    pub fn offline_open_file(&self, id: &InstanceId) -> PathBuf {
+        self.records_dir(id).join("offline_open.json")
+    }
+
+    pub fn liveness_dir(&self, id: &InstanceId) -> PathBuf {
+        self.records_dir(id).join("liveness")
+    }
+
+    /// The liveness segment of one UTC day, `<YYYY-MM-DD>.jsonl`, mode 0600.
+    pub fn liveness_segment(&self, id: &InstanceId, date: time::Date) -> PathBuf {
+        self.liveness_dir(id).join(format!("{date}.jsonl"))
+    }
+
+    /// Create the liveness directory (mode 0700), tightening it if it already existed.
+    pub fn ensure_liveness_dir(&self, id: &InstanceId) -> io::Result<PathBuf> {
+        let dir = self.liveness_dir(id);
+        create_private_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Directory of the resume-key locks (feature 014), mode 0700.
+    pub fn keys_dir(&self) -> PathBuf {
+        self.instances_dir().join("keys")
+    }
+
+    /// The empty lock file of one resume key; `hash` is the first 16 hex digits of the key's
+    /// SHA-256. Create it with [`create_new_private_file`] inside [`Paths::ensure_keys_dir`].
+    pub fn key_lock_file(&self, hash: &str) -> PathBuf {
+        self.keys_dir().join(format!("{hash}.lock"))
+    }
+
+    /// Create the key lock directory (mode 0700), tightening it if it already existed.
+    pub fn ensure_keys_dir(&self) -> io::Result<PathBuf> {
+        let dir = self.keys_dir();
+        create_private_dir_all(&dir)?;
+        Ok(dir)
+    }
 }
 
 /// Create `path` and any missing parents with mode 0700; tighten `path` itself if it existed.
@@ -317,6 +370,56 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.ensure_control_dir(&id).unwrap();
         assert_eq!(mode_of(&dir), 0o700);
+    }
+
+    #[test]
+    fn recovery_paths_follow_the_documented_layout() {
+        let id: InstanceId = "0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a".parse().unwrap();
+        let p = Paths::from_home("/h".as_ref());
+        let store = "/h/state/records/0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a";
+        assert_eq!(
+            p.venue_log_file(&id),
+            std::path::Path::new(&format!("{store}/venue.jsonl"))
+        );
+        assert_eq!(
+            p.liveness_dir(&id),
+            std::path::Path::new(&format!("{store}/liveness"))
+        );
+        assert_eq!(
+            p.liveness_segment(&id, time::macros::date!(2026 - 12 - 03)),
+            std::path::Path::new(&format!("{store}/liveness/2026-12-03.jsonl"))
+        );
+        assert_eq!(
+            p.keys_dir(),
+            std::path::Path::new("/h/state/instances/keys")
+        );
+        assert_eq!(
+            p.key_lock_file("0123456789abcdef"),
+            std::path::Path::new("/h/state/instances/keys/0123456789abcdef.lock")
+        );
+    }
+
+    #[test]
+    fn recovery_directories_and_files_are_owner_only() {
+        let id: InstanceId = "0193f2a4-7c1e-7b52-9a3d-5e8f1c2b4d6a".parse().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Paths::from_home(tmp.path());
+
+        let liveness = p.ensure_liveness_dir(&id).unwrap();
+        assert_eq!(mode_of(&liveness), 0o700);
+        let segment = p.liveness_segment(&id, time::macros::date!(2026 - 12 - 30));
+        drop(create_new_private_file(&segment).unwrap());
+        assert_eq!(mode_of(&segment), 0o600);
+
+        std::fs::set_permissions(&liveness, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.ensure_liveness_dir(&id).unwrap();
+        assert_eq!(mode_of(&liveness), 0o700);
+
+        let keys = p.ensure_keys_dir().unwrap();
+        assert_eq!(mode_of(&keys), 0o700);
+        let lock = p.key_lock_file("0123456789abcdef");
+        drop(create_new_private_file(&lock).unwrap());
+        assert_eq!(mode_of(&lock), 0o600);
     }
 
     #[test]

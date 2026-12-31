@@ -14,15 +14,19 @@
 use std::time::Duration;
 
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::describe::{DescriptionFields, SpendPhase};
-use super::{AlertType, ConditionKey, Scope, thresholds};
+use super::episode::{Decision, decide};
+use super::fold::AccountState;
+use super::store::{AccountStore, EntryKind, NewEntry, StoreError};
+use super::{AlertId, AlertType, ConditionKey, Scope, thresholds};
 use crate::approval::fold::ApprovalFold;
+use crate::audit::record::{OfflinePeriod, RecoverySummary};
 use crate::audit::warnings::IgnoredControlAttempts;
 use crate::control::fold::ControlFold;
 use crate::health::{HealthItem, HealthReport, HealthStatus};
-use crate::ids::InstanceId;
+use crate::ids::{IdGenerator, InstanceId};
 use crate::policy::risk_state::{HaltRule, InstanceRiskState};
 
 /// One condition that holds now, or one point event found in a stored record.
@@ -116,6 +120,121 @@ pub struct BacktestEvent {
     pub trail_seq: u64,
 }
 
+/// A recovery summary the Instance finished (feature 014), from its trail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryEvent {
+    /// The summary record id; the alert's subject.
+    pub summary_id: String,
+    /// How long the Instance was offline, in whole seconds.
+    pub offline_seconds: u64,
+    pub trail_seq: u64,
+}
+
+/// The `instance_recovered` point event of a finished `summary` (feature 014, FR-019): the
+/// summary id is the alert's subject, the offline time comes from the offline period it refers to
+/// (zero when it has none), and `trail_seq` is the trail sequence of the `recovery/summary` entry.
+pub fn instance_recovered_event(
+    summary: &RecoverySummary,
+    offline: Option<&OfflinePeriod>,
+    trail_seq: u64,
+) -> RecoveryEvent {
+    RecoveryEvent {
+        summary_id: summary.summary_id.to_string(),
+        offline_seconds: offline.map_or(0, |period| period.duration_s),
+        trail_seq,
+    }
+}
+
+/// Raise the Info alert `instance_recovered` for `event` in the account store: a point event,
+/// born resolved, scoped to the Instance, raised once per summary id (a rerun finds it recorded
+/// and writes nothing). Returns whether an alert was appended.
+///
+/// Called by the recovery core once the summary is on the trail. Nothing waits for delivery: the
+/// sender picks the alert up from the log. When the log cannot be written the entry is held in
+/// memory and appended with the next successful write, as the evaluator does (FR-034), so this
+/// fails only when the log cannot be read. The Instance's source cursor is left alone: the cursor
+/// is shared with the trade events of the same trail and must not move past them.
+pub fn raise_instance_recovered(
+    store: &AccountStore,
+    ids: &dyn IdGenerator,
+    instance_id: InstanceId,
+    pair: &str,
+    instance_label: Option<Value>,
+    event: RecoveryEvent,
+) -> Result<bool, StoreError> {
+    let mut snapshot = SourceSnapshot::new(instance_id, pair, instance_label);
+    snapshot.recoveries = vec![event];
+    raise_from(store, ids, instance_id, &snapshot)
+}
+
+/// Raise the Action-required `unreconciled_state` alert for an unsure halt (feature 014, FR-022,
+/// T058). The subject is the cause, so the same halt seen again by the evaluator is the same
+/// condition. Nothing waits for delivery.
+pub fn raise_unreconciled_state(
+    store: &AccountStore,
+    ids: &dyn IdGenerator,
+    instance_id: InstanceId,
+    pair: &str,
+    instance_label: Option<Value>,
+    cause: crate::policy::risk_state::UnreconciledCause,
+) -> Result<bool, StoreError> {
+    let mut snapshot = SourceSnapshot::new(instance_id, pair, instance_label);
+    snapshot.unreconciled_run = Some(cause.as_str().to_owned());
+    raise_from(store, ids, instance_id, &snapshot)
+}
+
+fn raise_from(
+    store: &AccountStore,
+    ids: &dyn IdGenerator,
+    instance_id: InstanceId,
+    snapshot: &SourceSnapshot,
+) -> Result<bool, StoreError> {
+    let mut observations = extract(snapshot);
+    for observation in &mut observations {
+        observation.trail_seq = None;
+    }
+    let entries_for = |state: &AccountState| -> Vec<NewEntry> {
+        // This call owns no condition, so nothing is ever cleared by it.
+        decide(state, &observations, &|_| false)
+            .into_iter()
+            .filter_map(|decision| match decision {
+                Decision::Raise(o) => Some(raised_entry(ids, &o)),
+                _ => None,
+            })
+            .collect()
+    };
+    match store.transact(&instance_id, entries_for) {
+        Ok((_, written)) => Ok(!written.is_empty()),
+        Err(error @ StoreError::Io { .. }) => {
+            let entries = entries_for(&store.fallback_state());
+            let raised = !entries.is_empty();
+            store.hold(&instance_id, entries);
+            tracing::warn!(%error, "the account alert log cannot be written; the alert is kept in memory");
+            Ok(raised)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The `alert_raised` entry of one observation (the body the evaluator writes).
+fn raised_entry(ids: &dyn IdGenerator, o: &Observation) -> NewEntry {
+    let alert_type = o.key.alert_type;
+    NewEntry::new(
+        EntryKind::AlertRaised,
+        json!({
+            "alert_id": AlertId::generate(ids),
+            "alert_type": alert_type,
+            "severity": alert_type.severity(),
+            "scope": o.key.scope,
+            "subject": o.key.subject,
+            "description": o.description,
+            "instance_label": o.instance_label,
+            "link": o.link,
+            "source_record": o.source_record,
+        }),
+    )
+}
+
 /// Everything one evaluation tick needs from one Instance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceSnapshot {
@@ -150,6 +269,14 @@ pub struct SourceSnapshot {
     /// degraded (FR-031); `None` otherwise. The account-scoped health conditions (clock offset,
     /// request limit) are not here: only the sender raises them (FR-038).
     pub exchange_degraded: Option<u32>,
+    /// Recovery summaries found in the trail (feature 014); filled in by the recovery source.
+    pub recoveries: Vec<RecoveryEvent>,
+    /// Instances found stopped without a normal stop, by Instance id (feature 014); filled in by
+    /// the sibling check. Account scope: raised once however many Instances notice.
+    pub stopped_unexpectedly: Vec<crate::recovery::siblings::Stopped>,
+    /// The sibling check has run, so an absent failed Instance really is absent (and its alert
+    /// may be cleared); false until the liveness task's first scan.
+    pub siblings_scanned: bool,
 }
 
 impl SourceSnapshot {
@@ -178,6 +305,9 @@ impl SourceSnapshot {
             trade_events: Vec::new(),
             backtests_finished: Vec::new(),
             exchange_degraded: None,
+            recoveries: Vec::new(),
+            stopped_unexpectedly: Vec::new(),
+            siblings_scanned: true,
         }
     }
 
@@ -211,6 +341,10 @@ impl SourceSnapshot {
             .iter()
             .map(|h| halt_rule_name(h.rule).to_owned())
             .collect();
+        // An unsure halt is also the Action-required `unreconciled_state` condition (FR-022).
+        self.unreconciled_run = state
+            .unreconciled_cause()
+            .map(|cause| cause.as_str().to_owned());
         self
     }
 
@@ -236,6 +370,7 @@ pub fn halt_rule_name(rule: HaltRule) -> &'static str {
         HaltRule::InstanceDrawdown => "drawdown",
         HaltRule::AiSpendDailyCap => "spend-daily",
         HaltRule::AiSpend30Day => "spend-30-day",
+        HaltRule::Unreconciled { .. } => "unreconciled",
     }
 }
 
@@ -431,6 +566,18 @@ pub fn extract(snapshot: &SourceSnapshot) -> Vec<Observation> {
             Some((event.trade_id.clone(), Some(event.trail_seq))),
         );
     }
+    for event in &snapshot.recoveries {
+        push(
+            AlertType::InstanceRecovered,
+            event.summary_id.clone(),
+            DescriptionFields::InstanceRecovered {
+                pair: pair.clone(),
+                offline_seconds: event.offline_seconds,
+            },
+            format!("{instance_page}#recovery"),
+            Some((event.summary_id.clone(), Some(event.trail_seq))),
+        );
+    }
     for event in &snapshot.backtests_finished {
         push(
             AlertType::BacktestFinished,
@@ -439,6 +586,25 @@ pub fn extract(snapshot: &SourceSnapshot) -> Vec<Observation> {
             record("backtests", &event.backtest_id),
             Some((event.backtest_id.clone(), Some(event.trail_seq))),
         );
+    }
+    // Account scope: one episode per failed Instance, however many Instances report it.
+    for failed in &snapshot.stopped_unexpectedly {
+        out.push(Observation {
+            key: ConditionKey {
+                alert_type: AlertType::InstanceStoppedUnexpectedly,
+                scope: Scope::Account,
+                subject: failed.id.to_string(),
+            },
+            description: DescriptionFields::InstanceStoppedUnexpectedly {
+                pair: failed.pair.clone(),
+                instance: failed.id.to_string(),
+                offline_since: crate::clock::format_rfc3339(failed.offline_since),
+            },
+            instance_label: snapshot.instance_label.clone(),
+            link: format!("/instances/{}", failed.id),
+            source_record: None,
+            trail_seq: None,
+        });
     }
     out
 }

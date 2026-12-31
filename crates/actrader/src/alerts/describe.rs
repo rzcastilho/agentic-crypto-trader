@@ -75,6 +75,20 @@ pub enum DescriptionFields {
     DailySummary {
         date: String,
     },
+    /// The recovery summary's facts (feature 014); the summary record holds the rest.
+    InstanceRecovered {
+        pair: String,
+        /// Whole seconds the Instance was offline.
+        offline_seconds: u64,
+    },
+    /// A sibling Instance found stopped without a normal stop (feature 014, FR-020).
+    InstanceStoppedUnexpectedly {
+        pair: String,
+        /// The failed Instance's id.
+        instance: String,
+        /// The last time the Instance is known to have been alive, RFC 3339 UTC.
+        offline_since: String,
+    },
 }
 
 impl DescriptionFields {
@@ -104,6 +118,8 @@ impl DescriptionFields {
             Self::Exit { .. } => AlertType::Exit,
             Self::BacktestFinished => AlertType::BacktestFinished,
             Self::DailySummary { .. } => AlertType::DailySummary,
+            Self::InstanceRecovered { .. } => AlertType::InstanceRecovered,
+            Self::InstanceStoppedUnexpectedly { .. } => AlertType::InstanceStoppedUnexpectedly,
         }
     }
 }
@@ -209,6 +225,23 @@ pub fn describe(fields: &DescriptionFields) -> String {
         D::Exit { pair } => format!("Exited the {} position.", escape(pair)),
         D::BacktestFinished => "A backtest finished.".to_owned(),
         D::DailySummary { date } => format!("Daily summary for {}.", escape(date)),
+        D::InstanceRecovered {
+            pair,
+            offline_seconds,
+        } => format!(
+            "The {} Instance recovered after being offline for {offline_seconds} seconds.",
+            escape(pair)
+        ),
+        D::InstanceStoppedUnexpectedly {
+            pair,
+            instance,
+            offline_since,
+        } => format!(
+            "The {} Instance {} stopped without being asked to and is not running; it was last alive at {}.",
+            escape(pair),
+            escape(instance),
+            escape(offline_since)
+        ),
     }
 }
 
@@ -255,10 +288,14 @@ fn what_to_do(alert_type: AlertType) -> &'static str {
         AlertType::ContentGuardBlocked => {
             "Open the notification status; no action is needed unless it repeats."
         }
+        AlertType::InstanceStoppedUnexpectedly => {
+            "Open the Instance page, read why it stopped and start it again; it resumes where it left off."
+        }
         AlertType::Entry
         | AlertType::Exit
         | AlertType::BacktestFinished
-        | AlertType::DailySummary => "No action is needed.",
+        | AlertType::DailySummary
+        | AlertType::InstanceRecovered => "No action is needed.",
     }
 }
 

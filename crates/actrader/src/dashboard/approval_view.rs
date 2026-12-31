@@ -80,6 +80,9 @@ pub fn detail(outcome: &ApprovalOutcome, running: bool) -> String {
                 "cancelled: the Instance was stopped while it waited; nothing was placed."
                     .to_owned()
             }
+            Some(StatusReason::InstanceRestarted) => {
+                "cancelled: the Instance restarted while it waited; nothing was placed.".to_owned()
+            }
             Some(StatusReason::ReCheckFailed) | None => {
                 let failed = outcome
                     .re_checks

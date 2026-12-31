@@ -216,6 +216,7 @@ mod tests {
                 HaltRule::InstanceDrawdown => "instance_drawdown",
                 HaltRule::AiSpendDailyCap => "ai_spend_daily_cap",
                 HaltRule::AiSpend30Day => "ai_spend_30_day",
+                HaltRule::Unreconciled { .. } => "unreconciled",
             });
         }
         for term in wanted {

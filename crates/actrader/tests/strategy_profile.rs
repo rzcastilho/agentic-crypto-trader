@@ -609,6 +609,8 @@ fn an_unknown_profile_name_at_start_is_refused_naming_the_setting_the_source_and
         tier: Vec::new(),
         ai_daily_cap: None,
         profile: None,
+        fresh: false,
+        on_difference: None,
     };
     let error = args.resolve_command_line().unwrap_err();
     assert_eq!(error.exit_code(), 2);

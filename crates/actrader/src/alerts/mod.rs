@@ -99,11 +99,17 @@ pub enum AlertType {
     Exit,
     BacktestFinished,
     DailySummary,
+    /// An Instance came back after an offline period (feature 014): a point event from its
+    /// recovery summary.
+    InstanceRecovered,
+    /// An Instance stopped without a normal stop (feature 014), found by a sibling or at the
+    /// next start.
+    InstanceStoppedUnexpectedly,
 }
 
 impl AlertType {
     /// Every type, in table order.
-    pub const ALL: [AlertType; 21] = [
+    pub const ALL: [AlertType; 23] = [
         Self::ApprovalPending,
         Self::UnprotectedPosition,
         Self::UnreconciledState,
@@ -125,6 +131,8 @@ impl AlertType {
         Self::Exit,
         Self::BacktestFinished,
         Self::DailySummary,
+        Self::InstanceRecovered,
+        Self::InstanceStoppedUnexpectedly,
     ];
 
     /// The stored name (`alert_type` in the account log).
@@ -151,6 +159,8 @@ impl AlertType {
             Self::Exit => "exit",
             Self::BacktestFinished => "backtest_finished",
             Self::DailySummary => "daily_summary",
+            Self::InstanceRecovered => "instance_recovered",
+            Self::InstanceStoppedUnexpectedly => "instance_stopped_unexpectedly",
         }
     }
 
@@ -172,10 +182,13 @@ impl AlertType {
             | Self::Spend30DayWarning
             | Self::AgentLimitChangeAttempt
             | Self::ChannelFailure
-            | Self::ContentGuardBlocked => Severity::Warning,
-            Self::Entry | Self::Exit | Self::BacktestFinished | Self::DailySummary => {
-                Severity::Info
-            }
+            | Self::ContentGuardBlocked
+            | Self::InstanceStoppedUnexpectedly => Severity::Warning,
+            Self::Entry
+            | Self::Exit
+            | Self::BacktestFinished
+            | Self::DailySummary
+            | Self::InstanceRecovered => Severity::Info,
         }
     }
 
@@ -185,7 +198,8 @@ impl AlertType {
             | Self::ClockOffset
             | Self::ChannelFailure
             | Self::ContentGuardBlocked
-            | Self::DailySummary => ScopeKind::Account,
+            | Self::DailySummary
+            | Self::InstanceStoppedUnexpectedly => ScopeKind::Account,
             Self::LimitAbove80 => ScopeKind::InstanceOrAccount,
             _ => ScopeKind::Instance,
         }
@@ -214,6 +228,8 @@ impl AlertType {
             Self::Entry | Self::Exit => "trade id",
             Self::BacktestFinished => "backtest id",
             Self::DailySummary => "UTC date",
+            Self::InstanceRecovered => "recovery summary id",
+            Self::InstanceStoppedUnexpectedly => "failed Instance id",
         }
     }
 
@@ -235,12 +251,14 @@ impl AlertType {
             Self::SpendCap => "daily reset or spend below 80 %",
             Self::Spend30DayWarning => "the 30-day warning ends",
             Self::ChannelFailure => "a send succeeds",
+            Self::InstanceStoppedUnexpectedly => "that Instance is running again or superseded",
             Self::AgentLimitChangeAttempt
             | Self::ContentGuardBlocked
             | Self::Entry
             | Self::Exit
             | Self::BacktestFinished
-            | Self::DailySummary => "point event, resolves immediately",
+            | Self::DailySummary
+            | Self::InstanceRecovered => "point event, resolves immediately",
         }
     }
 
@@ -254,10 +272,11 @@ impl AlertType {
             | Self::AgentLimitChangeAttempt
             | Self::Entry
             | Self::Exit
-            | Self::BacktestFinished => "record",
+            | Self::BacktestFinished
+            | Self::InstanceRecovered => "record",
             Self::EntryHaltedInsufficientBalance | Self::Halt => "risk panel",
             Self::LimitAbove80 => "risk panel / health item",
-            Self::PairSuspendedWithPosition => "instance page",
+            Self::PairSuspendedWithPosition | Self::InstanceStoppedUnexpectedly => "instance page",
             Self::AlertStoreUnwritable | Self::DailySummary => "alert centre",
             Self::StaleData | Self::ExchangeDegraded | Self::ClockOffset => "health item",
             Self::SpendCap | Self::Spend30DayWarning => "/costs",
@@ -275,6 +294,7 @@ impl AlertType {
                 | Self::Exit
                 | Self::BacktestFinished
                 | Self::DailySummary
+                | Self::InstanceRecovered
         )
     }
 }

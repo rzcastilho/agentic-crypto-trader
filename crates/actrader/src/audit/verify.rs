@@ -15,7 +15,9 @@ use serde::Serialize;
 use super::checkpoint::{Checkpoint, CheckpointError};
 use super::envelope::{EntryKind, GENESIS_PREV};
 use super::formats::{self, DecodeError};
-use super::record::{ExecutionEvent, OrderOperation, OrderStatus};
+use super::record::{
+    ExecutionEvent, OrderOperation, OrderStatus, PartialRecordDiscarded, RecoveryEvent,
+};
 use crate::error::VerifyFailure;
 use crate::ids::InstanceId;
 
@@ -56,6 +58,9 @@ pub enum NoteKind {
     CheckpointBehind,
     PermissionTightened,
     PermissionWarning,
+    /// A torn final record was set aside and the trail continued (feature 014). Information, not
+    /// a finding: the chain over what remained is intact.
+    PartialRecordDiscarded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -302,6 +307,42 @@ struct Tally {
     first_at: Option<String>,
     last_at: Option<String>,
     notes: Vec<Note>,
+    /// The `recovery/partial_record_discarded` entries seen, to check against their files.
+    discarded: Vec<PartialRecordDiscarded>,
+}
+
+/// The note for one `partial_record_discarded` entry: information when the quarantine file is
+/// there with the recorded size, and a note saying so when it is not. Never a failure, because
+/// the chain over what remained is intact either way.
+fn quarantine_note(discarded: &PartialRecordDiscarded) -> Note {
+    let file = Path::new(&discarded.quarantine_file);
+    let message = match std::fs::metadata(file) {
+        Ok(meta) if meta.len() == discarded.byte_len => format!(
+            "a partly written final record of the {} was set aside ({} bytes) in {}; the earlier entries are intact",
+            discarded.store.as_str(),
+            discarded.byte_len,
+            discarded.quarantine_file
+        ),
+        Ok(meta) => format!(
+            "a partly written final record of the {} was set aside in {}, which now holds {} bytes where {} were recorded; the earlier entries are intact",
+            discarded.store.as_str(),
+            discarded.quarantine_file,
+            meta.len(),
+            discarded.byte_len
+        ),
+        Err(_) => format!(
+            "a partly written final record of the {} ({} bytes) was set aside in {}, which cannot be found now; the earlier entries are intact",
+            discarded.store.as_str(),
+            discarded.byte_len,
+            discarded.quarantine_file
+        ),
+    };
+    Note {
+        kind: NoteKind::PartialRecordDiscarded,
+        entries: None,
+        path: Some(discarded.quarantine_file.clone()),
+        message,
+    }
 }
 
 fn io_failure(path: &Path, e: &io::Error) -> Failure {
@@ -407,6 +448,7 @@ fn run(
                 | EntryKind::OperatorAction
                 | EntryKind::AiSpendEvent
                 | EntryKind::AiSpendSkip
+                | EntryKind::Recovery
         );
         if !versionless && envelope.v < newest_version {
             return Err(Box::new(Failure::at(
@@ -436,6 +478,12 @@ fn run(
             Some(facts.record_id.clone()),
             Some(facts.written_at.clone()),
         );
+        if envelope.kind == EntryKind::Recovery
+            && let Ok(entry) = formats::decode_recovery(&envelope)
+            && let RecoveryEvent::PartialRecordDiscarded(discarded) = entry.event
+        {
+            tally.discarded.push(discarded);
+        }
         if envelope.kind == EntryKind::Execution {
             let entry = formats::decode_execution(&envelope).map_err(|_| {
                 Box::new(Failure::at(
@@ -496,6 +544,8 @@ fn run(
         }
     }
 
+    let discarded = std::mem::take(&mut tally.discarded);
+    tally.notes.extend(discarded.iter().map(quarantine_note));
     match checkpoint {
         Ok(cp) if cp.count > tally.entries => {
             let mut f = Failure::at(FailureKind::TrailTruncated, tally.entries + 1, (None, None));

@@ -6,7 +6,7 @@
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,13 @@ use crate::market::snapshot::{self, MarketView};
 use crate::paths::{self, Paths};
 use crate::policy::risk_state::PeakChoice;
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// The record schema this build writes. Schema 2 (feature 014) added `superseded_by`,
+/// `orderly_stop`, `last_liveness_at` and `recovery`; schema 1 files still read, with those
+/// fields absent.
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Why an orderly stop was recorded when `Stopping -> Stopped` completes.
+pub const ORDERLY_STOP_REASON: &str = "stopped normally";
 
 /// Reason recorded when a dead owner is detected (data-model.md §5).
 pub const CRASH_REASON: &str = "process exited without a clean stop";
@@ -48,6 +54,23 @@ pub struct Transition {
     pub to: InstanceState,
     pub reason: String,
     pub at: String,
+}
+
+/// The mark of a normal stop: set when `Stopped` is reached through `Stopping`, cleared at the
+/// next `Starting` (data-model.md section 1). Its absence on a non-terminal record whose lock is
+/// free is what makes an Instance "stopped unexpectedly".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderlyStop {
+    pub at: String,
+    pub reason: String,
+}
+
+/// The latest recovery summary of an Instance, as an index into its trail (feature 014).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryPointer {
+    pub summary_record_id: String,
+    pub dismissed: bool,
+    pub unresolved: bool,
 }
 
 /// The persisted Instance record (`<state>/instances/<id>.json`).
@@ -72,6 +95,20 @@ pub struct Record {
     /// The settings in force and pending, kept current by the control desk (feature 011).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_snapshot: Option<SettingsSnapshot>,
+    /// The Instance that replaced this one at a fresh start. Set once, never cleared; a
+    /// superseded record is left out of resume matching (schema 2).
+    #[serde(default)]
+    pub superseded_by: Option<InstanceId>,
+    /// Set when the Instance reached `Stopped` by a normal stop (schema 2).
+    #[serde(default)]
+    pub orderly_stop: Option<OrderlyStop>,
+    /// The newest liveness time, mirrored here at every state change; ticks live in the
+    /// liveness log (schema 2).
+    #[serde(default)]
+    pub last_liveness_at: Option<String>,
+    /// The latest recovery summary (schema 2).
+    #[serde(default)]
+    pub recovery: Option<RecoveryPointer>,
 }
 
 /// The record shared between the lifecycle code (writer) and the dashboard (reader).
@@ -131,6 +168,14 @@ pub fn legacy_resume_to_request(legacy: &ResumeRequest, request_id: uuid::Uuid) 
     }
 }
 
+/// Told of every state change an owned Instance makes, so the liveness log (feature 014) has a
+/// line for each.
+pub trait LivenessSink: Send + Sync {
+    /// The Instance has entered `state`: write the `state_change` line and return its time (the
+    /// `at` the record mirrors), or `None` when the line could not be written.
+    fn state_changed(&self, state: InstanceState) -> Option<String>;
+}
+
 /// An Instance record owned by this process: holds the exclusive lifecycle lock until dropped.
 pub struct OwnedInstance {
     shared: SharedRecord,
@@ -140,6 +185,8 @@ pub struct OwnedInstance {
     /// The CLI request inbox, `<id>.control/` (0700), created when the Instance is created.
     control_dir: PathBuf,
     clock: Arc<dyn Clock>,
+    /// Set once the Instance's liveness log is open; every transition then writes a line.
+    liveness: OnceLock<Arc<dyn LivenessSink>>,
     /// Held for the process lifetime; the OS releases it on any exit (research R13).
     _lock: File,
 }
@@ -211,6 +258,10 @@ impl OwnedInstance {
                 config,
                 clock.now(),
             ))),
+            superseded_by: None,
+            orderly_stop: None,
+            last_liveness_at: None,
+            recovery: None,
         };
         let control_dir = match paths.ensure_control_dir(&id) {
             Ok(dir) => dir,
@@ -231,8 +282,68 @@ impl OwnedInstance {
             resume_path: paths.resume_file(&id),
             control_dir,
             clock,
+            liveness: OnceLock::new(),
             _lock: lock,
         })
+    }
+
+    /// Take an existing Instance's lifecycle lock without waiting (feature 014, research R1):
+    /// `Some(lock)` when no process owns it, `None` when another does (it is running). The lock
+    /// file is created when absent, as an absent lock means a dead owner.
+    pub fn try_lock_lifecycle(paths: &Paths, id: &InstanceId) -> Result<Option<File>, AppError> {
+        let path = paths.lock_file(id);
+        let lock = open_lock(&path).map_err(|e| read_error("open", &path, &e))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(read_error("lock", &path, &e)),
+        }
+    }
+
+    /// Take over the Instance `id` that this process holds the lifecycle `lock` of (from
+    /// [`Self::try_lock_lifecycle`]) and move it to `Starting` (feature 014, research R1, R2). The
+    /// record is read under the lock. One whose owner died without a clean stop (not `Stopped` or
+    /// `Failed`) is first recorded as `Failed` with [`CRASH_REASON`], as crash detection does.
+    /// Then `Failed | Stopped -> Starting` with `starting_reason`; that clears `orderly_stop` and
+    /// `stopped_at`, and the record names this process as its owner. Stale stop and resume
+    /// requests of the previous run are removed. Unknown id → exit 3.
+    pub fn resume(
+        paths: &Paths,
+        clock: Arc<dyn Clock>,
+        id: &InstanceId,
+        lock: File,
+        starting_reason: &str,
+    ) -> Result<Self, AppError> {
+        let record_path = paths.record_file(id);
+        let mut record = match read_record(&record_path) {
+            Ok(record) => record,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(unknown_instance(id)),
+            Err(e) => return Err(read_error("read", &record_path, &e)),
+        };
+        let control_dir = paths
+            .ensure_control_dir(id)
+            .map_err(|e| storage_error("create", &paths.control_dir(id), &e))?;
+        if !record.state.is_terminal() {
+            let now = format_rfc3339(clock.now());
+            apply_transition(&mut record, InstanceState::Failed, CRASH_REASON, now);
+        }
+        record.pid = std::process::id();
+        let owned = Self {
+            shared: Arc::new(RwLock::new(record)),
+            record_path,
+            stop_path: paths.stop_file(id),
+            resume_path: paths.resume_file(id),
+            control_dir,
+            clock,
+            liveness: OnceLock::new(),
+            _lock: lock,
+        };
+        owned.clear_stop_request();
+        owned.clear_resume_request();
+        // One write for `Failed` (when derived) and `Starting`: the record never shows an
+        // Instance that is both dead and being resumed.
+        owned.persist_transition(InstanceState::Starting, starting_reason)?;
+        Ok(owned)
     }
 
     pub fn shared(&self) -> SharedRecord {
@@ -254,6 +365,7 @@ impl OwnedInstance {
             ));
         }
         apply_transition(&mut next, to, reason, format_rfc3339(self.clock.now()));
+        self.stamp_liveness(&mut next);
         write_record(&self.record_path, &next)
             .map_err(|e| storage_error("write", &self.record_path, &e))?;
         *self.shared.write().expect("record lock poisoned") = next;
@@ -273,6 +385,63 @@ impl OwnedInstance {
         written
     }
 
+    /// Start writing a liveness line at every state change from now on, beginning with one for
+    /// the current state, mirrored into the record. Only the first sink is kept.
+    pub fn attach_liveness(&self, sink: Arc<dyn LivenessSink>) -> Result<(), AppError> {
+        if self.liveness.set(Arc::clone(&sink)).is_err() {
+            return Ok(());
+        }
+        match sink.state_changed(self.snapshot().state) {
+            Some(at) => self.persist_last_liveness(&at),
+            None => Ok(()),
+        }
+    }
+
+    /// Write the state-change liveness line for `next` and carry its time into the record, so
+    /// the transition and the mirror reach the file in one write.
+    fn stamp_liveness(&self, next: &mut Record) {
+        if let Some(at) = self
+            .liveness
+            .get()
+            .and_then(|sink| sink.state_changed(next.state))
+        {
+            next.last_liveness_at = Some(at);
+        }
+    }
+
+    /// Mirror the newest liveness line's time into the record (`Record.last_liveness_at`), written
+    /// atomically like a transition. Called at every state change, after the liveness line; the
+    /// ticks between state changes live only in the liveness log. On a write failure the
+    /// in-memory record still carries the time.
+    pub fn persist_last_liveness(&self, at: &str) -> Result<(), AppError> {
+        let mut next = self.snapshot();
+        next.last_liveness_at = Some(at.to_owned());
+        let written = write_record(&self.record_path, &next)
+            .map_err(|e| storage_error("write", &self.record_path, &e));
+        *self.shared.write().expect("record lock poisoned") = next;
+        written
+    }
+
+    /// Record the address of the dashboard this run serves (a resumed Instance has a new one).
+    pub fn persist_dashboard_address(&self, address: Option<String>) -> Result<(), AppError> {
+        let mut next = self.snapshot();
+        next.dashboard_address = address;
+        let written = write_record(&self.record_path, &next)
+            .map_err(|e| storage_error("write", &self.record_path, &e));
+        *self.shared.write().expect("record lock poisoned") = next;
+        written
+    }
+
+    /// Point the record at the latest recovery summary (`Record.recovery`, schema 2).
+    pub fn persist_recovery(&self, pointer: RecoveryPointer) -> Result<(), AppError> {
+        let mut next = self.snapshot();
+        next.recovery = Some(pointer);
+        let written = write_record(&self.record_path, &next)
+            .map_err(|e| storage_error("write", &self.record_path, &e));
+        *self.shared.write().expect("record lock poisoned") = next;
+        written
+    }
+
     /// Move to `to` in memory only, for when the record file cannot be written: the dashboard
     /// still shows the new state and its reason (FR-024). The file keeps its last good content.
     pub fn publish_transition(&self, to: InstanceState, reason: &str) -> Result<(), AppError> {
@@ -285,6 +454,7 @@ impl OwnedInstance {
             ));
         }
         apply_transition(&mut next, to, reason, format_rfc3339(self.clock.now()));
+        self.stamp_liveness(&mut next);
         *self.shared.write().expect("record lock poisoned") = next;
         Ok(())
     }
@@ -345,11 +515,15 @@ fn apply_transition(record: &mut Record, to: InstanceState, reason: &str, now: S
         reason: reason.to_owned(),
         at: now.clone(),
     });
+    set_orderly_stop(record, to, reason, &now);
     record.state = to;
     record.state_reason = reason.to_owned();
     record.state_changed_at = now.clone();
     if to.is_terminal() {
         record.stopped_at = Some(now);
+    } else if to == InstanceState::Starting {
+        // A resumed Instance (`Failed | Stopped -> Starting`) is no longer stopped.
+        record.stopped_at = None;
     }
     if !matches!(
         to,
@@ -359,6 +533,22 @@ fn apply_transition(record: &mut Record, to: InstanceState, reason: &str, now: S
             | InstanceState::Stopping
     ) {
         record.dashboard_address = None;
+    }
+}
+
+/// Keep `Record.orderly_stop` in step with a transition: a normal stop (`Stopping -> Stopped`)
+/// sets it, the next `Starting` clears it, and every other transition leaves it alone. A
+/// `Stopping -> Failed` is not a normal stop.
+fn set_orderly_stop(record: &mut Record, to: InstanceState, reason: &str, now: &str) {
+    match to {
+        InstanceState::Stopped if record.state == InstanceState::Stopping => {
+            record.orderly_stop = Some(OrderlyStop {
+                at: now.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+        InstanceState::Starting => record.orderly_stop = None,
+        _ => {}
     }
 }
 
@@ -384,8 +574,28 @@ fn reserve(paths: &Paths, ids: &dyn IdGenerator) -> Result<(InstanceId, File), A
     ))
 }
 
+/// Record that `by` replaced the Instance `id` at a fresh start (`Record.superseded_by`), written
+/// atomically. The caller holds the lifecycle lock of `id` (feature 014, research R14). Set once:
+/// an Instance already superseded keeps its first successor.
+pub fn mark_superseded(paths: &Paths, id: &InstanceId, by: InstanceId) -> Result<(), AppError> {
+    let path = paths.record_file(id);
+    let mut record = match read_record(&path) {
+        Ok(record) => record,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(unknown_instance(id)),
+        Err(e) => return Err(read_error("read", &path, &e)),
+    };
+    if record.superseded_by.is_some() {
+        return Ok(());
+    }
+    record.superseded_by = Some(by);
+    write_record(&path, &record).map_err(|e| storage_error("write", &path, &e))
+}
+
 fn write_record(path: &Path, record: &Record) -> io::Result<()> {
-    let mut json = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
+    // Whatever schema the file was read at, it is written at the current one.
+    let mut current = record.clone();
+    current.schema_version = SCHEMA_VERSION;
+    let mut json = serde_json::to_vec_pretty(&current).map_err(io::Error::other)?;
     json.push(b'\n');
     paths::write_private_file_atomic(path, &json)
 }
@@ -464,6 +674,17 @@ fn open_lock(path: &Path) -> io::Result<File> {
 /// A market snapshot older than this no longer describes the live market (contracts/cli.md).
 pub const MARKET_CURRENT_WITHIN: time::Duration = time::Duration::seconds(5);
 
+/// Whether `path` in the instances directory is an Instance record. `<id>.market.json` is the
+/// runtime market snapshot and `<id>.checkpoint.json` the audit trail's checkpoint; neither is a
+/// record (research M19, 003 A13).
+fn is_record_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "json")
+        && !path.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy();
+            n.starts_with('.') || n.ends_with(".market.json") || n.ends_with(".checkpoint.json")
+        })
+}
+
 /// Reads every Instance record on disk; works from any process (research R12–R14).
 pub struct Store {
     paths: Paths,
@@ -486,16 +707,7 @@ impl Store {
         let mut listing = Listing::default();
         for entry in entries {
             let path = entry.map_err(|e| read_error("read", &dir, &e))?.path();
-            // `<id>.market.json` is the runtime market snapshot and `<id>.checkpoint.json` the audit
-            // trail's checkpoint; neither is a record (research M19, 003 A13).
-            let is_record = path.extension().is_some_and(|e| e == "json")
-                && !path.file_name().is_some_and(|n| {
-                    let n = n.to_string_lossy();
-                    n.starts_with('.')
-                        || n.ends_with(".market.json")
-                        || n.ends_with(".checkpoint.json")
-                });
-            if !is_record {
+            if !is_record_file(&path) {
                 continue;
             }
             match read_record(&path).and_then(|r| self.refresh(r)) {
@@ -541,6 +753,32 @@ impl Store {
         } else {
             Err(unknown_instance(id))
         }
+    }
+
+    /// Every readable record with whether its owner is alive, by [`Store::peek`]'s test: no crash
+    /// is recorded and nothing is written, so it is safe beside running Instances. Unreadable
+    /// records are left out. Order is unspecified.
+    pub fn peek_all(&self) -> Result<Vec<(Record, Liveness)>, AppError> {
+        let dir = self.paths.instances_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(read_error("read", &dir, &e)),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|e| read_error("read", &dir, &e))?.path();
+            if !is_record_file(&path) {
+                continue;
+            }
+            let Ok(record) = read_record(&path) else {
+                continue;
+            };
+            if let Ok(peeked) = self.peek(&record.id) {
+                found.push(peeked);
+            }
+        }
+        Ok(found)
     }
 
     /// One record and whether its owner is alive, by the liveness test of [`Store::get`] but
@@ -768,11 +1006,15 @@ mod tests {
             "started_at",
             "stopped_at",
             "settings_snapshot",
+            "superseded_by",
+            "orderly_stop",
+            "last_liveness_at",
+            "recovery",
         ] {
             assert!(obj.contains_key(key), "missing {key}");
         }
-        assert_eq!(obj.len(), 17, "no extra fields");
-        assert_eq!(json["schema_version"], 1);
+        assert_eq!(obj.len(), 21, "no extra fields");
+        assert_eq!(json["schema_version"], 2);
         assert_eq!(json["state"], "Starting");
         assert_eq!(json["state_reason"], "starting");
         assert_eq!(json["pair"], "BTC/USDT");
@@ -1147,19 +1389,133 @@ mod tests {
         let path = paths.record_file(&id);
         let mut json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        json["schema_version"] = 2.into();
+        json["schema_version"] = 3.into();
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
 
         let err = read_record(&path).unwrap_err().to_string();
-        assert!(err.contains("schema_version 2"), "{err}");
+        assert!(err.contains("schema_version 3"), "{err}");
         assert!(err.contains("upgrade"), "{err}");
         let store = store(&paths);
         let listing = store.list().unwrap();
         assert!(listing.records.is_empty());
         assert_eq!(listing.errors.len(), 1);
         assert_eq!(listing.errors[0].path, path);
-        assert!(listing.errors[0].message.contains("schema_version 2"));
+        assert!(listing.errors[0].message.contains("schema_version 3"));
         assert_eq!(store.get(&id).unwrap_err().exit_code(), 1);
+    }
+
+    /// The record at `path` rewritten as a schema 1 file: version 1 and none of the schema 2 keys.
+    fn downgrade_to_schema_1(path: &Path) {
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.insert("schema_version".to_owned(), 1.into());
+        for key in [
+            "superseded_by",
+            "orderly_stop",
+            "last_liveness_at",
+            "recovery",
+        ] {
+            assert!(object.remove(key).is_some(), "{key}");
+        }
+        std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_schema_1_record_reads_with_the_new_fields_absent_and_is_rewritten_as_schema_2() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        let path = paths.record_file(&inst.snapshot().id);
+        downgrade_to_schema_1(&path);
+
+        let read = read_record(&path).unwrap();
+        assert_eq!(read.schema_version, 1);
+        assert!(read.superseded_by.is_none() && read.orderly_stop.is_none());
+        assert!(read.last_liveness_at.is_none() && read.recovery.is_none());
+        assert_eq!(read.state, InstanceState::Starting);
+
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        assert_eq!(on_disk(&paths, &inst).schema_version, 2);
+    }
+
+    #[test]
+    fn schema_2_fields_round_trip() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        let mut record = inst.snapshot();
+        record.superseded_by = Some(SequenceIdGenerator::new().next_id());
+        record.last_liveness_at = Some("2026-12-20T12:00:15Z".to_owned());
+        record.recovery = Some(RecoveryPointer {
+            summary_record_id: "r-1".to_owned(),
+            dismissed: false,
+            unresolved: true,
+        });
+        let path = paths.record_file(&record.id);
+        write_record(&path, &record).unwrap();
+        assert_eq!(read_record(&path).unwrap(), record);
+    }
+
+    #[test]
+    fn a_normal_stop_sets_orderly_stop_and_the_next_start_clears_it() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_transition(InstanceState::Running, "startup complete")
+            .unwrap();
+        assert!(on_disk(&paths, &inst).orderly_stop.is_none());
+        inst.persist_transition(InstanceState::Stopping, "stop requested by operator")
+            .unwrap();
+        assert!(
+            on_disk(&paths, &inst).orderly_stop.is_none(),
+            "not until Stopped"
+        );
+        inst.persist_transition(InstanceState::Stopped, "stopped by operator")
+            .unwrap();
+        let stopped = on_disk(&paths, &inst);
+        let mark = stopped.orderly_stop.expect("a normal stop is marked");
+        assert_eq!(mark.at, stopped.state_changed_at);
+        assert_eq!(mark.reason, "stopped by operator");
+
+        inst.persist_transition(InstanceState::Starting, "stopped normally")
+            .unwrap();
+        assert!(on_disk(&paths, &inst).orderly_stop.is_none());
+    }
+
+    #[test]
+    fn a_failed_stop_is_not_an_orderly_stop_and_failed_can_start_again() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_transition(InstanceState::Failed, "start failed")
+            .unwrap();
+        assert!(on_disk(&paths, &inst).orderly_stop.is_none());
+        inst.persist_transition(InstanceState::Starting, "stopped unexpectedly")
+            .unwrap();
+        let record = on_disk(&paths, &inst);
+        assert_eq!(record.state, InstanceState::Starting);
+        assert_eq!(
+            record.transitions.last().unwrap().from,
+            Some(InstanceState::Failed)
+        );
+    }
+
+    #[test]
+    fn the_liveness_time_is_mirrored_into_the_record() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(home.path());
+        let inst = create(&paths);
+        inst.persist_last_liveness("2026-12-20T12:00:15Z").unwrap();
+        assert_eq!(
+            on_disk(&paths, &inst).last_liveness_at.as_deref(),
+            Some("2026-12-20T12:00:15Z")
+        );
+        assert_eq!(
+            inst.snapshot().last_liveness_at.as_deref(),
+            Some("2026-12-20T12:00:15Z")
+        );
     }
 
     #[test]

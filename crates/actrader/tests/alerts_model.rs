@@ -27,7 +27,7 @@ use ScopeKind::{Account as Acct, Instance as Inst, InstanceOrAccount as Either};
 use Severity::{ActionRequired as AR, Info as I, Warning as W};
 
 /// data-model.md §2, row by row: serde name, severity, scope, subject, link target.
-const TABLE: [(&str, Severity, ScopeKind, &str, &str); 21] = [
+const TABLE: [(&str, Severity, ScopeKind, &str, &str); 23] = [
     (
         "approval_pending",
         AR,
@@ -97,6 +97,20 @@ const TABLE: [(&str, Severity, ScopeKind, &str, &str); 21] = [
     ("exit", I, Inst, "trade id", "record"),
     ("backtest_finished", I, Inst, "backtest id", "record"),
     ("daily_summary", I, Acct, "UTC date", "alert centre"),
+    (
+        "instance_recovered",
+        I,
+        Inst,
+        "recovery summary id",
+        "record",
+    ),
+    (
+        "instance_stopped_unexpectedly",
+        W,
+        Acct,
+        "failed Instance id",
+        "instance page",
+    ),
 ];
 
 fn fields_for(t: AlertType) -> DescriptionFields {
@@ -144,6 +158,15 @@ fn fields_for(t: AlertType) -> DescriptionFields {
         AlertType::DailySummary => D::DailySummary {
             date: "2026-12-30".into(),
         },
+        AlertType::InstanceRecovered => D::InstanceRecovered {
+            pair: pair(),
+            offline_seconds: 600,
+        },
+        AlertType::InstanceStoppedUnexpectedly => D::InstanceStoppedUnexpectedly {
+            pair: pair(),
+            instance: "01HZ".to_owned(),
+            offline_since: "2026-12-30T08:00:00Z".to_owned(),
+        },
     }
 }
 
@@ -176,7 +199,7 @@ fn every_alert_type_row_matches_the_data_model() {
         assert!(!t.clear_rule().is_empty(), "{name}");
     }
     let names: HashSet<_> = AlertType::ALL.iter().map(|t| t.name()).collect();
-    assert_eq!(names.len(), 21, "names are unique");
+    assert_eq!(names.len(), 23, "names are unique");
     let points: Vec<_> = AlertType::ALL
         .iter()
         .filter(|t| t.is_point_event())
@@ -190,7 +213,8 @@ fn every_alert_type_row_matches_the_data_model() {
             "entry",
             "exit",
             "backtest_finished",
-            "daily_summary"
+            "daily_summary",
+            "instance_recovered"
         ]
     );
 }

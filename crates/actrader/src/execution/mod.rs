@@ -11,6 +11,7 @@ pub mod order;
 pub mod paper;
 pub mod position;
 pub mod task;
+pub mod venue_log;
 
 use rust_decimal::Decimal;
 
@@ -18,13 +19,16 @@ use crate::domain::interval::Interval;
 use crate::domain::pair::Pair;
 
 pub use account::{AccountError, PaperAccount};
-pub use client_id::{ClientOrderId, CycleKey};
+pub use client_id::{ClientOrderId, IntentPurpose};
 pub use order::{
     Fill, FillDraft, FillTrigger, IllegalTransition, Liquidity, NewOrder, Order, OrderKind,
     OrderPurpose, OrderStatus, Origin, Side,
 };
-pub use paper::{CancelOutcome, FaultPlan, PaperVenue, PlaceOutcome, RuleViolation};
+pub use paper::{
+    Boundary, CancelOutcome, FaultPlan, InjectedCrash, PaperVenue, PlaceOutcome, RuleViolation,
+};
 pub use position::{ExitType, Position, PositionSnapshot, PositionStatus, PositionView, RecordRef};
+pub use venue_log::{VenueLog, VenueLogError};
 
 /// The rates a fill is charged at: fractions, so `0.001` is 0.1 % (contracts/execution.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

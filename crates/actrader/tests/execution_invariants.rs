@@ -17,7 +17,7 @@ use actrader::execution::fill_model::{Observation, evaluate_resting, volume_curs
 use actrader::execution::order::NewOrder;
 use actrader::execution::task::ExecutionReport;
 use actrader::execution::{
-    ClientOrderId, CycleKey, FaultPlan, Fill, FillDraft, FillTrigger, Liquidity, Order, OrderKind,
+    ClientOrderId, FaultPlan, Fill, FillDraft, FillTrigger, Liquidity, Order, OrderKind,
     OrderPurpose, OrderStatus, Origin, PaperAccount, PaperVenue, Position, RuleViolation, Side,
 };
 use actrader::ids::SequenceIdGenerator;
@@ -136,7 +136,12 @@ impl World {
         Order::new(
             NewOrder {
                 order_id: Uuid::from_u128(u128::from(seq)),
-                client_id: ClientOrderId::derive("i", CycleKey::System, "digest", purpose, seq),
+                client_id: ClientOrderId::derive(
+                    "i",
+                    &format!("digest:{}", purpose.as_str()),
+                    purpose,
+                    seq,
+                ),
                 purpose,
                 kind,
                 entry_method: (purpose == OrderPurpose::Entry).then_some(OrderMethod::Limit),

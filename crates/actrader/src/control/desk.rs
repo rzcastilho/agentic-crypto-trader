@@ -82,6 +82,7 @@ pub const RULE_TRAIL_UNWRITABLE: &str = "control-trail-unwritable";
 pub const RULE_REQUEST_INVALID: &str = "control-request-invalid";
 
 /// The refusal rule of a control this Instance cannot carry out (no cycle runner to ask).
+pub const RULE_STILL_UNEXPLAINED: &str = "control-reconcile-unexplained";
 pub const RULE_NOT_AVAILABLE: &str = "control-not-available";
 
 /// The refusal rule of an order command the Executor did not carry out.
@@ -153,6 +154,23 @@ pub trait ControlEnv: Send + Sync {
     /// Ask the cycle runner for one decision cycle now (`trigger = requested`). `false` when there
     /// is no runner to ask. Called only after the control is recorded.
     fn request_cycle(&self) -> bool {
+        false
+    }
+    /// What the records and the venue disagree on for the position (quantity, stop) the Executor
+    /// holds, one line each; empty when they agree or when there is no fold to compare against
+    /// (feature 014, reconciliation).
+    fn position_differences(&self, _held: Option<(Decimal, Decimal)>) -> Vec<String> {
+        Vec::new()
+    }
+    /// Checks of the stored state that must pass for a reconcile to clear an unsure halt: the
+    /// risk state reads, the trail chain verifies, the clock is not behind liveness (feature
+    /// 014). Each problem is one line naming the check and the file or record.
+    fn reconcile_problems(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Lift the unsure halt after a reconcile that found the state consistent. Called only after
+    /// the control is recorded; `true` when a halt was cleared.
+    fn clear_unreconciled(&self) -> bool {
         false
     }
     /// The Instance's figures a loosening's cost is worked out from (feature 011, FR-014).
@@ -398,6 +416,9 @@ struct ActiveFlatten {
     next_eval: u32,
     /// A manual close (Operator, `operator_action`) rather than a kill's flatten.
     manual: bool,
+    /// The Operator Action the close or kill was recorded as: the cause every sale's client order
+    /// id is derived from (data-model.md §5).
+    action_id: Uuid,
 }
 
 impl ActiveFlatten {
@@ -1485,6 +1506,7 @@ impl ControlDesk {
                     .await
             }
             ControlAction::RequestCycle => self.request_cycle(request, before, &snapshot).await,
+            ControlAction::Reconcile => self.reconcile(request, before, &snapshot).await,
             ControlAction::ResumeAiSpend { acknowledged } => {
                 self.resume_ai_spend(
                     request,
@@ -1544,6 +1566,7 @@ impl ControlDesk {
             receipt,
             next_eval: FIRST_SALE_EVAL,
             manual: true,
+            action_id: request.request_id,
         });
         self.flatten_step().await;
         let after = self.config.execution.snapshot().await;
@@ -1552,6 +1575,58 @@ impl ControlDesk {
 
     /// Ask for one decision cycle now. Recorded first; the cycle runner then runs it with the same
     /// protocol, deadline, autonomy and limits as a scheduled one (`trigger = requested`).
+    /// Re-run reconciliation in process (feature 014, FR-022): settle open intents by lookup,
+    /// compare the records with the venue, check the stored state again. A consistent or
+    /// corrected result clears the unsure halt; anything else leaves it, with the differences.
+    /// The Operator Action is `rerun_reconciliation`, whichever way it ends.
+    async fn reconcile(
+        &mut self,
+        request: &ControlRequest,
+        before: ActionValues,
+        snapshot: &PositionSnapshot,
+    ) -> ControlAnswer {
+        let resolution = self.config.execution.resolve_open_intents().await;
+        let held = self.config.execution.snapshot().await;
+        let mut problems = self.config.env.reconcile_problems();
+        problems.extend(
+            resolution
+                .unsettled
+                .iter()
+                .map(|id| format!("the order intent {id} cannot be settled against the venue log")),
+        );
+        problems.extend(
+            self.config
+                .env
+                .position_differences(held.position.as_ref().map(|p| (p.quantity, p.stop_price))),
+        );
+        if !problems.is_empty() {
+            let reason = refusal(
+                RULE_STILL_UNEXPLAINED,
+                &format!("Still unexplained: {}.", problems.join("; ")),
+                "The Instance stays Halted; no entry is placed and the stop in force is kept.",
+                "Fix the cause and run `actrader reconcile` again, or stop and `start --fresh`.",
+            );
+            let mut entry = self.entry(
+                request,
+                Outcome::Refused,
+                Some(reason.clone()),
+                before.clone(),
+                before,
+            );
+            let Some(_) = self.append(&mut entry) else {
+                return self.trail_unwritable(request, snapshot);
+            };
+            return self.answer(request, Outcome::Refused, Some(reason), snapshot);
+        }
+        // Consistent: the record comes first, then the halt is lifted (like every control).
+        let mut entry = self.entry(request, Outcome::Done, None, before.clone(), before);
+        let Some(_) = self.append(&mut entry) else {
+            return self.trail_unwritable(request, snapshot);
+        };
+        self.config.env.clear_unreconciled();
+        self.answer(request, Outcome::Done, None, &held)
+    }
+
     async fn request_cycle(
         &mut self,
         request: &ControlRequest,
@@ -1684,7 +1759,7 @@ impl ControlDesk {
             && let Some(approval) = Approval::issue(&evaluation, &receipt)
         {
             let _ = self
-                .execute_approved(action, approval, cycle_id, &receipt)
+                .execute_approved(action, approval, cycle_id, &receipt, request.request_id)
                 .await;
         }
         if flatten {
@@ -1695,6 +1770,7 @@ impl ControlDesk {
                 receipt,
                 next_eval: FIRST_SALE_EVAL,
                 manual: false,
+                action_id: request.request_id,
             });
             self.flatten_step().await;
         }
@@ -1843,21 +1919,25 @@ impl ControlDesk {
         approval: Approval,
         cycle_id: Uuid,
         receipt: &AppendReceipt,
+        cause: Uuid,
     ) -> ExecutionReport {
         self.config
             .execution
-            .execute(ExecutableAction::Approved {
-                action,
-                approval,
-                origin: EntryOrigin::Automatic,
-                cycle_id,
-                record_ref: RecordRef {
+            .execute_caused(
+                ExecutableAction::Approved {
+                    action,
+                    approval,
+                    origin: EntryOrigin::Automatic,
                     cycle_id,
-                    record_seq: receipt.seq(),
+                    record_ref: RecordRef {
+                        cycle_id,
+                        record_seq: receipt.seq(),
+                    },
+                    time_exit_candles: None,
+                    approving_close: self.now(),
                 },
-                time_exit_candles: None,
-                approving_close: self.now(),
-            })
+                Some(cause),
+            )
             .await
     }
 
@@ -1917,8 +1997,14 @@ impl ControlDesk {
         let evaluation = evaluate_indexed(&input, index);
         let report = match Approval::issue(&evaluation, &active.receipt) {
             Some(approval) => Some(
-                self.execute_approved(action, approval, active.cycle_id, &active.receipt)
-                    .await,
+                self.execute_approved(
+                    action,
+                    approval,
+                    active.cycle_id,
+                    &active.receipt,
+                    active.action_id,
+                )
+                .await,
             ),
             None => None,
         };
@@ -1990,8 +2076,14 @@ impl ControlDesk {
             let evaluation = evaluate_indexed(&input, index);
             let restored = match Approval::issue(&evaluation, &active.receipt) {
                 Some(approval) => {
-                    self.execute_approved(action, approval, active.cycle_id, &active.receipt)
-                        .await
+                    self.execute_approved(
+                        action,
+                        approval,
+                        active.cycle_id,
+                        &active.receipt,
+                        active.action_id,
+                    )
+                    .await
                 }
                 None => ExecutionReport::Failed("re-protection was not approved".to_owned()),
             };

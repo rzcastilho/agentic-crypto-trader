@@ -13,8 +13,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -24,11 +24,13 @@ use uuid::Uuid;
 
 use super::{App, api_error, reply};
 use crate::approval::threshold::{RAISE_TOKEN_VALIDITY, TokenSource};
+use crate::audit::operator_action::{RecoveryAction, RecoveryActionEntry};
 use crate::clock::{Clock, format_rfc3339};
 use crate::control::desk::DeskHandle;
 use crate::control::request::{
     CONTROL_REQUEST_FORMAT, ControlAction, ControlRequest, KillChoice, Origin, PeakFlag,
 };
+use crate::execution::task::SharedTrail;
 use crate::ids::IdGenerator;
 
 /// How long a confirm token stays valid.
@@ -101,6 +103,8 @@ pub struct ControlRoutes {
     ai_spend_resume: Arc<OnceLock<AiSpendResumeFn>>,
     issued: Arc<Mutex<HashMap<String, Issued>>>,
     setting_tokens: Arc<Mutex<HashMap<String, SettingsToken>>>,
+    /// The Instance's trail writer, for the recovery actions the dashboard records (feature 014).
+    recovery_trail: Arc<OnceLock<SharedTrail>>,
 }
 
 impl ControlRoutes {
@@ -120,7 +124,14 @@ impl ControlRoutes {
             ai_spend_resume: Arc::default(),
             issued: Arc::default(),
             setting_tokens: Arc::default(),
+            recovery_trail: Arc::default(),
         }
+    }
+
+    /// Give the recovery routes the Instance's trail writer, once it is open. Set once, through
+    /// any clone; until then `POST /instances/{id}/recovery/dismiss` answers 409.
+    pub fn set_recovery_trail(&self, trail: SharedTrail) {
+        let _ = self.recovery_trail.set(trail);
     }
 
     /// The control desk the settings routes talk to.
@@ -252,6 +263,9 @@ pub fn describe(action: &ControlAction) -> String {
             format!("Moves the stop up to {new_stop}.")
         }
         ControlAction::RequestCycle => "Starts a decision cycle now.".to_owned(),
+        ControlAction::Reconcile => {
+            "Re-runs reconciliation; a consistent result clears the unsure halt.".to_owned()
+        }
         ControlAction::ResumeAiSpend { .. } => {
             "Resumes entries after the 30-day AI spend halt.".to_owned()
         }
@@ -555,4 +569,165 @@ pub(super) async fn act(State(app): State<App>, Path(name): Path<String>, body: 
             json!({ "at": format_rfc3339(now) }),
         ),
     }
+}
+
+/// `summary_id` of a form body (`summary_id=<id>&csrf=...`) or, failing that, of the query.
+fn summary_id_of(body: &Bytes, query: &HashMap<String, String>) -> Option<String> {
+    String::from_utf8_lossy(body)
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| *name == "summary_id")
+        .map(|(_, value)| value.to_owned())
+        .or_else(|| query.get("summary_id").cloned())
+        .filter(|id| !id.is_empty())
+}
+
+/// `POST /instances/{id}/reconcile` (contracts/dashboard-recovery-http.md): re-run reconciliation
+/// through the control desk, as the Operator Action `rerun_reconciliation`. The guard has already
+/// refused a request without the session token (`403`). `303` back to the page once the desk has
+/// answered (the panel shows the result); `409` with the three-part text when the Instance is not
+/// running here.
+pub(super) async fn reconcile_instance(
+    State(app): State<App>,
+    Path(instance_id): Path<String>,
+) -> Response {
+    let record = app.source.record();
+    if instance_id != record.id.to_string() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "unknown_instance",
+            "This dashboard does not show that Instance.",
+            "Nothing was changed.",
+            "Open the dashboard of the Instance you mean.",
+            json!({}),
+        );
+    }
+    if !app.source.is_live() {
+        return super::read_only();
+    }
+    let Some(control) = app.control.as_ref() else {
+        return super::not_running();
+    };
+    let now = control.clock.now();
+    let request = ControlRequest {
+        format: CONTROL_REQUEST_FORMAT,
+        request_id: *control.ids.next_id().as_uuid(),
+        origin: Origin::dashboard(app.session_id.to_string()),
+        requested_at: now,
+        action: ControlAction::Reconcile,
+        confirmation_text: describe(&ControlAction::Reconcile),
+        confirmed: true,
+    };
+    // The desk answers when the check is done; the page shows the result when it is reloaded.
+    let desk = control.desk.clone();
+    tokio::spawn(async move {
+        let _ = desk.submit(request).await;
+    });
+    let mut response = Response::new(axum::body::Body::empty());
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/"));
+    response
+}
+
+/// `POST /instances/{id}/recovery/dismiss` (contracts/dashboard-recovery-http.md): the Operator
+/// dismisses the newest Recovery Summary. The guard has already refused a request without the
+/// session token (`403`). `303` when the dismissal is recorded (as the Operator Action
+/// `dismiss_recovery_summary`, before the panel is hidden); `409` when the Instance is not running
+/// here, when `summary_id` is not the newest summary, or when the summary has an unresolved part.
+pub(super) async fn dismiss_recovery(
+    State(app): State<App>,
+    Path(instance_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let record = app.source.record();
+    if instance_id != record.id.to_string() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "unknown_instance",
+            "This dashboard does not show that Instance.",
+            "Nothing was changed.",
+            "Open the dashboard of the Instance you mean.",
+            json!({}),
+        );
+    }
+    if !app.source.is_live() {
+        return super::read_only();
+    }
+    let Some((routes, trail)) = app
+        .control
+        .as_ref()
+        .and_then(|routes| Some((routes, routes.recovery_trail.get()?)))
+    else {
+        return super::not_running();
+    };
+    let conflict = |what: &str| {
+        api_error(
+            StatusCode::CONFLICT,
+            "recovery_summary_not_dismissable",
+            what,
+            "Nothing was changed.",
+            "Reload the page; the summary stays until it is resolved or replaced.",
+            json!({}),
+        )
+    };
+    let Some(summary_id) = summary_id_of(&body, &query) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "The request names no summary_id.",
+            "Nothing was changed.",
+            "Send the summary_id shown on the page.",
+            json!({}),
+        );
+    };
+    let view = super::recovery_view::RecoveryView::read(super::records_dir_of(&app.source));
+    let Some(latest) = view
+        .summary()
+        .filter(|s| s.summary_id.to_string() == summary_id)
+    else {
+        return conflict("That is not the latest Recovery Summary.");
+    };
+    let unresolved = view.unresolved();
+    if !unresolved.is_empty() {
+        return conflict(&format!(
+            "This summary has an unresolved part ({}); it stays until it is resolved.",
+            unresolved.join("; ")
+        ));
+    }
+    if !view.is_dismissed() {
+        let ids = routes.ids();
+        let entry = RecoveryActionEntry::new(
+            ids.next_id(),
+            record.id,
+            *ids.next_id().as_uuid(),
+            Origin::dashboard(app.session_id.to_string()),
+            RecoveryAction::DismissRecoverySummary {
+                summary_id: latest.summary_id,
+            },
+            routes.clock().now(),
+        );
+        let appended = trail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append_recovery_action(&entry);
+        if appended.is_err() {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_recorded",
+                "The dismissal could not be recorded.",
+                "Nothing was changed.",
+                "Try again in a moment; if it keeps failing, check the Instance's records.",
+                json!({}),
+            );
+        }
+    }
+    let mut response = Response::new(axum::body::Body::empty());
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/"));
+    response
 }

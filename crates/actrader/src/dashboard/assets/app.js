@@ -1688,5 +1688,59 @@
     });
   }
 
+  // Recovery panel (feature 014): dismissing a finished summary is a guarded form POST; the page
+  // reloads after a recorded dismissal so the panel disappears.
+  var recoveryDismiss = document.querySelector('button[data-recovery-dismiss]');
+  if (recoveryDismiss) {
+    recoveryDismiss.addEventListener('click', function () {
+      var meta = document.querySelector('meta[name="actrader-session"]');
+      var section = document.getElementById('recovery');
+      var result = document.getElementById('recovery-result');
+      if (!meta || !section) { return; }
+      recoveryDismiss.disabled = true;
+      window.fetch('/instances/' + encodeURIComponent(section.getAttribute('data-instance')) + '/recovery/dismiss', {
+        method: 'POST',
+        headers: { 'x-actrader-session': meta.getAttribute('content'), 'content-type': 'application/x-www-form-urlencoded' },
+        body: 'summary_id=' + encodeURIComponent(section.getAttribute('data-summary-id'))
+      }).then(function (response) {
+        if (response.ok) { window.location.reload(); return; }
+        return response.json().then(function (body) {
+          if (result) { result.textContent = [body.what, body.did, body.next].join(' '); }
+          recoveryDismiss.disabled = false;
+        });
+      }).catch(function () {
+        if (result) { result.textContent = 'The request could not be sent. Nothing was changed; reload the page and try again.'; }
+        recoveryDismiss.disabled = false;
+      });
+    });
+  }
+
+  // Recovery panel (feature 014): re-running reconciliation is the same guarded POST; the page
+  // reloads once the desk has answered so the panel shows the result.
+  var recoveryReconcile = document.querySelector('button[data-recovery-reconcile]');
+  if (recoveryReconcile) {
+    recoveryReconcile.addEventListener('click', function () {
+      var meta = document.querySelector('meta[name="actrader-session"]');
+      var section = document.getElementById('recovery');
+      var result = document.getElementById('recovery-result');
+      if (!meta || !section) { return; }
+      recoveryReconcile.disabled = true;
+      window.fetch('/instances/' + encodeURIComponent(section.getAttribute('data-instance')) + '/reconcile', {
+        method: 'POST',
+        headers: { 'x-actrader-session': meta.getAttribute('content'), 'content-type': 'application/x-www-form-urlencoded' },
+        body: ''
+      }).then(function (response) {
+        if (response.ok) { window.location.reload(); return; }
+        return response.json().then(function (body) {
+          if (result) { result.textContent = [body.what, body.did, body.next].join(' '); }
+          recoveryReconcile.disabled = false;
+        });
+      }).catch(function () {
+        if (result) { result.textContent = 'The request could not be sent. Nothing was changed; reload the page and try again.'; }
+        recoveryReconcile.disabled = false;
+      });
+    });
+  }
+
   connect();
 })();

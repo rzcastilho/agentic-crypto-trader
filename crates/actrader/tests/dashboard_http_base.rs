@@ -45,6 +45,10 @@ fn record() -> Record {
         started_at: "2026-12-21T09:00:00Z".to_owned(),
         stopped_at: None,
         settings_snapshot: None,
+        superseded_by: None,
+        orderly_stop: None,
+        last_liveness_at: None,
+        recovery: None,
     }
 }
 

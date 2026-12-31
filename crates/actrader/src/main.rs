@@ -55,6 +55,9 @@ fn run(cli: Cli) -> Result<(), AppError> {
         Command::Start(args) => {
             let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
             let config = args.resolve(&paths)?;
+            if args.fresh {
+                actrader::recovery::choice::check_fresh_allowed(config.mode.value)?;
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -65,9 +68,13 @@ fn run(cli: Cli) -> Result<(), AppError> {
                         "check system resource limits and try again",
                     )
                 })?;
-            runtime.block_on(start(paths, config))
+            runtime.block_on(start(paths, config, &args))
         }
-        Command::List(args) => list(&store()?, args.json),
+        Command::List(args) => {
+            let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+            let store = Store::new(paths.clone(), Arc::new(SystemClock));
+            list(&paths, &store, args.json)
+        }
         Command::Status(args) => {
             let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
             let store = Store::new(paths.clone(), Arc::new(SystemClock));
@@ -84,6 +91,11 @@ fn run(cli: Cli) -> Result<(), AppError> {
             let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
             let store = Store::new(paths.clone(), Arc::new(SystemClock));
             resume(&paths, &store, &args)
+        }
+        Command::Reconcile(args) => {
+            let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
+            let store = Store::new(paths.clone(), Arc::new(SystemClock));
+            reconcile(&paths, &store, &args)
         }
         Command::Risk(args) => {
             let paths = Paths::resolve(std::env::var_os("ACTRADER_HOME"))?;
@@ -392,15 +404,37 @@ fn print_stdout(text: &str) {
     let _ = stdout.flush();
 }
 
-fn list(store: &Store, json: bool) -> Result<(), AppError> {
+/// What `list` and `status` say of an Instance's recovery state: derived Failed with its offline
+/// time, the Instance that superseded it (feature 014).
+fn recovery_view(
+    paths: &Paths,
+    store: &Store,
+    record: &actrader::store::Record,
+) -> output::RecoveryView {
+    let liveness = store
+        .peek(&record.id)
+        .map_or(actrader::dashboard::source::Liveness::NotAlive, |(_, l)| l);
+    output::RecoveryView::read(paths, record, liveness)
+}
+
+fn list(paths: &Paths, store: &Store, json: bool) -> Result<(), AppError> {
     let listing = store.list()?;
+    let views: Vec<output::RecoveryView> = listing
+        .records
+        .iter()
+        .map(|record| recovery_view(paths, store, record))
+        .collect();
     if json {
-        print_stdout(&output::list_json(&listing.records, &listing.errors));
+        print_stdout(&output::list_json_recovery(
+            &listing.records,
+            &listing.errors,
+            &views,
+        ));
     } else {
         for e in &listing.errors {
             eprint!("{}", output::record_error_line(e));
         }
-        print_stdout(&output::list_table(&listing.records));
+        print_stdout(&output::list_table_recovery(&listing.records, &views));
     }
     Ok(())
 }
@@ -519,7 +553,9 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
     )
     .inspect_err(|e| eprintln!("health unavailable: {e}"))
     .ok();
+    let recovery = recovery_view(paths, store, &record).with_history(paths, &record);
     print_stdout(&if json {
+        let text = output::with_recovery_json(&text, &recovery);
         let text = output::with_ai_spend_json(&text, &spend_report);
         let text = output::with_ai_json(&text, ai.as_ref());
         let text = match &alerts {
@@ -540,6 +576,7 @@ fn status(paths: &Paths, store: &Store, id: &str, json: bool) -> Result<(), AppE
         };
         output::with_kill_and_halts_json(&text, kill.as_ref(), &halts, true)
     } else {
+        let text = output::with_recovery_text(&text, &recovery);
         let text = output::with_ai_spend_text(&text, &spend_report);
         let text = output::with_ai_text(&text, ai.as_ref());
         let text = match &alerts {
@@ -1034,6 +1071,19 @@ fn resume(paths: &Paths, store: &Store, args: &cli::ResumeArgs) -> Result<(), Ap
                 .iter()
                 .any(|h| h.rule == HaltRule::InstanceDrawdown)
         });
+    let unsure = actrader::audit::risk_state_file::read(&paths.records_dir(&id))
+        .ok()
+        .flatten()
+        .is_some_and(|state| state.unreconciled_cause().is_some());
+    if !halted_by_drawdown && unsure {
+        return Err(AppError::runtime(
+            "This halt is an unreconciled-state halt; resume does not clear it".to_owned(),
+            "nothing was changed",
+            format!(
+                "run `actrader reconcile {id}` after fixing the cause, or stop and `start --fresh`"
+            ),
+        ));
+    }
     if !halted_by_drawdown {
         return Err(AppError::runtime(
             format!("Instance {id} has no drawdown halt to resume"),
@@ -1047,6 +1097,40 @@ fn resume(paths: &Paths, store: &Store, args: &cli::ResumeArgs) -> Result<(), Ap
     print_stdout(&format!(
         "resume requested for {id}; applied at the next risk evaluation\n"
     ));
+    Ok(())
+}
+
+/// `reconcile`: re-run reconciliation on a running Instance through its inbox (contracts/cli.md).
+/// Exit 0 for a consistent or corrected result, 1 for a result still unexplained or an Instance
+/// that is not running, 3 for an unknown id.
+fn reconcile(paths: &Paths, store: &Store, args: &cli::ReconcileArgs) -> Result<(), AppError> {
+    let id = cli::parse_id(&args.id)?;
+    let record = store.get(&id)?;
+    if record.state.is_terminal()
+        || !matches!(
+            record.state,
+            InstanceState::Running | InstanceState::Halted | InstanceState::Killed
+        )
+    {
+        return Err(AppError::runtime(
+            format!("Instance {id} is not running"),
+            "nothing was changed",
+            "start it: recovery reconciles on start",
+        ));
+    }
+    send_control(
+        paths,
+        &record,
+        actrader::control::request::ControlAction::Reconcile,
+        "Re-run reconciliation: settle open order intents, compare the records with the venue \
+         and check the stored state. A consistent result clears an unsure halt."
+            .to_owned(),
+        true,
+        args.json,
+    )?;
+    if !args.json {
+        print_stdout("Reconciliation consistent; unsure halt cleared; state Running\n");
+    }
     Ok(())
 }
 
@@ -1085,7 +1169,11 @@ fn market_load_timeout() -> std::time::Duration {
         )
 }
 
-async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
+async fn start(
+    paths: Paths,
+    config: ResolvedConfig,
+    args: &cli::StartArgs,
+) -> Result<(), AppError> {
     // Access to the model provider comes first: nothing is created or contacted without it
     // (004 FR-029, FR-030; 008 FR-005). With Claude Code no API key is looked up (FR-003).
     let access = if config.ai.provider.value == PROVIDER_CLAUDE_CODE {
@@ -1125,8 +1213,31 @@ async fn start(paths: Paths, config: ResolvedConfig) -> Result<(), AppError> {
         market_load_timeout: market_load_timeout(),
         agents: Some(agents),
     };
-    let mut started = instance::start(&deps, Arc::new(exchange), &config, None).await?;
+    let mut decide = actrader::recovery::choice::decider(
+        &deps.paths,
+        &config,
+        args,
+        actrader::recovery::choice::Terminal::process(),
+    );
+    let options = instance::StartOptions {
+        fresh: args.fresh,
+        decide: Some(&mut decide),
+    };
+    let mut started =
+        instance::start_with_options(&deps, Arc::new(exchange), &config, None, None, options)
+            .await?;
     let snapshot = started.snapshot();
+    // A fresh start says what it left behind (contracts/cli.md "Fresh start").
+    if let Some(left) = started.left_behind() {
+        print_stdout(&format!("{}\n", left.line()));
+    }
+    // A resumed Instance says what recovery did before the usual startup summary (FR-019).
+    if let Some(recovered) = started.recovery() {
+        print_stdout(&output::recovery_summary(
+            &recovered.summary,
+            Some(&recovered.offline),
+        ));
+    }
     if snapshot.state == InstanceState::Running {
         print_stdout(&output::startup_summary(
             &snapshot,

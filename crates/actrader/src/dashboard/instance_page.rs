@@ -8,10 +8,13 @@ use std::fmt::Write as _;
 use super::approval_view::{RequestView, ThresholdView};
 use super::chart;
 use super::html::{Shell, esc, help_term, page};
+use super::recovery_view::RecoveryView;
 use super::risk_panel::{RiskPanelEntry, Scope, Status};
 use super::view::{
     AiBanner, EXITS_KEEP_WORKING, HaltBanner, InstanceViewState, Integrity, PositionPanel,
 };
+use crate::clock::format_rfc3339;
+use crate::recovery::summary as recovery_summary;
 
 fn field(out: &mut String, name: &str, value: &str) {
     let _ = write!(
@@ -160,6 +163,21 @@ fn final_state(state: &InstanceViewState) -> String {
     }
     out.push_str("</section>\n");
     out
+}
+
+/// The offline banner (FR-017): shown while an offline period is open, with the reason, and says
+/// the entries are held and the position stays protected by its resting stop. Empty otherwise.
+fn offline_banner(view: &RecoveryView) -> String {
+    let Some((since, reason)) = view.open else {
+        return String::new();
+    };
+    let reason = crate::recovery::summary::reason_phrase(reason);
+    format!(
+        "<div id=\"offline-banner\" role=\"alert\" class=\"banner\" data-since=\"{}\">Offline since {} ({}) \u{2014} Entries are held; the position stays protected by its resting stop</div>\n",
+        esc(&crate::clock::format_rfc3339(since)),
+        esc(&crate::recovery::summary::utc_text(since)),
+        esc(reason),
+    )
 }
 
 fn header(state: &InstanceViewState) -> String {
@@ -1117,6 +1135,97 @@ fn resume_killed(state: &InstanceViewState) -> String {
         if blocked.is_some() { " disabled" } else { "" },
         esc(blocked.unwrap_or("")),
     )
+}
+
+/// The recovery panel (feature 014, contracts/dashboard-recovery-http.md): the newest Recovery
+/// Summary until the Operator dismisses it. The four fixed lines come first, then the detail
+/// lines of the summary. The dismiss control is shown only on a live page and only when the
+/// summary has no unresolved part (unreconciled differences, pending reconciliation); an
+/// unresolved part says why there is no control. Empty when there is nothing to show.
+pub fn recovery_panel(view: &RecoveryView, live: bool, instance_id: &str) -> String {
+    let banner = offline_banner(view);
+    let Some((summary, offline)) = &view.latest else {
+        return banner;
+    };
+    if view.is_dismissed() {
+        return banner;
+    }
+    let lines = recovery_summary::four_lines(summary, offline.as_ref());
+    let mut out = format!(
+        "<section id=\"recovery\" data-instance=\"{}\" data-summary-id=\"{}\" data-part=\"{}\">\n<h2>Recovery</h2>\n<ol class=\"recovery-lines\">\n",
+        esc(instance_id),
+        esc(&summary.summary_id.to_string()),
+        summary.part
+    );
+    for (name, line) in ["offline", "position", "state", "action-needed"]
+        .into_iter()
+        .zip(&lines)
+    {
+        let _ = writeln!(out, "<li data-field=\"recovery-{name}\">{}</li>", esc(line));
+    }
+    out.push_str("</ol>\n");
+    let text = recovery_summary::render(summary, offline.as_ref());
+    let detail: Vec<&str> = text.lines().skip(lines.len()).collect();
+    if !detail.is_empty() {
+        out.push_str("<ul class=\"recovery-detail\" data-field=\"recovery-detail\">\n");
+        for line in detail {
+            let _ = writeln!(out, "<li>{}</li>", esc(line));
+        }
+        out.push_str("</ul>\n");
+    }
+    let unresolved = view.unresolved();
+    if !unresolved.is_empty() {
+        let _ = writeln!(
+            out,
+            "<p id=\"recovery-unresolved\">This summary has an unresolved part ({}); it stays until it is resolved.</p>",
+            esc(&unresolved.join("; "))
+        );
+        if live {
+            out.push_str(
+                "<button type=\"button\" id=\"recovery-reconcile\" data-recovery-reconcile>Re-run reconciliation</button>\n\
+                 <p id=\"recovery-result\" role=\"status\"></p>\n",
+            );
+        }
+    } else if live {
+        let _ = writeln!(
+            out,
+            "<button type=\"button\" id=\"recovery-dismiss\" data-recovery-dismiss data-summary-id=\"{}\">Dismiss</button>\n\
+             <p id=\"recovery-result\" role=\"status\"></p>",
+            esc(&summary.summary_id.to_string())
+        );
+    }
+    out.push_str("</section>\n");
+    banner + &out
+}
+
+/// The offline history: the closed offline periods, newest first, with since, until, duration,
+/// reason and the cycles missed. Empty when there is none.
+pub fn offline_history(view: &RecoveryView) -> String {
+    if view.periods.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "<section id=\"offline-history\">\n<h2>Offline history</h2>\n<table>\n<thead><tr>\
+         <th>Since</th><th>Until</th><th>Duration</th><th>Reason</th><th>Missed cycles</th>\
+         </tr></thead>\n<tbody>\n",
+    );
+    for period in view.periods.iter().rev() {
+        let reason = serde_json::to_value(period.reason)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "<tr data-field=\"offline-period\"><td>{}</td><td>{}</td><td>{} s</td><td>{}</td><td>{}</td></tr>",
+            esc(&format_rfc3339(period.since)),
+            esc(&format_rfc3339(period.until)),
+            period.duration_s,
+            esc(&reason),
+            period.missed_cycles
+        );
+    }
+    out.push_str("</tbody>\n</table>\n</section>\n");
+    out
 }
 
 /// The whole Instance view page for `state`.

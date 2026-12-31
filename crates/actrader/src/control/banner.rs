@@ -95,7 +95,7 @@ fn notice(halt: &Halt, input: &BannerInput<'_>) -> HaltNotice {
         HaltRule::InstanceDailyLoss => Some(s.daily_loss_pct),
         HaltRule::InstanceDrawdown => Some(s.drawdown_pct),
         // The spend halts measure AI spend, which the risk summary does not carry.
-        HaltRule::AiSpendDailyCap | HaltRule::AiSpend30Day => None,
+        HaltRule::AiSpendDailyCap | HaltRule::AiSpend30Day | HaltRule::Unreconciled { .. } => None,
     });
     let reset = next_daily_reset(input.now);
     let resume_condition = match halt.rule {
@@ -111,6 +111,10 @@ fn notice(halt: &Halt, input: &BannerInput<'_>) -> HaltNotice {
         HaltRule::AiSpend30Day => ResumeConditionView::NeedsResumePeakChoice {
             text: "resume as the Operator and acknowledge the AI spend of the last 30 days".to_owned(),
         },
+        // Resume does not clear it; a dedicated view comes with the reconcile command (US3).
+        HaltRule::Unreconciled { .. } => ResumeConditionView::AuditUnwritable {
+            text: "re-run reconciliation as the Operator (actrader reconcile)".to_owned(),
+        },
     };
     HaltNotice {
         rule_id: halt.rule.as_str().to_owned(),
@@ -119,6 +123,7 @@ fn notice(halt: &Halt, input: &BannerInput<'_>) -> HaltNotice {
             HaltRule::InstanceDrawdown => "Drawdown limit",
             HaltRule::AiSpendDailyCap => "AI daily spend cap",
             HaltRule::AiSpend30Day => "AI 30-day spend limit",
+            HaltRule::Unreconciled { .. } => "Unreconciled state",
         }
         .to_owned(),
         measured: live.map_or_else(|| halt.measured.clone(), percent),
@@ -203,7 +208,9 @@ mod tests {
                 HaltRule::InstanceDailyLoss | HaltRule::AiSpendDailyCap => {
                     ResumeCondition::DailyReset
                 }
-                HaltRule::InstanceDrawdown | HaltRule::AiSpend30Day => ResumeCondition::Operator,
+                HaltRule::InstanceDrawdown
+                | HaltRule::AiSpend30Day
+                | HaltRule::Unreconciled { .. } => ResumeCondition::Operator,
             },
         }
     }

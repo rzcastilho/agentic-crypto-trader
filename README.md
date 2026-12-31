@@ -16,6 +16,9 @@ actrader verify <id> --json    # one document, shaped by the verify-report schem
 actrader record show <id>      # the latest Decision Record: agents, proposal, verdicts, outcome
 actrader record show <id> --id <record-id> [--json]
 actrader dashboard <id>        # reopen a stopped Instance's dashboard, read-only (Ctrl-C to exit)
+actrader start BTC/USDT 1h --fresh                 # paper only: a new Instance and simulated account
+actrader start BTC/USDT 1h --allocation 500 --on-difference resume-previous|start-fresh
+actrader reconcile <id> [--json]  # re-run reconciliation on a running Instance (clears an unsure halt)
 ```
 
 `start` refuses a pair the exchange does not list or does not trade on spot (exit 2, with the
@@ -64,6 +67,62 @@ are unchanged):
 
 A Market header reading `not current` means the snapshot is older than 5 s or its owner is gone.
 The dashboard shows the same fields.
+
+## Restart and recovery
+
+`start` on the same exchange, pair, interval and mode as an earlier Instance **resumes** that
+Instance: same id, position, stops, risk state and simulated account. It does not matter whether
+the earlier process was stopped, killed, crashed or its machine slept. Before the first decision
+cycle recovery reads what the Instance knew, asks the exchange what happened while it was away,
+settles every order that was in flight, and prints a **recovery summary**. A killed process shows as
+`Failed  stopped unexpectedly, offline since …` in `list` and `status` until it is resumed.
+
+The first four lines of the summary are fixed, in this order: `offline:` (when and for how long),
+`position:` (open size, stop and target, confirmed or not), `state:` (Running or Halted, and why)
+and `action needed:` (`none`, or the one thing to do). Detail lines follow: how it stopped, fills
+and stop/target triggers found, orders looked up or cancelled, approvals expired, skipped cycles,
+a daily reset that happened while down and partial records set aside. No cycle is run late and no
+order is placed twice.
+
+| Start | Result |
+|-------|--------|
+| no earlier Instance | a new one |
+| earlier Instance still running | nothing changes, exit 1, the message names its id and dashboard address |
+| earlier Instance not running | resume |
+| `--allocation`, `--profile` or `--strategy-profile` differs from the earlier settings | at a terminal, a question (1 resume with previous settings, 2 start fresh); with no terminal, exit 2 with nothing changed unless `--on-difference resume-previous` or `start-fresh` is given |
+| `--fresh` (paper only; live mode exits 2) | a new Instance and account; the earlier one is marked superseded, its records stay readable and its open position is left behind, not closed |
+
+`--on-difference resume-previous` resumes with the earlier settings and lists the requested values
+that were not applied.
+
+When recovery cannot explain a difference (an order intent it cannot settle, records and exchange
+that disagree, an unreadable state file, a clock behind the last recorded time) the Instance is
+**Halted**: no new entry, any resting stop stays, and an open position without one is sold. The
+message says what failed, what was done and what to do. `resume` does not clear this halt; fix the
+cause and run `actrader reconcile <id>`, or stop the Instance and `start --fresh`.
+
+With no connection at start, the Instance runs with entries held ("reconciliation pending") and
+retries every 15 s. A gap in the 15-second liveness record while running (the machine slept, the
+network dropped) is an **offline period**: the skipped cycles are listed and reconciliation runs
+again before the next cycle. A sibling Instance that stops unexpectedly raises a Warning in the
+account alerts; Instances never touch each other's records.
+
+Recovery never calls a model and runs without any provider, news or notification service. The
+dashboard shows the latest summary on the front page, with a dismiss button and a reconcile button
+for an unsure halt.
+
+### Recovery record files
+
+```text
+<state>/instances/<id>.json                       lifecycle record, schema version 2 (superseded_by, orderly_stop, last_liveness_at, recovery)
+<state>/instances/keys/<hash>.lock                 one owner per exchange, pair, interval and mode
+<state>/records/<id>/venue.jsonl                   simulated venue record: every order the Instance sent and its outcome (0600)
+<state>/records/<id>/liveness/<YYYY-MM-DD>.jsonl   15 s liveness ticks, daily segments (0600)
+<state>/records/<id>/*.quarantine-<ts>             exact bytes of a torn final record, set aside (0600)
+```
+
+`trail.jsonl` is record format 10: it adds the `recovery` entry (the summary), order `intent` and
+`intent_resolved` events and the new skip reasons. Older Instances stay readable.
 
 ## Audit trail
 

@@ -1,0 +1,287 @@
+{
+  "schema_version": 2,
+  "id": "018bcfe5-6800-7000-8000-000000000000",
+  "exchange": "binance",
+  "pair": "BTC/USDT",
+  "interval": "1h",
+  "mode": "paper",
+  "allocation": "1000",
+  "settings": [
+    {
+      "key": "exchange",
+      "label": "exchange",
+      "value": "binance",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "pair",
+      "label": "pair",
+      "value": "BTC/USDT",
+      "source": {
+        "kind": "command_line"
+      }
+    },
+    {
+      "key": "interval",
+      "label": "interval",
+      "value": "1h",
+      "source": {
+        "kind": "command_line"
+      }
+    },
+    {
+      "key": "mode",
+      "label": "mode",
+      "value": "paper",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "allocation",
+      "label": "allocation",
+      "value": "1000",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "port",
+      "label": "port",
+      "value": "auto",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "risk_per_trade",
+      "label": "risk per trade",
+      "value": "1%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "position_value_cap",
+      "label": "position value cap",
+      "value": "100%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "min_reward_to_risk",
+      "label": "minimum reward-to-risk",
+      "value": "1.5",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "liquidity_fraction",
+      "label": "liquidity fraction",
+      "value": "1%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "pair_exposure",
+      "label": "pair exposure",
+      "value": "50%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "placement_window",
+      "label": "placement window",
+      "value": "60s",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "entries_per_day",
+      "label": "entries per day",
+      "value": "4",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "instance_daily_loss",
+      "label": "Instance daily loss",
+      "value": "3%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "instance_drawdown",
+      "label": "Instance drawdown",
+      "value": "8%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "account_daily_loss",
+      "label": "account daily loss",
+      "value": "5%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "account_drawdown",
+      "label": "account drawdown",
+      "value": "10%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "spread_limit",
+      "label": "spread limit",
+      "value": "0.2%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "approval_expiry",
+      "label": "approval expiry",
+      "value": "30m",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "strategy_profile",
+      "label": "strategy profile",
+      "value": "trend_following@1",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.provider",
+      "label": "ai.provider",
+      "value": "anthropic",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.model.standard",
+      "label": "ai.model.standard",
+      "value": "claude-sonnet-5-5",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.model.advanced",
+      "label": "ai.model.advanced",
+      "value": "claude-opus-5-5",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.tier.market_analyst",
+      "label": "tier market_analyst",
+      "value": "standard",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.tier.news_analyst",
+      "label": "tier news_analyst",
+      "value": "standard",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.tier.strategist",
+      "label": "tier strategist",
+      "value": "advanced",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.tier.risk_manager",
+      "label": "tier risk_manager",
+      "value": "advanced",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.price.standard.input_per_mtok",
+      "label": "ai.price.standard.input_per_mtok",
+      "value": "unknown",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.price.standard.output_per_mtok",
+      "label": "ai.price.standard.output_per_mtok",
+      "value": "unknown",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.price.advanced.input_per_mtok",
+      "label": "ai.price.advanced.input_per_mtok",
+      "value": "unknown",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "ai.price.advanced.output_per_mtok",
+      "label": "ai.price.advanced.output_per_mtok",
+      "value": "unknown",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "slippage",
+      "label": "slippage",
+      "value": "0.1%",
+      "source": {
+        "kind": "default"
+      }
+    },
+    {
+      "key": "event_move",
+      "label": "event_move",
+      "value": "3%",
+      "source": {
+        "kind": "default"
+      }
+    }
+  ],
+  "state": "Running",
+  "state_reason": "startup complete",
+  "state_changed_at": "2026-12-30T09:00:00Z",
+  "transitions": [],
+  "dashboard_address": null,
+  "pid": 1,
+  "started_at": "2026-12-30T09:00:00Z",
+  "stopped_at": null,
+  "superseded_by": null,
+  "orderly_stop": null,
+  "last_liveness_at": "2026-12-30T09:00:00Z",
+  "recovery": null
+}

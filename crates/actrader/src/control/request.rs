@@ -86,6 +86,9 @@ pub enum ControlAction {
     ConfigProfileDelete {
         name: String,
     },
+    /// Re-run reconciliation on the running Instance (feature 014, FR-022); the command line and
+    /// the dashboard both send it.
+    Reconcile,
 }
 
 impl ControlAction {
@@ -101,6 +104,7 @@ impl ControlAction {
             Self::RequestCycle => ActionType::RequestCycle,
             Self::ResumeAiSpend { .. } => ActionType::ResumeAiSpend,
             Self::ConfigProfileDelete { .. } => ActionType::ConfigProfileDeleted,
+            Self::Reconcile => ActionType::RerunReconciliation,
         }
     }
 
@@ -110,7 +114,8 @@ impl ControlAction {
             Self::Kill { .. }
             | Self::ResumeKilled { .. }
             | Self::ResumeDrawdown { .. }
-            | Self::ConfigProfileDelete { .. } => true,
+            | Self::ConfigProfileDelete { .. }
+            | Self::Reconcile => true,
             Self::ClosePosition
             | Self::CancelEntry { .. }
             | Self::TightenStop { .. }
@@ -146,6 +151,8 @@ pub enum ActionType {
     AiDailyCapChange,
     /// Body v3: the Operator resumed after an AI spend halt.
     ResumeAiSpend,
+    /// Feature 014: the Operator re-ran reconciliation (`rerun_reconciliation`).
+    RerunReconciliation,
 }
 
 /// A request about the settings, handed to the desk in process (feature 011). Not a

@@ -204,6 +204,8 @@ impl Fold {
             | ExecutionEvent::Residual(_)
             | ExecutionEvent::FlattenAttempt(_)
             | ExecutionEvent::ProtectionRestored(_)
+            | ExecutionEvent::OrderIntent(_)
+            | ExecutionEvent::IntentResolved(_)
             | ExecutionEvent::ActionRefused(_)
             | ExecutionEvent::ActionDiscarded(_) => {}
         }

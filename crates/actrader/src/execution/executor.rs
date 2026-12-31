@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::Costs;
 use super::account::PaperAccount;
-use super::client_id::{ClientOrderId, CycleKey};
+use super::client_id::{IntentPurpose, IntentSpec};
 use super::fill_model::{entry_bound, entry_limit, floor_to, immediate_market_entry, market_exit};
 use super::order::{
     FillDraft, FillTrigger, Liquidity, NewOrder, Order, OrderKind, OrderPurpose, Origin,
@@ -18,7 +18,7 @@ use super::order::{
 use super::position::{Position, PositionSnapshot, RecordRef};
 use crate::approval::request::RequestId;
 use crate::exchange::types::TradingRules;
-use crate::policy::approval::{Approval, action_digest};
+use crate::policy::approval::Approval;
 use crate::policy::input::{Action, ActionType, OrderMethod, Phase};
 
 /// Why the system itself acts without an agent (data-model.md §5).
@@ -167,9 +167,13 @@ pub struct ExecContext<'a> {
     /// The Operator killed the Instance: an entry is refused with [`RefuseReason::Killed`]
     /// before any order request is built (feature 010, research R1).
     pub killed: bool,
-    /// How many Operator or kill sales the task has issued so far; each retried sale of the same
-    /// size gets its own client order id.
+    /// How many exit orders (system, agent, Operator or kill) the position has had so far, rejected
+    /// ones included: the next one's `exit_seq`, so each retried sale gets its own client id. A
+    /// count of what the venue holds, so a restart derives it unchanged (data-model.md §5).
     pub sequence: u32,
+    /// The stored id of the Operator Action that causes an Operator close or a kill sale (§5);
+    /// `None` for everything else.
+    pub cause: Option<Uuid>,
 }
 
 /// What the task applies: the orders to place, in this order, record-before-act each.
@@ -180,16 +184,27 @@ pub enum Effect {
         order: Box<Order>,
         immediate_fill: Option<FillDraft>,
         plan: EntryPlan,
+        intent: IntentSpec,
     },
     /// Place the stop and, beside it, the target as one-cancels-other partners (FR-016, FR-019).
     PlaceProtection {
         stop: Box<Order>,
         target: Option<Box<Order>>,
+        stop_intent: IntentSpec,
+        target_intent: Option<IntentSpec>,
     },
     /// Sell the whole position at market, filled at once (FR-017).
-    ForcedExit { order: Box<Order>, fill: FillDraft },
+    ForcedExit {
+        order: Box<Order>,
+        fill: FillDraft,
+        intent: IntentSpec,
+    },
     /// Sell the whole position at market because its time exit has arrived (FR-018).
-    TimeExit { order: Box<Order>, fill: FillDraft },
+    TimeExit {
+        order: Box<Order>,
+        fill: FillDraft,
+        intent: IntentSpec,
+    },
     /// Replace the resting stop with one at `stop_price` for the same quantity (FR-020).
     TightenStop {
         stop_price: Decimal,
@@ -200,12 +215,14 @@ pub enum Effect {
         order: Box<Order>,
         fill: FillDraft,
         decision_ref: RecordRef,
+        intent: IntentSpec,
     },
     /// The kill switch sells what remains of the position at market (feature 010).
     KillSell {
         order: Box<Order>,
         fill: FillDraft,
         decision_ref: RecordRef,
+        intent: IntentSpec,
     },
     /// Cancel every resting entry order; a filled part stays held and protected (feature 010).
     CancelEntryRemainder { decision_ref: RecordRef },
@@ -221,6 +238,7 @@ pub enum Effect {
         order: Box<Order>,
         fill: FillDraft,
         decision_ref: RecordRef,
+        intent: IntentSpec,
     },
 }
 
@@ -274,13 +292,25 @@ pub fn decide(action: &ExecutableAction, ctx: &ExecContext) -> Result<Vec<Effect
         ExecutableAction::SystemRule {
             rule: SystemRuleKind::ForcedExit { .. },
             ..
-        } => market_sale(ctx, OrderPurpose::ForcedExit, "forced_exit")
-            .map(|(order, fill)| vec![Effect::ForcedExit { order, fill }]),
+        } => market_sale(ctx, OrderPurpose::ForcedExit, "forced_exit").map(
+            |(order, fill, intent)| {
+                vec![Effect::ForcedExit {
+                    order,
+                    fill,
+                    intent,
+                }]
+            },
+        ),
         ExecutableAction::SystemRule {
             rule: SystemRuleKind::TimeExit,
             ..
-        } => market_sale(ctx, OrderPurpose::Exit, "time_exit")
-            .map(|(order, fill)| vec![Effect::TimeExit { order, fill }]),
+        } => market_sale(ctx, OrderPurpose::Exit, "time_exit").map(|(order, fill, intent)| {
+            vec![Effect::TimeExit {
+                order,
+                fill,
+                intent,
+            }]
+        }),
     }
 }
 
@@ -370,13 +400,9 @@ fn decide_approved(
             }),
         _ => None,
     };
-    let client_id = ClientOrderId::derive(
-        ctx.instance,
-        CycleKey::Cycle(cycle_id),
-        &action_digest(action),
-        OrderPurpose::Entry,
-        0,
-    );
+    // The cause is the cycle's Decision Record, stored before this order is requested.
+    let intent = IntentSpec::new(IntentPurpose::Entry, cycle_id.to_string(), 0, cycle_id);
+    let client_id = intent.client_id(ctx.instance);
     let order = Order::new(
         NewOrder {
             order_id: ctx.ids.order,
@@ -413,6 +439,7 @@ fn decide_approved(
         order: Box::new(order),
         immediate_fill,
         plan,
+        intent,
     }])
 }
 
@@ -570,16 +597,33 @@ fn decide_position_action(
         });
     }
     let fill = market_exit(quantity, reference, &ctx.costs, rules);
+    // An Operator close or a kill sale is caused by its Operator Action, an agent exit by the
+    // cycle's Decision Record; `sequence` tells a retried sale from the first (data-model.md §5).
+    let operator = ctx.cause.unwrap_or(cycle_id);
+    let intent = match action.action_type {
+        ActionType::ManualClose => IntentSpec::new(
+            IntentPurpose::ManualClose,
+            operator.to_string(),
+            ctx.sequence,
+            operator,
+        ),
+        ActionType::KillSell => IntentSpec::new(
+            IntentPurpose::KillFlatten,
+            operator.to_string(),
+            ctx.sequence,
+            operator,
+        ),
+        _ => IntentSpec::new(
+            IntentPurpose::Exit,
+            cycle_id.to_string(),
+            ctx.sequence,
+            cycle_id,
+        ),
+    };
     let order = Order::new(
         NewOrder {
             order_id: ctx.ids.order,
-            client_id: ClientOrderId::derive(
-                ctx.instance,
-                CycleKey::Cycle(cycle_id),
-                &action_digest(action),
-                OrderPurpose::Exit,
-                ctx.sequence,
-            ),
+            client_id: intent.client_id(ctx.instance),
             purpose: OrderPurpose::Exit,
             kind: OrderKind::Market,
             entry_method: None,
@@ -606,16 +650,19 @@ fn decide_position_action(
             order,
             fill,
             decision_ref,
+            intent,
         },
         ActionType::KillSell => Effect::KillSell {
             order,
             fill,
             decision_ref,
+            intent,
         },
         _ => Effect::AgentExit {
             order,
             fill,
             decision_ref,
+            intent,
         },
     }])
 }
@@ -632,17 +679,33 @@ fn place_protection(ctx: &ExecContext) -> Result<Vec<Effect>, Rejection> {
         entry_order_id: position.entry_order_id,
     };
     let group = position.target_price.map(|_| ctx.ids.group);
+    // The first stop of a position is a placement; every later generation replaces (amends) it.
+    let stop_intent = IntentSpec::new(
+        if position.protection_generation == 0 {
+            IntentPurpose::StopPlace
+        } else {
+            IntentPurpose::StopAmend
+        },
+        format!("{digest}:{}", position.protection_generation),
+        position.protection_generation,
+        position.entry_order_id,
+    );
+    let target_intent = IntentSpec::new(
+        stop_intent.purpose,
+        format!("{digest}:{}:target", position.protection_generation),
+        position.protection_generation,
+        position.entry_order_id,
+    );
     let build = |purpose, kind, id, limit, stop, reference| {
+        let intent = if purpose == OrderPurpose::ProfitTarget {
+            &target_intent
+        } else {
+            &stop_intent
+        };
         Order::new(
             NewOrder {
                 order_id: id,
-                client_id: ClientOrderId::derive(
-                    ctx.instance,
-                    CycleKey::System,
-                    &digest,
-                    purpose,
-                    position.protection_generation,
-                ),
+                client_id: intent.client_id(ctx.instance),
                 purpose,
                 kind,
                 entry_method: None,
@@ -681,9 +744,12 @@ fn place_protection(ctx: &ExecContext) -> Result<Vec<Effect>, Rejection> {
             price,
         ))
     });
+    let target_intent = target.is_some().then_some(target_intent);
     Ok(vec![Effect::PlaceProtection {
         stop: Box::new(stop),
         target,
+        stop_intent,
+        target_intent,
     }])
 }
 
@@ -695,22 +761,23 @@ fn market_sale(
     ctx: &ExecContext,
     purpose: OrderPurpose,
     rule: &str,
-) -> Result<(Box<Order>, FillDraft), Rejection> {
+) -> Result<(Box<Order>, FillDraft, IntentSpec), Rejection> {
     let Some(position) = ctx.position.filter(|p| p.is_open()) else {
         return Err(Rejection::discarded(DiscardReason::NoPosition));
     };
     let reference = ctx.book.map_or(position.stop_price, |(bid, _)| bid);
     let fill = market_exit(position.quantity, reference, &ctx.costs, ctx.rules);
+    // `position_id:exit_seq`: the system's own exit of this position (data-model.md §5).
+    let intent = IntentSpec::new(
+        IntentPurpose::Exit,
+        format!("{}:{}", position.position_id, ctx.sequence),
+        ctx.sequence,
+        position.entry_order_id,
+    );
     let order = Order::new(
         NewOrder {
             order_id: ctx.ids.order,
-            client_id: ClientOrderId::derive(
-                ctx.instance,
-                CycleKey::System,
-                &position.position_id.to_string(),
-                purpose,
-                position.protection_generation,
-            ),
+            client_id: intent.client_id(ctx.instance),
             purpose,
             kind: OrderKind::Market,
             entry_method: None,
@@ -729,7 +796,7 @@ fn market_sale(
         },
         ctx.now,
     );
-    Ok((Box::new(order), fill))
+    Ok((Box::new(order), fill, intent))
 }
 
 #[cfg(test)]
@@ -832,6 +899,7 @@ mod tests {
                 now: T0,
                 killed: false,
                 sequence: 0,
+                cause: None,
                 ids: FreshIds {
                     order: Uuid::from_u128(10),
                     second: Uuid::from_u128(11),
@@ -848,6 +916,7 @@ mod tests {
                 order,
                 immediate_fill,
                 plan,
+                ..
             }) => (*order, immediate_fill, plan),
             other => panic!("expected an entry, got {other:?}"),
         }
@@ -1070,7 +1139,7 @@ mod tests {
             position_id: Uuid::from_u128(11),
         };
         let effects = fixture.decide(&rule).unwrap();
-        let Some(Effect::PlaceProtection { stop, target }) = effects.into_iter().next() else {
+        let Some(Effect::PlaceProtection { stop, target, .. }) = effects.into_iter().next() else {
             panic!("expected protection");
         };
         let target = target.expect("the proposal has a target");
@@ -1148,7 +1217,7 @@ mod tests {
             position_id: Uuid::from_u128(11),
         };
         let (
-            Some(Effect::PlaceProtection { stop, target }),
+            Some(Effect::PlaceProtection { stop, target, .. }),
             Some(Effect::PlaceProtection { stop: before, .. }),
         ) = (
             fixture.decide(&resize).unwrap().into_iter().next(),
@@ -1171,7 +1240,7 @@ mod tests {
             rule: SystemRuleKind::ConformAfterRuleChange,
             position_id: Uuid::from_u128(11),
         };
-        let Some(Effect::PlaceProtection { stop, target }) =
+        let Some(Effect::PlaceProtection { stop, target, .. }) =
             fixture.decide(&rule).unwrap().into_iter().next()
         else {
             panic!("expected protection");
@@ -1190,7 +1259,7 @@ mod tests {
             },
             position_id: Uuid::from_u128(11),
         };
-        let Some(Effect::ForcedExit { order, fill }) =
+        let Some(Effect::ForcedExit { order, fill, .. }) =
             fixture.decide(&rule).unwrap().into_iter().next()
         else {
             panic!("expected a forced exit");

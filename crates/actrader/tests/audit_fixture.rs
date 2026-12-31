@@ -80,9 +80,9 @@ fn the_fixture_is_unchanged_by_verification() {
 fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tampering() {
     let (_dir, trail, checkpoint) = copy_of_fixture();
     let id = instance_id(&trail);
-    // Entry 7 claims `v` = 10 and carries a field this program has never heard of.
+    // Entry 7 claims `v` = 11 and carries a field this program has never heard of.
     modify_line(&trail, 6, |l| {
-        l.replacen("\"v\":1", "\"v\":10", 1)
+        l.replacen("\"v\":1", "\"v\":11", 1)
             .replace("\"seq\":7,", "\"seq\":7,\"future\":true,")
     });
     let report = verify(&id, &trail, &checkpoint, None);
@@ -90,7 +90,7 @@ fn an_entry_from_a_newer_format_is_a_version_problem_naming_the_entry_not_tamper
     let failure = report.failure.expect("a failure");
     assert_eq!(failure.kind, FailureKind::UnsupportedFormatVersion);
     assert_eq!(failure.position, Some(7));
-    assert_eq!(failure.format_version, Some(10));
+    assert_eq!(failure.format_version, Some(11));
     assert_eq!(report.entries_checked, 6);
 }
 
@@ -1047,4 +1047,621 @@ fn generate_fixtures_v8_to_v9() {
             .append_decision_v6(&record.with_strategy(StrategyChoice::default()))
             .unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format 10 (feature 014, FR-025): restart and recovery. Older files read under format 10, a
+// newer one is refused, and the committed v10 fixtures read back unchanged.
+// ---------------------------------------------------------------------------------------------
+
+/// Where the committed v10 files live: `trail.jsonl`, `checkpoint.json`, `venue.jsonl`,
+/// `liveness/2026-12-30.jsonl`, `instance.json` (Instance record schema 2) and `risk_state.json`
+/// (format 4). Written once by `generate_fixtures_v10` and never rewritten.
+///
+/// `ACTRADER_V10_FIXTURES` points both the generator and the readers elsewhere, to try the
+/// generator out without touching the committed files.
+fn v10_fixture_dir() -> PathBuf {
+    std::env::var_os("ACTRADER_V10_FIXTURES").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit/v10"),
+        PathBuf::from,
+    )
+}
+
+/// A committed v10 file, with a message that says which generator makes it when it is absent.
+fn v10_file(name: &str) -> PathBuf {
+    let path = v10_fixture_dir().join(name);
+    assert!(
+        path.exists(),
+        "{} is not committed yet: run the ignored `generate_fixtures_v10`",
+        path.display()
+    );
+    path
+}
+
+/// A format 9 trail written the way feature 012 wrote it: decisions of format 9, a spend event,
+/// then the older entry kinds. Built here because no v9 fixture is committed.
+fn v9_trail(dir: &Path) -> (PathBuf, PathBuf, InstanceId) {
+    use actrader::agents::strategy_profiles::StrategyChoice;
+    use actrader::audit::checkpoint::Checkpoint;
+    use actrader::audit::record::AiSpendEventEntry;
+    use actrader::audit::spend_entry::SpendEventKind;
+
+    let clock = Arc::new(ManualClock::new(datetime!(2026-12-30 09:00:00 UTC)));
+    let trail = dir.join("trail.jsonl");
+    let checkpoint = dir.join("checkpoint.json");
+    Checkpoint::create_empty(&checkpoint, clock.as_ref()).unwrap();
+    let mut writer = TrailWriter::open(&trail, &checkpoint, clock).unwrap();
+    let ids = SequenceIdGenerator::new();
+    let instance = ids.next_id();
+    for index in 0..2 {
+        let mut record = decision_v6(&ids, instance, index, V2Kind::Declined);
+        record.base.base.versions.record_format = 9;
+        writer
+            .append_decision_v6(&record.with_strategy(StrategyChoice::default()))
+            .unwrap();
+    }
+    writer
+        .append_ai_spend_event(&AiSpendEventEntry::new(
+            ids.next_id(),
+            datetime!(2026-12-30 09:30:00 UTC),
+            SpendEventKind::SettingsAtStart,
+            serde_json::Map::new(),
+            "settings at start",
+        ))
+        .unwrap();
+    (trail, checkpoint, instance)
+}
+
+#[test]
+fn a_format_9_trail_reads_and_verifies_under_format_10_and_keeps_its_bytes() {
+    use actrader::agents::strategy_profiles::StrategyChoice;
+    use actrader::audit::record::{RecoveryEntry, RecoveryEvent, Superseded};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (trail, checkpoint, instance) = v9_trail(dir.path());
+    let before = std::fs::read(&trail).unwrap();
+
+    let report = verify(&instance, &trail, &checkpoint, None);
+    assert_eq!(report.result, VerifyResult::Pass, "{report:#?}");
+    assert_eq!(report.entries_checked, 3);
+    for line in read_lines(&trail) {
+        let envelope = decode_envelope(line.as_bytes()).unwrap();
+        assert_eq!(envelope.v, 9);
+        actrader::audit::formats::decode_entry(&envelope).unwrap();
+    }
+
+    // Format 10 entries follow format 9 ones on the same trail; the older bytes stay as they were.
+    let clock = Arc::new(ManualClock::new(datetime!(2026-12-30 10:00:00 UTC)));
+    let mut writer = TrailWriter::open(&trail, &checkpoint, clock).unwrap();
+    let ids = SequenceIdGenerator::new();
+    writer
+        .append_recovery(&RecoveryEntry::new(
+            ids.next_id(),
+            instance,
+            datetime!(2026-12-30 10:00:00 UTC),
+            RecoveryEvent::Superseded(Superseded { by: ids.next_id() }),
+        ))
+        .unwrap();
+    let mut record = decision_v6(&ids, instance, 2, V2Kind::Declined);
+    record.base.base.versions.record_format = 10;
+    writer
+        .append_decision_v6(&record.with_strategy(StrategyChoice::default()))
+        .unwrap();
+    drop(writer);
+    let after = std::fs::read(&trail).unwrap();
+    assert_eq!(&after[..before.len()], &before[..]);
+    let report = verify(&instance, &trail, &checkpoint, None);
+    assert_eq!(report.result, VerifyResult::Pass, "{report:#?}");
+    assert_eq!(report.entries_checked, 5);
+}
+
+/// A trail of three `recovery` entries to damage.
+fn recovery_trail(dir: &Path) -> (PathBuf, PathBuf, InstanceId) {
+    use actrader::audit::checkpoint::Checkpoint;
+    use actrader::audit::record::{RecoveryEntry, RecoveryEvent, Superseded};
+
+    let clock = Arc::new(ManualClock::new(datetime!(2026-12-30 09:00:00 UTC)));
+    let trail = dir.join("trail.jsonl");
+    let checkpoint = dir.join("checkpoint.json");
+    Checkpoint::create_empty(&checkpoint, clock.as_ref()).unwrap();
+    let mut writer = TrailWriter::open(&trail, &checkpoint, clock).unwrap();
+    let ids = SequenceIdGenerator::new();
+    let instance = ids.next_id();
+    for _ in 0..3 {
+        writer
+            .append_recovery(&RecoveryEntry::new(
+                ids.next_id(),
+                instance,
+                datetime!(2026-12-30 09:00:00 UTC),
+                RecoveryEvent::Superseded(Superseded { by: ids.next_id() }),
+            ))
+            .unwrap();
+    }
+    (trail, checkpoint, instance)
+}
+
+#[test]
+fn an_unknown_event_in_a_format_10_or_older_line_is_unreadable_not_tampering() {
+    use actrader::audit::envelope::Envelope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (trail, checkpoint, instance) = recovery_trail(dir.path());
+    // Entry 2 is resealed with a correct hash and a place in the chain, so only its `event`
+    // is wrong. The third entry then no longer chains, but the second is reported first.
+    let lines = read_lines(&trail);
+    let first = Envelope::parse(&lines[0]).unwrap();
+    let body = Envelope::parse(&lines[1])
+        .unwrap()
+        .entry_bytes()
+        .replace("\"superseded\"", "\"time_travelled\"");
+    let sealed = Envelope::seal(10, 2, EntryKind::Recovery, &first.hash, body).unwrap();
+    modify_line(&trail, 1, |_| sealed.to_line().trim_end().to_owned());
+    let report = verify(&instance, &trail, &checkpoint, None);
+    assert_eq!(report.result, VerifyResult::Fail, "{report:#?}");
+    let failure = report.failure.expect("a failure");
+    assert_eq!(failure.kind, FailureKind::UnreadableEntry, "{failure:?}");
+    assert_eq!(failure.position, Some(2));
+}
+
+#[test]
+fn an_unknown_kind_in_a_format_10_or_older_line_is_unreadable_not_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    let (trail, checkpoint, instance) = recovery_trail(dir.path());
+    modify_line(&trail, 1, |l| {
+        l.replacen("\"kind\":\"recovery\"", "\"kind\":\"time_travel\"", 1)
+    });
+    let report = verify(&instance, &trail, &checkpoint, None);
+    assert_eq!(report.result, VerifyResult::Fail, "{report:#?}");
+    let failure = report.failure.expect("a failure");
+    assert_eq!(failure.kind, FailureKind::UnreadableEntry, "{failure:?}");
+    assert_eq!(failure.position, Some(2));
+}
+
+#[test]
+fn a_line_newer_than_format_10_is_unsupported_even_with_an_unknown_kind_and_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (trail, checkpoint, instance) = recovery_trail(dir.path());
+    modify_line(&trail, 1, |l| {
+        l.replacen("\"v\":10", "\"v\":11", 1)
+            .replacen("\"kind\":\"recovery\"", "\"kind\":\"time_travel\"", 1)
+            .replace("\"superseded\"", "\"time_travelled\"")
+    });
+    let report = verify(&instance, &trail, &checkpoint, None);
+    assert_eq!(report.result, VerifyResult::Fail, "{report:#?}");
+    let failure = report.failure.expect("a failure");
+    assert_eq!(
+        failure.kind,
+        FailureKind::UnsupportedFormatVersion,
+        "{failure:?}"
+    );
+    assert_eq!(failure.position, Some(2));
+    assert_eq!(failure.format_version, Some(11));
+}
+
+// ---- The committed v10 files (made by `generate_fixtures_v10`, task T021) ----------------------
+
+#[test]
+fn the_committed_v10_trail_verifies_unchanged_and_holds_every_format_10_entry() {
+    use actrader::audit::formats::{decode_execution, decode_recovery, decode_recovery_action};
+    use actrader::audit::record::{ExecutionEvent, RecoveryEvent};
+
+    let trail = v10_file("trail.jsonl");
+    let before = std::fs::read(&trail).unwrap();
+    let report = verify(
+        &instance_id(&trail),
+        &trail,
+        &v10_file("checkpoint.json"),
+        None,
+    );
+    assert_eq!(report.result, VerifyResult::Pass, "{report:#?}");
+    assert_eq!(std::fs::read(&trail).unwrap(), before);
+
+    let mut recovery = Vec::new();
+    let (mut intents, mut resolutions, mut actions, mut decisions) = (0, 0, 0, 0);
+    for line in read_lines(&trail) {
+        let envelope = decode_envelope(line.as_bytes()).unwrap();
+        match envelope.kind {
+            EntryKind::Recovery => {
+                recovery.push(decode_recovery(&envelope).unwrap().event.name());
+                if let RecoveryEvent::Summary(summary) = decode_recovery(&envelope).unwrap().event {
+                    assert!(matches!(summary.part, 1 | 2));
+                }
+            }
+            EntryKind::Execution => match decode_execution(&envelope).unwrap().event {
+                ExecutionEvent::OrderIntent(_) => intents += 1,
+                ExecutionEvent::IntentResolved(_) => resolutions += 1,
+                _ => {}
+            },
+            EntryKind::OperatorAction if envelope.v == 10 => {
+                decode_recovery_action(&envelope).unwrap();
+                actions += 1;
+            }
+            EntryKind::Decision => {
+                assert_eq!(
+                    decode_decision_v4(&envelope)
+                        .unwrap()
+                        .base
+                        .base
+                        .versions
+                        .record_format,
+                    envelope.v
+                );
+                decisions += 1;
+            }
+            _ => {}
+        }
+    }
+    for event in ["offline_period", "reconciliation", "summary", "superseded"] {
+        assert!(
+            recovery.contains(&event),
+            "no recovery/{event}: {recovery:?}"
+        );
+    }
+    assert!(
+        intents >= 1 && resolutions >= 1,
+        "{intents} intents, {resolutions} resolutions"
+    );
+    assert!(actions >= 1, "no operator action of body version 4");
+    assert!(decisions >= 1);
+}
+
+#[test]
+fn the_committed_v10_venue_log_and_liveness_segment_verify() {
+    let venue = v10_file("venue.jsonl");
+    assert!(actrader::execution::venue_log::verify_chain(&venue).unwrap() >= 1);
+    let segment = v10_file("liveness/2026-12-30.jsonl");
+    let tail = actrader::recovery::liveness::read_tail(segment.parent().unwrap())
+        .unwrap()
+        .expect("a liveness line");
+    assert_eq!(tail.v, 1);
+}
+
+/// A copy of the committed Instance record as JSON, to edit.
+fn instance_record_json() -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(v10_file("instance.json")).unwrap()).unwrap()
+}
+
+fn write_json(dir: &Path, value: &serde_json::Value) -> PathBuf {
+    let path = dir.join("record.json");
+    std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn the_committed_instance_record_is_schema_2() {
+    let record = actrader::store::read_record(&v10_file("instance.json")).unwrap();
+    assert_eq!(record.schema_version, 2);
+}
+
+#[test]
+fn an_instance_record_of_schema_1_reads_with_the_new_fields_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut json = instance_record_json();
+    let object = json.as_object_mut().unwrap();
+    object.insert("schema_version".into(), 1.into());
+    for key in [
+        "superseded_by",
+        "orderly_stop",
+        "last_liveness_at",
+        "recovery",
+    ] {
+        object.remove(key);
+    }
+    let record = actrader::store::read_record(&write_json(dir.path(), &json)).unwrap();
+    assert!(record.superseded_by.is_none());
+    assert!(record.orderly_stop.is_none());
+    assert!(record.last_liveness_at.is_none());
+    assert!(record.recovery.is_none());
+}
+
+#[test]
+fn an_instance_record_of_schema_3_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut json = instance_record_json();
+    json["schema_version"] = 3.into();
+    let error = actrader::store::read_record(&write_json(dir.path(), &json)).unwrap_err();
+    assert!(error.to_string().contains("schema_version 3"), "{error}");
+}
+
+#[test]
+fn a_risk_state_of_format_3_reads_as_format_4_and_the_committed_one_is_format_4() {
+    use actrader::audit::risk_state_file;
+
+    let committed = risk_state_file::read(v10_fixture_dir().as_path())
+        .unwrap()
+        .expect("a committed risk_state.json");
+    assert_eq!(committed.format, 4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(v10_file("risk_state.json")).unwrap()).unwrap();
+    json["format"] = 3.into();
+    std::fs::write(
+        risk_state_file::file(dir.path()),
+        serde_json::to_vec(&json).unwrap(),
+    )
+    .unwrap();
+    let read = risk_state_file::read(dir.path()).unwrap().unwrap();
+    assert_eq!(read.format, 4);
+    assert_eq!(read.active_halts, committed.active_halts);
+}
+
+/// Writes the committed v10 files (trail, checkpoint, venue log, liveness segment, Instance record
+/// schema 2, risk state format 4). Refuses to overwrite; run `mise run fixtures-audit` once.
+#[test]
+#[ignore = "writes the committed fixture"]
+fn generate_fixtures_v10() {
+    use actrader::agents::strategy_profiles::StrategyChoice;
+    use actrader::audit::checkpoint::Checkpoint;
+    use actrader::audit::record::{
+        DetectedBy, ExecutionEntry, ExecutionEvent, HowGiven, IntentOutcome, IntentPurpose,
+        IntentResolved, OfflinePeriod, OfflineReason, OrderIntent, OrderSide, Reconciliation,
+        ReconciliationStatus, RecoveryAction, RecoveryActionEntry, RecoveryEntry, RecoveryEvent,
+        RecoverySummary, ResolvedBy, SettingNotApplied, StartChoice, StartDifference,
+        SummaryApprovals, SummarySettings, SummarySkipped, Superseded,
+    };
+    use actrader::control::request::Origin;
+    use actrader::domain::state::InstanceState;
+    use actrader::policy::risk_state::InstanceRiskState;
+    use actrader::recovery::liveness::{LivenessKind, LivenessLog};
+    use common::policy::dec;
+    use time::Duration;
+    use uuid::Uuid;
+
+    let dir = v10_fixture_dir();
+    assert!(
+        !dir.join("trail.jsonl").exists(),
+        "{} is committed and must never be rewritten",
+        dir.display()
+    );
+    std::fs::create_dir_all(dir.join("liveness")).unwrap();
+    let at = datetime!(2026-12-30 09:00:00 UTC);
+    let clock = Arc::new(ManualClock::new(at));
+    let trail = dir.join("trail.jsonl");
+    let checkpoint = dir.join("checkpoint.json");
+    Checkpoint::create_empty(&checkpoint, clock.as_ref()).unwrap();
+    let mut writer = TrailWriter::open(&trail, &checkpoint, clock).unwrap();
+    let ids = SequenceIdGenerator::new();
+    let instance = ids.next_id();
+    let later = |minutes: i64| at + Duration::minutes(minutes);
+
+    // A decision of format 10 first: the Instance's first entry names it.
+    let mut record = decision_v6(&ids, instance, 0, V2Kind::Declined);
+    record.base.base.versions.record_format = 10;
+    writer
+        .append_decision_v6(&record.clone().with_strategy(StrategyChoice::default()))
+        .unwrap();
+
+    // An intent and its resolution, as the executor and then recovery write them.
+    let (intent_id, client_id) = (ids.next_id(), "act-0123456789abcdef0123456789abcdef");
+    writer
+        .append_execution(&ExecutionEntry::new(
+            ids.next_id(),
+            instance,
+            later(1),
+            ExecutionEvent::OrderIntent(OrderIntent {
+                intent_id,
+                client_id: client_id.into(),
+                purpose: IntentPurpose::Entry,
+                side: OrderSide::Buy,
+                quantity: dec("0.5"),
+                price: Some(dec("100")),
+                cause_record_id: record.base.base.record_id,
+                cause_seq: 0,
+                at: later(1),
+            }),
+        ))
+        .unwrap();
+    writer
+        .append_execution(&ExecutionEntry::new(
+            ids.next_id(),
+            instance,
+            later(2),
+            ExecutionEvent::IntentResolved(IntentResolved {
+                intent_id,
+                client_id: client_id.into(),
+                outcome: IntentOutcome::NotPlaced,
+                venue_order: None,
+                resolved_by: ResolvedBy::Recovery,
+                at: later(2),
+            }),
+        ))
+        .unwrap();
+
+    // The Operator's start choice, then the recovery entries.
+    writer
+        .append_recovery_action(&RecoveryActionEntry::new(
+            ids.next_id(),
+            instance,
+            Uuid::from_u128(7),
+            Origin::CommandLine,
+            RecoveryAction::StartChoice {
+                choice: StartChoice::ResumePrevious,
+                how_given: HowGiven::Option,
+                differences: vec![StartDifference {
+                    field: "allocation".into(),
+                    previous: "1000".into(),
+                    requested: "500".into(),
+                }],
+                previous_settings: [("allocation".to_owned(), "1000".to_owned())].into(),
+                requested_settings: [("allocation".to_owned(), "500".to_owned())].into(),
+            },
+            later(3),
+        ))
+        .unwrap();
+    let period_id = ids.next_id();
+    let run_id = ids.next_id();
+    let recovery = |event| RecoveryEntry::new(ids.next_id(), instance, later(4), event);
+    for event in [
+        RecoveryEvent::OfflinePeriod(OfflinePeriod {
+            period_id,
+            since: later(-60),
+            until: later(4),
+            duration_s: 3840,
+            reason: OfflineReason::InstanceNotRunning,
+            missed_cycles: 12,
+            detected_by: DetectedBy::Start,
+        }),
+        RecoveryEvent::Reconciliation(Reconciliation {
+            run_id,
+            attempt: 1,
+            status: ReconciliationStatus::Consistent,
+            resolved_intents: vec![],
+            offline_fills: vec![],
+            protection: None,
+            cancelled_orphans: vec![],
+            corrections: vec![],
+            differences: vec![],
+        }),
+        RecoveryEvent::Summary(RecoverySummary {
+            summary_id: ids.next_id(),
+            run_id,
+            how_stopped: "the process ended unexpectedly".into(),
+            offline_period_ref: Some(period_id),
+            state_reached: InstanceState::Running,
+            state_reason: "recovered".into(),
+            position_change: "none".into(),
+            fills_found: vec![],
+            protection: None,
+            orders: vec![],
+            approvals: SummaryApprovals {
+                expired: vec![],
+                cancelled: vec![],
+            },
+            skipped: SummarySkipped {
+                total: 12,
+                first: Some(later(-60)),
+                last: Some(later(-5)),
+                individually_recorded: 12,
+            },
+            settings: SummarySettings {
+                resumed: true,
+                not_applied: vec![SettingNotApplied {
+                    field: "allocation".into(),
+                    requested: "500".into(),
+                    in_force: "1000".into(),
+                }],
+            },
+            reset_while_down: false,
+            partial_records: vec![],
+            unreconciled: vec![],
+            pending: vec![],
+            action_needed: None,
+            part: 1,
+        }),
+        RecoveryEvent::Superseded(Superseded { by: ids.next_id() }),
+    ] {
+        writer.append_recovery(&recovery(event)).unwrap();
+    }
+    drop(writer);
+
+    // The venue log: one accepted entry order.
+    let mut venue = actrader::execution::venue_log::VenueLog::open(
+        &dir.join("venue.jsonl"),
+        actrader::execution::FaultPlan::none(),
+        at,
+    )
+    .unwrap();
+    venue
+        .place(fixture_order(), &fixture_rules(at), at)
+        .unwrap();
+
+    // Three liveness ticks of one process run.
+    let mut liveness = LivenessLog::open(&dir.join("liveness"), Uuid::from_u128(1)).unwrap();
+    for n in 0..3i64 {
+        liveness
+            .append(
+                LivenessKind::Tick,
+                InstanceState::Running,
+                at + Duration::seconds(15 * n),
+                15_000 * n as u64,
+            )
+            .unwrap();
+    }
+
+    // Risk state, format 4.
+    actrader::audit::risk_state_file::write(&dir, &InstanceRiskState::fresh(Some(dec("1000")), at))
+        .unwrap();
+
+    // Instance record, schema 2.
+    let config = actrader::config::ResolvedConfig::with_defaults(
+        "BTC/USDT".parse().unwrap(),
+        actrader::domain::interval::Interval::H1,
+    );
+    let record = actrader::store::Record {
+        schema_version: actrader::store::SCHEMA_VERSION,
+        id: SequenceIdGenerator::new().next_id(),
+        exchange: config.exchange.value,
+        pair: config.pair.value.clone(),
+        interval: config.interval.value,
+        mode: config.mode.value,
+        allocation: config.allocation.value,
+        settings: config.settings(),
+        state: InstanceState::Running,
+        state_reason: "startup complete".to_owned(),
+        state_changed_at: "2026-12-30T09:00:00Z".to_owned(),
+        transitions: Vec::new(),
+        dashboard_address: None,
+        pid: 1,
+        started_at: "2026-12-30T09:00:00Z".to_owned(),
+        stopped_at: None,
+        settings_snapshot: None,
+        superseded_by: None,
+        orderly_stop: None,
+        last_liveness_at: Some("2026-12-30T09:00:00Z".to_owned()),
+        recovery: None,
+    };
+    std::fs::write(
+        dir.join("instance.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+}
+
+fn fixture_rules(at: time::OffsetDateTime) -> actrader::exchange::types::TradingRules {
+    use actrader::exchange::types::{FeeSchedule, FeeSource, TradingRules};
+    let dec = |text: &str| -> rust_decimal::Decimal { text.parse().unwrap() };
+    TradingRules {
+        pair: "BTC/USDT".parse().unwrap(),
+        price_increment: dec("0.01"),
+        quantity_increment: dec("0.001"),
+        min_order_size: dec("0.001"),
+        max_order_size: dec("100"),
+        min_order_value: dec("10"),
+        fees: FeeSchedule {
+            maker: dec("0.001"),
+            taker: dec("0.002"),
+            source: FeeSource::ExchangeDefaultTier,
+        },
+        fetched_at: at,
+    }
+}
+
+fn fixture_order() -> actrader::execution::Order {
+    use actrader::execution::{
+        ClientOrderId, IntentPurpose, NewOrder, Order, OrderKind, OrderPurpose, Origin,
+    };
+    let dec = |text: &str| -> rust_decimal::Decimal { text.parse().unwrap() };
+    Order::new(
+        NewOrder {
+            order_id: uuid::Uuid::from_u128(1),
+            client_id: ClientOrderId::derive("instance", "cause-1", IntentPurpose::Entry, 0),
+            purpose: OrderPurpose::Entry,
+            kind: OrderKind::Limit,
+            entry_method: None,
+            limit_price: Some(dec("100")),
+            bound_price: None,
+            stop_price: None,
+            reference_price: dec("100"),
+            quantity: dec("0.5"),
+            origin: Origin::SystemRule {
+                rule: "fixture".into(),
+                entry_order_id: uuid::Uuid::from_u128(99),
+            },
+            oco_group: None,
+            window_ends_at: None,
+            reservation: rust_decimal::Decimal::ZERO,
+        },
+        datetime!(2026-12-30 09:00:00 UTC),
+    )
 }
