@@ -401,7 +401,11 @@ pub(super) async fn settings(
             .collect(),
         _ => Vec::new(),
     };
-    let body = render(&page, &ids);
+    let body = render(
+        &page,
+        &ids,
+        &super::notifications::sections(&app, page.controls),
+    );
     html_reply(&method, StatusCode::OK, html::page(&shell, &body))
 }
 
@@ -426,7 +430,7 @@ fn row_label(key: &str, label: &str, tier_help_given: &mut bool) -> String {
     }
 }
 
-fn render(page: &Page, ids: &[Uuid]) -> String {
+fn render(page: &Page, ids: &[Uuid], notifications: &str) -> String {
     let mut out = String::new();
     out.push_str("<main class=\"settings\" data-controls=\"");
     out.push_str(if page.controls { "true" } else { "false" });
@@ -599,7 +603,9 @@ fn render(page: &Page, ids: &[Uuid]) -> String {
             esc(value.as_str().unwrap_or_default())
         ));
     }
-    out.push_str("</ul>\n</section>\n<section id=\"history\">\n<h2>History</h2>\n<ol>\n");
+    out.push_str("</ul>\n</section>\n");
+    out.push_str(notifications);
+    out.push_str("<section id=\"history\">\n<h2>History</h2>\n<ol>\n");
     for entry in page.history_json()["entries"]
         .as_array()
         .into_iter()

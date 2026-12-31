@@ -529,3 +529,114 @@ fn run(
         }
     }
 }
+
+// ---- the account log (feature 013, contracts/account-store.md) ----
+
+/// SHA-256 (lower-case hex) of one account-log line without its newline: the `prev` of the next.
+pub fn line_hash(line: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    Sha256::digest(line.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// What is wrong with the account log, first finding only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountLogFailure {
+    /// A line is not a valid entry.
+    Unreadable,
+    /// A line was written by a newer format version.
+    NewerFormat { version: u32 },
+    /// An entry is missing, inserted or out of order (`seq` is not the previous plus one).
+    SequenceGap,
+    /// The previous-entry hash does not match: content altered.
+    ChainBroken,
+    /// The last line was only partly written.
+    PartialFinalLine,
+}
+
+impl AccountLogFailure {
+    pub fn phrase(&self) -> String {
+        match self {
+            Self::Unreadable => "entry cannot be read".into(),
+            Self::NewerFormat { version } => format!(
+                "written by a newer account-log format (v{version}) that this version cannot read - this is not tampering"
+            ),
+            Self::SequenceGap => "an entry is missing or out of order (sequence gap)".into(),
+            Self::ChainBroken => "content altered (hash chain broken)".into(),
+            Self::PartialFinalLine => "final entry was only partly written (probable crash)".into(),
+        }
+    }
+}
+
+/// The result of checking the account log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountLogReport {
+    /// Entries that passed every check before the first finding.
+    pub entries_checked: u64,
+    /// 1-based line of the first finding.
+    pub failure: Option<(u64, AccountLogFailure)>,
+}
+
+/// Check the chain and sequence of the account log at `path`, read-only. A missing file is an
+/// empty log that passes.
+pub fn verify_account_log(path: &Path) -> io::Result<AccountLogReport> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(AccountLogReport {
+                entries_checked: 0,
+                failure: None,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let mut reader = BufReader::with_capacity(READ_BUFFER, file);
+    let mut prev = GENESIS_PREV.to_owned();
+    let mut checked = 0u64;
+    let mut raw = String::new();
+    loop {
+        raw.clear();
+        if reader.read_line(&mut raw)? == 0 {
+            break;
+        }
+        let number = checked + 1;
+        let fail = |f| {
+            Ok(AccountLogReport {
+                entries_checked: checked,
+                failure: Some((number, f)),
+            })
+        };
+        let Some(line) = raw.strip_suffix('\n') else {
+            return fail(AccountLogFailure::PartialFinalLine);
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return fail(AccountLogFailure::Unreadable);
+        };
+        let version = value["v"].as_u64().unwrap_or(0);
+        if version > 1 {
+            return fail(AccountLogFailure::NewerFormat {
+                version: u32::try_from(version).unwrap_or(u32::MAX),
+            });
+        }
+        if version < 1 || value["prev"].as_str().is_none() || value["kind"].as_str().is_none() {
+            return fail(AccountLogFailure::Unreadable);
+        }
+        if value["seq"].as_u64() != Some(number) {
+            return fail(AccountLogFailure::SequenceGap);
+        }
+        if value["prev"].as_str() != Some(prev.as_str()) {
+            return fail(AccountLogFailure::ChainBroken);
+        }
+        prev = line_hash(line);
+        checked += 1;
+    }
+    Ok(AccountLogReport {
+        entries_checked: checked,
+        failure: None,
+    })
+}

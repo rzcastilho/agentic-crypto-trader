@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod alerts;
 pub mod approval;
 pub mod audit;
 pub mod cli;
@@ -13,10 +14,13 @@ pub mod error;
 pub mod exchange;
 pub mod execution;
 pub mod gateway;
+pub mod health;
 pub mod ids;
 pub mod instance;
 pub mod market;
 pub mod news;
+pub mod notify;
+pub mod outcomes;
 pub mod output;
 pub mod paths;
 pub mod policy;

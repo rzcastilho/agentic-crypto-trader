@@ -1224,6 +1224,257 @@ pub fn with_ai_json(status: &str, reported: Option<&Reported>) -> String {
     document(&value)
 }
 
+/// The account's alerts as `status` shows them (feature 013, contracts/cli.md): active counts per
+/// severity, how many were raised since the Operator last opened the alert centre, and the
+/// Action-required alerts nobody has acknowledged yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertsView {
+    action_required: u64,
+    warning: u64,
+    info: u64,
+    since_last_visit: u64,
+    needs_attention: Vec<AttentionRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttentionRow {
+    alert_id: String,
+    alert_type: &'static str,
+    raised_at: time::OffsetDateTime,
+    label: Option<String>,
+}
+
+impl AlertsView {
+    /// Fold the account log at `path` without locking, creating or appending to it; a missing
+    /// log is an empty account.
+    pub fn read(path: &std::path::Path) -> Result<Self, crate::alerts::store::StoreError> {
+        crate::alerts::store::AccountStore::read_state(path).map(|state| Self::of(&state))
+    }
+
+    pub fn of(state: &crate::alerts::fold::AccountState) -> Self {
+        use crate::alerts::Severity;
+        use crate::alerts::fold::AlertState;
+        let mut view = Self {
+            action_required: 0,
+            warning: 0,
+            info: 0,
+            since_last_visit: 0,
+            needs_attention: Vec::new(),
+        };
+        for alert in state.alerts_in_order() {
+            if state
+                .settings
+                .last_visit_at
+                .is_none_or(|visit| alert.raised_at > visit)
+            {
+                view.since_last_visit += 1;
+            }
+            if !alert.is_active() {
+                continue;
+            }
+            match alert.severity {
+                Severity::ActionRequired => view.action_required += 1,
+                Severity::Warning => view.warning += 1,
+                Severity::Info => view.info += 1,
+            }
+            if alert.severity == Severity::ActionRequired && alert.state() == AlertState::Active {
+                let label = alert.instance_label.as_ref().and_then(|l| {
+                    let field = |name: &str| l.get(name).and_then(|v| v.as_str());
+                    Some(format!("{} {}", field("pair")?, field("mode")?))
+                });
+                view.needs_attention.push(AttentionRow {
+                    alert_id: alert.alert_id.to_string(),
+                    alert_type: alert.key.alert_type.name(),
+                    raised_at: alert.raised_at,
+                    label,
+                });
+            }
+        }
+        view
+    }
+
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.action_required > 0 {
+            parts.push(format!("{} action required", self.action_required));
+        }
+        if self.warning > 0 {
+            parts.push(plural(self.warning, "warning", "warnings"));
+        }
+        if self.info > 0 {
+            parts.push(format!("{} info", self.info));
+        }
+        let active = if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join(", ")
+        };
+        format!(
+            "Alerts: {active} active ({} since last visit)\n",
+            self.since_last_visit
+        )
+    }
+
+    /// The `Alerts:` line and one line per alert that needs attention.
+    pub fn text(&self) -> String {
+        let mut out = self.summary();
+        for row in &self.needs_attention {
+            let _ = write!(
+                out,
+                "  {}  {}  {}",
+                crate::alerts::Severity::ActionRequired,
+                row.alert_type.replace('_', " "),
+                local_at(row.raised_at),
+            );
+            if let Some(label) = &row.label {
+                let _ = write!(out, "  ({})", escape_controls(label));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "action_required": self.action_required,
+            "warning": self.warning,
+            "info": self.info,
+            "since_last_visit": self.since_last_visit,
+            "needs_attention": self.needs_attention.iter().map(|row| serde_json::json!({
+                "alert_id": row.alert_id,
+                "type": row.alert_type,
+                "raised_at": format_rfc3339(row.raised_at),
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// `status` with the alerts block before `Started:`.
+pub fn with_alerts_text(status: &str, alerts: &AlertsView) -> String {
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}Started:   ", alerts.text()),
+        1,
+    )
+}
+
+/// `status --json` with the additive top-level `alerts` object.
+pub fn with_alerts_json(status: &str, alerts: &AlertsView) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["alerts"] = alerts.json();
+    document(&value)
+}
+
+/// The notification channel and its delivery state as `status` shows them (feature 013,
+/// contracts/cli.md): whether a destination is configured (only its masked form), which process
+/// sends, how many notifications wait, and the current delivery failure if any. Read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationsView(crate::dashboard::notifications::NotificationSummary);
+
+impl NotificationsView {
+    /// Fold the account log at the store file and read the destination from the secret store and
+    /// `env` (the value of `ACTRADER_NOTIFICATION_DESTINATION`). Nothing is locked, created or
+    /// appended; a missing log is an empty account.
+    pub fn read(
+        paths: &crate::paths::Paths,
+        env: Option<std::ffi::OsString>,
+    ) -> Result<Self, crate::alerts::store::StoreError> {
+        let state = crate::alerts::store::AccountStore::read_state(&paths.account_store_file())?;
+        let channel = crate::notify::destination::resolve(paths, env).status();
+        Ok(Self(
+            crate::dashboard::notifications::NotificationSummary::of(&state, channel),
+        ))
+    }
+
+    /// The `Notifications:` line, and a second line while delivery is failing.
+    pub fn text(&self) -> String {
+        escape_controls(&self.0.line())
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        self.0.cli_json()
+    }
+}
+
+/// `status` with the notifications block after the alerts block, before `Started:`.
+pub fn with_notifications_text(status: &str, notifications: &NotificationsView) -> String {
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}Started:   ", notifications.text()),
+        1,
+    )
+}
+
+/// `status --json` with the additive top-level `notifications` object.
+pub fn with_notifications_json(status: &str, notifications: &NotificationsView) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["notifications"] = notifications.json();
+    document(&value)
+}
+
+/// The health panel as `status` shows it (feature 013, FR-032, contracts/cli.md): what the stored
+/// records show of the seven items. Live request outcomes are not available to a separate process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthView(crate::health::HealthReport);
+
+impl HealthView {
+    /// Build from the account log, the Instance's market snapshot and the channel configuration.
+    /// Read-only: nothing is locked, created or appended.
+    pub fn read(
+        paths: &crate::paths::Paths,
+        instance: crate::ids::InstanceId,
+        paper: bool,
+        channel_configured: bool,
+    ) -> Result<Self, crate::alerts::store::StoreError> {
+        let state = crate::alerts::store::AccountStore::read_state(&paths.account_store_file())?;
+        let collector = crate::health::collect::HealthCollector::new(
+            std::sync::Arc::new(crate::clock::SystemClock),
+            paths.market_file(&instance),
+            paper,
+        );
+        Ok(Self(collector.report_offline(&state, channel_configured)))
+    }
+
+    /// The `Health:` block, one line per item with symbol and text.
+    pub fn text(&self) -> String {
+        let mut out = String::from("Health:\n");
+        for r in &self.0.items {
+            let _ = writeln!(
+                out,
+                "  {} {:<18} {}: {}",
+                r.status.symbol(),
+                r.item.label(),
+                r.status.text(),
+                escape_controls(&r.figure)
+            );
+        }
+        out
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        self.0.to_json()
+    }
+}
+
+/// `status` with the health block before `Started:`.
+pub fn with_health_text(status: &str, health: &HealthView) -> String {
+    status.replacen(
+        "\nStarted:   ",
+        &format!("\n{}Started:   ", health.text()),
+        1,
+    )
+}
+
+/// `status --json` with the additive top-level `health` object.
+pub fn with_health_json(status: &str, health: &HealthView) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(status).expect("status is a JSON document");
+    value["health"] = health.json();
+    document(&value)
+}
+
 /// The `Agent warnings:` line of `status`; nothing while no control attempt was ignored.
 pub fn agent_warnings_line(warnings: &AgentWarnings) -> String {
     let attempts = &warnings.ignored_control_attempts;
@@ -3749,5 +4000,39 @@ mod tests {
             .zip(bid)
             .map(|(p, bid)| PositionValuation::of(p, bid));
         assert!(valuation.is_none());
+    }
+
+    #[test]
+    fn the_notifications_block_shows_only_the_masked_destination_and_never_appends() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = crate::paths::Paths::from_home(home.path());
+        let url = "https://hooks.example.test/services/SECRET-TOKEN-71f3";
+
+        let configured = NotificationsView::read(&paths, Some(url.into())).unwrap();
+        let json = configured.json();
+        assert_eq!(json["configured"], true);
+        assert_eq!(json["masked"], "…71f3");
+        assert_eq!(json["pending"], 0);
+        assert!(json["failure"].is_null() && json["sender_instance"].is_null());
+        let status = with_notifications_json("{\"state\":\"Running\"}", &configured);
+        assert!(status.contains("\"notifications\"") && !status.contains("SECRET-TOKEN"));
+        let text = with_notifications_text("Instance\nStarted:   now\n", &configured);
+        assert!(
+            text.contains("\nNotifications: configured (…71f3), nothing sent yet\nStarted:   now"),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET-TOKEN"));
+
+        let none = NotificationsView::read(&paths, None).unwrap();
+        assert_eq!(none.json()["configured"], false);
+        assert!(none.json().get("masked").is_none());
+        assert_eq!(
+            none.text(),
+            "Notifications: No channel configured; alerts are shown in the dashboard only\n"
+        );
+        assert!(
+            !paths.account_store_file().exists(),
+            "a read creates nothing"
+        );
     }
 }

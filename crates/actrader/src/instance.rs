@@ -12,6 +12,9 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::alerts::evaluator::{AlertEvaluator, SnapshotProvider};
+use crate::alerts::sources::SourceSnapshot;
+use crate::alerts::store::AccountStore;
 use crate::approval::desk::{ApprovalDesk, DeskConfig, DeskHandle};
 use crate::approval::recheck::LiveRecheck;
 use crate::approval::threshold::RandomTokenSource;
@@ -30,6 +33,7 @@ use crate::control::request::ControlStatus;
 use crate::control::validate::{ControlFacts, DailyHaltFacts};
 use crate::dashboard;
 use crate::dashboard::activity::{ActivityKind, ActivityLog, ActivitySink};
+use crate::dashboard::alerts_page::AlertsHandle;
 use crate::dashboard::guard::{Guard, OsSecretSource, SessionSecret};
 use crate::domain::pair::Pair;
 use crate::domain::state::InstanceState;
@@ -37,6 +41,7 @@ use crate::error::AppError;
 use crate::exchange::ExchangeAdapter;
 use crate::execution::task::{CycleTrigger, ExecutionHandle, HaltFn};
 use crate::execution::{ExecutionConfig, FaultPlan};
+use crate::health::collect::HealthCollector;
 use crate::ids::IdGenerator;
 use crate::market::driver::{DriverConfig, MarketDriver, SharedMarket, Stage, StartError};
 use crate::market::matching::close_matches;
@@ -196,6 +201,12 @@ pub struct Started {
     oplog: Oplog,
     /// SIGINT and SIGTERM, registered before the Instance reports Running so no signal is missed.
     signals: Option<(Signal, Signal)>,
+    /// The alert evaluator (feature 013): reads views of the Instance, writes only the account
+    /// store. Ended on stop.
+    alerts: Option<(tokio::sync::watch::Sender<bool>, JoinHandle<()>)>,
+    /// The notification sender candidate (feature 013): sends only while it holds the sender
+    /// lock; ended on stop, which releases the lock.
+    sender: Option<(tokio::sync::watch::Sender<bool>, JoinHandle<()>)>,
 }
 
 impl Started {
@@ -348,6 +359,14 @@ impl Started {
         // A position stays open as recorded, with its stop and target; it is no longer watched.
         if let Some((execution, _)) = &self.execution {
             execution.stop_monitoring().await;
+        }
+        if let Some((end, task)) = self.alerts {
+            let _ = end.send(true);
+            let _ = task.await;
+        }
+        if let Some((end, task)) = self.sender {
+            let _ = end.send(true);
+            let _ = task.await;
         }
         self.market.stop().await;
         self.retention.abort();
@@ -638,6 +657,46 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
         Arc::clone(&deps.clock),
     );
     let live_text_routes = control_routes.clone();
+    // The account alert store is shared by every Instance of the data directory; an Instance
+    // that cannot open it runs without alerts and says so (FR-034 covers a later write failure).
+    let account_store = match AccountStore::open(&deps.paths, Arc::clone(&deps.clock)) {
+        Ok(store) => Some(Arc::new(store)),
+        Err(error) => {
+            tracing::warn!(%error, "the account alert store cannot be opened; alerts are off");
+            None
+        }
+    };
+    // The health panel reads what the Instance already measures (feature 013, US6): request
+    // outcomes of the exchange and the model gateway, the market snapshot, and the account fold.
+    let channel_source: Arc<dyn crate::notify::channel::ChannelSource> = Arc::new(
+        crate::notify::destination::SecretChannelSource::new(deps.paths.clone()),
+    );
+    let health = {
+        let adapter = Arc::clone(&exchange);
+        let mut collector = HealthCollector::new(
+            Arc::clone(&deps.clock),
+            deps.paths.market_file(&owned.snapshot().id),
+            config.mode.value == crate::domain::mode::Mode::Paper,
+        )
+        .with_exchange(exchange.outcomes(), Arc::new(move || adapter.health()));
+        if let Some(team) = &deps.agents {
+            collector = collector.with_ai(team.gateway.request_outcomes());
+        }
+        if let Some(store) = &account_store {
+            collector =
+                collector.with_account(Arc::clone(store), Some(Arc::clone(&channel_source)));
+        }
+        Arc::new(collector)
+    };
+    let alerts_handle = account_store.as_ref().map(|store| {
+        AlertsHandle::new(
+            Arc::clone(store),
+            Arc::clone(&deps.ids),
+            owned.snapshot().id.to_string(),
+        )
+        .with_channel(Arc::clone(&channel_source), &deps.paths)
+        .with_health(Arc::clone(&health))
+    });
     match serve(
         &owned,
         listener,
@@ -649,6 +708,7 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
         activity,
         desk_handle.clone(),
         control_routes,
+        alerts_handle,
     ) {
         Ok((shutdown, server)) => {
             let mut driver_config = DriverConfig::new(
@@ -951,6 +1011,22 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
             }
             let retention = spawn_retention(market_dir, interval, Arc::clone(&deps.clock), &oplog);
             let desk = Some((desk_handle, DeskTask(desk_task)));
+            let sender_store = account_store.clone();
+            let alerts = account_store.map(|store| {
+                spawn_alert_evaluator(
+                    store,
+                    deps,
+                    config,
+                    owned.snapshot().id,
+                    execution
+                        .as_ref()
+                        .map(|(handle, _)| Arc::clone(handle.risk())),
+                    Arc::clone(&health),
+                )
+            });
+            let sender = sender_store.map(|store| {
+                spawn_notification_sender(store, deps, owned.snapshot().id, address, health)
+            });
             Ok(Started {
                 owned,
                 address,
@@ -967,6 +1043,8 @@ pub async fn start_with_audit_faults<E: ExchangeAdapter>(
                 availability,
                 oplog,
                 signals,
+                alerts,
+                sender,
             })
         }
         Err(cause) => {
@@ -1511,6 +1589,7 @@ fn serve(
     activity: ActivityLog,
     desk: DeskHandle,
     control: dashboard::control::ControlRoutes,
+    alerts: Option<AlertsHandle>,
 ) -> Result<Serving, String> {
     if let Some(cause) = fault {
         return Err(cause.to_owned());
@@ -1527,7 +1606,7 @@ fn serve(
         Some(desk),
     );
     let guard = Guard::new(port, SessionSecret::generate(&OsSecretSource));
-    let app = dashboard::router_with_control(source, guard, Some(control));
+    let app = dashboard::router_with_alerts(source, guard, Some(control), alerts);
     let (tx, rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -1537,6 +1616,111 @@ fn serve(
             .await
     });
     Ok((tx, server))
+}
+
+/// Start the alert evaluator of this Instance (feature 013, FR-004: it is handed read-only
+/// views and nothing that can place an order, stop, halt or decide an approval).
+fn spawn_alert_evaluator(
+    store: Arc<AccountStore>,
+    deps: &Deps,
+    config: &ResolvedConfig,
+    instance_id: crate::ids::InstanceId,
+    risk: Option<crate::execution::task::RiskStateHandle>,
+    health: Arc<HealthCollector>,
+) -> (tokio::sync::watch::Sender<bool>, JoinHandle<()>) {
+    let trail = deps.paths.trail_file(&instance_id);
+    let mode = config.mode.value;
+    let pair = config.pair.value.to_string();
+    let label = serde_json::json!({
+        "name": instance_id.to_string(),
+        "mode": mode.to_string(),
+        "pair": pair,
+    });
+    let market_file = deps.paths.market_file(&instance_id);
+    let clock = Arc::clone(&deps.clock);
+    // The monotonic reading at which the market data was first seen stale, while it stays stale.
+    let stale_since: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+    let provider: SnapshotProvider = Arc::new(move || {
+        let mut snapshot = SourceSnapshot::new(instance_id, pair.clone(), Some(label.clone()));
+        let now = clock.monotonic();
+        let stale = crate::market::snapshot::read(&market_file)
+            .ok()
+            .flatten()
+            .is_some_and(|view| {
+                clock.now() - view.written_at > crate::store::MARKET_CURRENT_WITHIN
+            });
+        let mut since = stale_since.lock().unwrap_or_else(|e| e.into_inner());
+        *since = stale.then(|| since.unwrap_or(now));
+        if let Some(since) = *since {
+            snapshot
+                .stale_data
+                .push(crate::alerts::sources::StaleReading {
+                    kind: "market".to_owned(),
+                    stale_for: now.saturating_sub(since),
+                });
+        }
+        drop(since);
+        snapshot.set_health(&health.report());
+        if let Ok(fold) = crate::approval::fold::fold_trail(&trail, mode) {
+            snapshot = snapshot.with_approvals(&fold);
+        }
+        if let Ok(fold) = crate::control::fold::fold_trail(&trail) {
+            snapshot = snapshot.with_control(&fold);
+        }
+        if let Some(risk) = &risk {
+            let state = risk.lock().unwrap_or_else(|e| e.into_inner());
+            snapshot = snapshot.with_risk_state(&state);
+        }
+        snapshot
+    });
+    let others = crate::store::Store::new(deps.paths.clone(), Arc::clone(&deps.clock));
+    let others_running: crate::alerts::evaluator::OthersRunning = Arc::new(move || {
+        others.list().is_ok_and(|listing| {
+            listing.records.iter().any(|r| {
+                r.id != instance_id
+                    && matches!(
+                        r.state,
+                        InstanceState::Starting | InstanceState::Running | InstanceState::Halted
+                    )
+            })
+        })
+    });
+    let evaluator = AlertEvaluator::new(
+        store,
+        Arc::clone(&deps.clock),
+        Arc::clone(&deps.ids),
+        instance_id,
+        provider,
+    )
+    .with_others_running(others_running);
+    let (end, shutdown) = tokio::sync::watch::channel(false);
+    (end, tokio::spawn(evaluator.run(shutdown)))
+}
+
+/// Start the notification sender candidate of this Instance (feature 013, FR-037): one process of
+/// the data directory holds the sender lock and delivers; the others retry the lock. It reads the
+/// destination again at every tick and holds no handle on the decision path (FR-017).
+fn spawn_notification_sender(
+    store: Arc<AccountStore>,
+    deps: &Deps,
+    instance_id: crate::ids::InstanceId,
+    address: SocketAddr,
+    health: Arc<HealthCollector>,
+) -> (tokio::sync::watch::Sender<bool>, JoinHandle<()>) {
+    let sender = crate::notify::sender::Sender::new(
+        store,
+        Arc::clone(&deps.clock),
+        Arc::clone(&deps.ids),
+        instance_id,
+        Arc::new(crate::notify::destination::SecretChannelSource::new(
+            deps.paths.clone(),
+        )),
+        deps.paths.clone(),
+        format!("http://{address}"),
+    )
+    .with_health_source(Arc::new(move || health.measure()));
+    let (end, shutdown) = tokio::sync::watch::channel(false);
+    (end, tokio::spawn(sender.run(shutdown)))
 }
 
 fn register_signals() -> Option<(Signal, Signal)> {

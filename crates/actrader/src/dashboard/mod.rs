@@ -29,14 +29,17 @@ use html::esc;
 use source::DashboardSource;
 
 pub mod activity;
+pub mod alerts_page;
 pub mod approval_view;
 pub mod chart;
 pub mod control;
 pub mod costs_page;
 pub mod glossary;
 pub mod guard;
+pub mod health_panel;
 pub mod html;
 pub mod instance_page;
+pub mod notifications;
 mod record_view;
 pub mod risk_panel;
 pub mod settings_page;
@@ -113,9 +116,21 @@ pub fn router_with_control(
     guard: Guard,
     control: Option<control::ControlRoutes>,
 ) -> Router {
+    router_with_alerts(source, guard, control, None)
+}
+
+/// [`router_with_control`] with the account alert log (feature 013) behind the alert centre; without
+/// it the alert routes answer `503` and the Instance page shows no counts.
+pub fn router_with_alerts(
+    source: DashboardSource,
+    guard: Guard,
+    control: Option<control::ControlRoutes>,
+    alerts: Option<alerts_page::AlertsHandle>,
+) -> Router {
     let secret = guard.secret().expose_hex();
     let app = App {
         control,
+        alerts,
         source,
         session_id: Arc::from(session_id(&secret)),
         session: Arc::from(secret),
@@ -130,6 +145,25 @@ pub fn router_with_control(
         .route("/api/approval/{request_id}/reject", post(api_reject))
         .route("/api/control/{action}/preview", post(control::preview))
         .route("/api/control/{action}", post(control::act))
+        .route("/alerts", get(alerts_page::alerts))
+        .route("/alerts/{alert_id}", get(alerts_page::alert_detail))
+        .route("/api/alerts", get(alerts_page::api_alerts))
+        .route("/api/health", get(health_panel::api_health))
+        .route(
+            "/api/alerts/{alert_id}/acknowledge",
+            post(alerts_page::acknowledge),
+        )
+        .route("/api/alerts/{alert_id}/dismiss", post(alerts_page::dismiss))
+        .route("/api/notifications/status", get(notifications::api_status))
+        .route("/api/notifications/test", post(notifications::send_test))
+        .route(
+            "/api/settings/notify.min_severity",
+            post(notifications::set_min_severity),
+        )
+        .route(
+            "/api/settings/notify.summary_hour",
+            post(notifications::set_summary_hour),
+        )
         .route("/costs", any(costs_page::costs))
         .route("/api/costs", get(costs_page::api_costs))
         .route("/settings", any(settings_page::settings))
@@ -154,6 +188,8 @@ pub fn router_with_control(
 struct App {
     /// The Operator control routes; `None` where no Instance runs behind the dashboard.
     control: Option<control::ControlRoutes>,
+    /// The account alert log behind the alert centre (feature 013); `None` where there is none.
+    alerts: Option<alerts_page::AlertsHandle>,
     source: DashboardSource,
     session: Arc<str>,
     /// The opaque id of this dashboard session recorded with Operator actions: a prefix of the
@@ -1034,7 +1070,7 @@ async fn record_live(State(app): State<App>, Path(record_id): Path<String>) -> R
 
 async fn events(State(app): State<App>) -> Response {
     let settings = app.control.as_ref().map(|c| c.settings_events());
-    match sse::events(app.source, settings) {
+    match sse::events(app.source, settings, app.alerts) {
         Some(stream) => axum::response::IntoResponse::into_response(stream),
         None => not_found().await,
     }
@@ -1113,7 +1149,23 @@ async fn root(
                             };
                             let legacy =
                                 legacy_sections(&record, market.as_ref(), Some(&audit), false);
-                            instance_page::render(&state, &app.session, &legacy)
+                            instance_page::render(
+                                &state,
+                                &app.session,
+                                &legacy,
+                                &format!(
+                                    "{}{}",
+                                    alerts_page::summary_line(
+                                        app.alerts.as_ref().and_then(|a| a.counts()),
+                                    ),
+                                    health_panel::section(
+                                        app.alerts
+                                            .as_ref()
+                                            .and_then(|a| a.health_report())
+                                            .as_ref(),
+                                    ),
+                                ),
+                            )
                         }
                         None => {
                             let record = app.source.record();

@@ -823,6 +823,57 @@
       if (state) { apply(state); }
     });
     source.addEventListener('heartbeat', seen);
+    source.addEventListener('alerts', function (event) {
+      var data = parse(event);
+      seen();
+      if (!data || !data.counts) { return; }
+      setField('alerts-action-required', data.counts.action_required);
+      setField('alerts-warning', data.counts.warning);
+      setField('count-action-required', data.counts.action_required);
+      setField('count-warning', data.counts.warning);
+      setField('count-info', data.counts.info);
+    });
+    // The health panel follows the `health` event; a lost connection leaves the last known
+    // readings in place and marks them stale through `data-last-known` (feature 007).
+    source.addEventListener('health', function (event) {
+      var report = parse(event);
+      seen();
+      if (!report || !report.items) { return; }
+      var section = document.getElementById('health');
+      if (section) { section.setAttribute('data-computed-at', report.computed_at); }
+      for (var i = 0; i < report.items.length; i++) {
+        var item = report.items[i];
+        var row = document.querySelector('[data-health-item="' + item.item + '"]');
+        if (!row) { continue; }
+        row.setAttribute('data-status', item.status);
+        var symbol = row.querySelector('.health-symbol');
+        if (symbol) { symbol.textContent = item.symbol; }
+        var status = row.querySelector('[data-field="health-status"]');
+        if (status) { status.textContent = item.status_text; }
+        var figure = row.querySelector('[data-field="health-figure"]');
+        if (figure) { figure.textContent = item.figure; }
+        var time = row.querySelector('[data-field="health-time"]');
+        if (time) { time.textContent = item.measured_at ? 'measured ' + item.measured_at : 'never measured'; }
+        var old = row.querySelector('.health-guidance');
+        if (old) { row.removeChild(old); }
+        if (item.guidance) {
+          var list = document.createElement('dl');
+          list.className = 'health-guidance';
+          var parts = [['What is happening', item.guidance.happening],
+                       ['What the system is doing', item.guidance.system_doing],
+                       ['What you should do', item.guidance.operator_should]];
+          for (var j = 0; j < parts.length; j++) {
+            var dt = document.createElement('dt');
+            dt.textContent = parts[j][0];
+            var dd = document.createElement('dd');
+            dd.textContent = parts[j][1];
+            list.appendChild(dt);
+            list.appendChild(dd);
+          }
+          row.appendChild(list);
+        }
+      }
+    });
     source.addEventListener('settings', function () {
       seen();
       invalidateConfirmations('The settings changed, so the confirmation was closed. Read the cost again before confirming.');
@@ -1514,5 +1565,128 @@
   for (var sf = 0; sf < settingForms.length; sf++) {
     (function (form) { form.addEventListener('submit', function (event) { submitSetting(form, event); }); })(settingForms[sf]);
   }
+  // Alert centre (feature 013): acknowledge and dismiss are guarded POSTs; the page reloads after
+  // a recorded action so the lists and counts come from the server.
+  function alertAction(button) {
+    var meta = document.querySelector('meta[name="actrader-session"]');
+    var result = document.getElementById('alert-result');
+    if (!meta) { return; }
+    button.disabled = true;
+    window.fetch('/api/alerts/' + encodeURIComponent(button.getAttribute('data-alert-id')) + '/' + button.getAttribute('data-action'), {
+      method: 'POST',
+      headers: { 'x-actrader-session': meta.getAttribute('content') }
+    }).then(function (response) {
+      return response.json().then(function (body) { return { ok: response.ok, body: body }; });
+    }).then(function (r) {
+      if (!r.ok) {
+        if (result) { result.textContent = [r.body.what_happened, r.body.what_system_did, r.body.what_to_do].join(' '); }
+        button.disabled = false;
+        return;
+      }
+      if (result) { result.textContent = r.body.message || ('Alert ' + r.body.state + '.'); }
+      window.location.reload();
+    }).catch(function () {
+      if (result) { result.textContent = 'The request could not be sent. Nothing was changed; reload the page and try again.'; }
+      button.disabled = false;
+    });
+  }
+
+  var alertButtons = document.querySelectorAll('button[data-alert-id][data-action]');
+  for (var ab = 0; ab < alertButtons.length; ab++) {
+    (function (button) { button.addEventListener('click', function () { alertAction(button); }); })(alertButtons[ab]);
+  }
+
+  // Notification settings (feature 013): the minimum severity is a guarded POST; the page reloads
+  // after a recorded change so the shown value comes from the server.
+  var notifySave = document.getElementById('notify-min-severity-save');
+  var notifySelect = document.getElementById('notify-min-severity');
+  if (notifySave && notifySelect) {
+    notifySave.addEventListener('click', function () {
+      var meta = document.querySelector('meta[name="actrader-session"]');
+      var result = document.getElementById('notify-result');
+      if (!meta) { return; }
+      notifySave.disabled = true;
+      window.fetch('/api/settings/' + 'notify.min_severity', {
+        method: 'POST',
+        headers: { 'x-actrader-session': meta.getAttribute('content'), 'content-type': 'application/json' },
+        body: JSON.stringify({ value: notifySelect.value })
+      }).then(function (response) {
+        return response.json().then(function (body) { return { ok: response.ok, body: body }; });
+      }).then(function (r) {
+        if (!r.ok) {
+          if (result) { result.textContent = [r.body.what_happened, r.body.what_system_did, r.body.what_to_do].join(' '); }
+          notifySave.disabled = false;
+          return;
+        }
+        window.location.reload();
+      }).catch(function () {
+        if (result) { result.textContent = 'The request could not be sent. Nothing was changed; reload the page and try again.'; }
+        notifySave.disabled = false;
+      });
+    });
+  }
+
+  // The daily summary hour (feature 013, US5): the same guarded POST, value a number 0-23.
+  var hourSave = document.getElementById('notify-summary-hour-save');
+  var hourSelect = document.getElementById('notify-summary-hour');
+  if (hourSave && hourSelect) {
+    hourSave.addEventListener('click', function () {
+      var meta = document.querySelector('meta[name="actrader-session"]');
+      var result = document.getElementById('notify-result');
+      if (!meta) { return; }
+      hourSave.disabled = true;
+      window.fetch('/api/settings/' + 'notify.summary_hour', {
+        method: 'POST',
+        headers: { 'x-actrader-session': meta.getAttribute('content'), 'content-type': 'application/json' },
+        body: JSON.stringify({ value: parseInt(hourSelect.value, 10) })
+      }).then(function (response) {
+        return response.json().then(function (body) { return { ok: response.ok, body: body }; });
+      }).then(function (r) {
+        if (!r.ok) {
+          if (result) { result.textContent = [r.body.what_happened, r.body.what_system_did, r.body.what_to_do].join(' '); }
+          hourSave.disabled = false;
+          return;
+        }
+        window.location.reload();
+      }).catch(function () {
+        if (result) { result.textContent = 'The request could not be sent. Nothing was changed; reload the page and try again.'; }
+        hourSave.disabled = false;
+      });
+    });
+  }
+
+  // "Send test notification" (feature 013, US3): one guarded POST that waits for the result (at
+  // most 15 s) and shows it beside the channel setting. No alert is created.
+  var testSend = document.getElementById('notify-test-send');
+  if (testSend) {
+    testSend.addEventListener('click', function () {
+      var meta = document.querySelector('meta[name="actrader-session"]');
+      var result = document.getElementById('notify-test-result');
+      if (!meta) { return; }
+      testSend.disabled = true;
+      if (result) { result.textContent = 'Sending the test notification…'; }
+      window.fetch('/api/notifications/test', {
+        method: 'POST',
+        headers: { 'x-actrader-session': meta.getAttribute('content') }
+      }).then(function (response) {
+        return response.json().then(function (body) { return { ok: response.ok, body: body }; });
+      }).then(function (r) {
+        testSend.disabled = false;
+        if (!r.ok) {
+          if (result) { result.textContent = [r.body.what_happened, r.body.what_system_did, r.body.what_to_do].join(' '); }
+          return;
+        }
+        if (result) {
+          result.textContent = r.body.result === 'delivered'
+            ? 'Delivered: the destination accepted the test message.'
+            : (r.body.result === 'still_trying' ? 'Still trying: ' : 'Failed: ') + [r.body.reason + '.', r.body.system_did, r.body.what_to_do].join(' ');
+        }
+      }).catch(function () {
+        testSend.disabled = false;
+        if (result) { result.textContent = 'The request could not be sent. Nothing was sent; reload the page and try again.'; }
+      });
+    });
+  }
+
   connect();
 })();

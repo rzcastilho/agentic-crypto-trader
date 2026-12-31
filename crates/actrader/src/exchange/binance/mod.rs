@@ -26,6 +26,7 @@ use crate::exchange::types::{
     BookTop, CandlePage, CandleRange, Capabilities, ExchangeTime, LiveFeed, NotYetProvided,
     PairListing, RecentVolume, TradingRules,
 };
+use crate::outcomes::OutcomeRecorder;
 
 pub const REST_URL_VAR: &str = "ACTRADER_BINANCE_REST_URL";
 pub const STREAM_URL_VAR: &str = "ACTRADER_BINANCE_STREAM_URL";
@@ -130,7 +131,11 @@ impl BinanceAdapter {
     /// Build the adapter; no request is sent until the first call.
     pub fn connect(clock: Arc<dyn Clock>, endpoints: Endpoints) -> Result<Self, ExchangeError> {
         let budget = Arc::new(RequestBudget::new(Arc::clone(&clock)));
-        let rest = RestClient::new(endpoints.rest, Arc::clone(&budget))?;
+        let rest = RestClient::new(
+            endpoints.rest,
+            Arc::clone(&budget),
+            Arc::new(OutcomeRecorder::new(Arc::clone(&clock))),
+        )?;
         Ok(Self {
             clock,
             capabilities: Capabilities {
@@ -273,6 +278,10 @@ impl ExchangeAdapter for BinanceAdapter {
 
     fn health(&self) -> AdapterHealth {
         self.budget.health(self.rest.reachable())
+    }
+
+    fn outcomes(&self) -> Option<Arc<OutcomeRecorder>> {
+        Some(self.rest.outcomes())
     }
 }
 

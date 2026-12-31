@@ -99,6 +99,18 @@ impl ExchangeError {
     pub fn is_rate_limited(&self) -> bool {
         self.category == ErrorCategory::RateLimited
     }
+
+    /// Whether this failure says the exchange could not serve the request (down, slow, limiting
+    /// us), as opposed to an answer that refused it on its merits. Only the former counts against
+    /// exchange health (feature 013).
+    pub fn is_outage(&self) -> bool {
+        matches!(
+            self.category,
+            ErrorCategory::RateLimited
+                | ErrorCategory::TemporarilyUnavailable
+                | ErrorCategory::UnknownOutcome
+        )
+    }
 }
 
 /// Adapter state for display and request pacing. The weight fields are a neutral "request budget".

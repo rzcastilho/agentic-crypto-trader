@@ -98,3 +98,7 @@ pub(super) fn succeeded(state: &mut Option<AiAvailability>) -> bool {
         _ => false,
     }
 }
+
+/// Read-only view of the provider's recent request outcomes, for the health panel (feature 013).
+/// The gateway records into it; nothing reads it back to decide anything (FR-004).
+pub type RequestOutcomes = std::sync::Arc<crate::outcomes::OutcomeRecorder>;

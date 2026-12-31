@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+pub mod account;
 pub mod approval;
 pub mod control;
 pub mod dashboard;
@@ -112,7 +113,8 @@ impl Home {
             None => cmd.env_remove("ACTRADER_AI_API_KEY"),
         };
         cmd.env_remove("ACTRADER_SLIPPAGE")
-            .env_remove("ACTRADER_EVENT_MOVE");
+            .env_remove("ACTRADER_EVENT_MOVE")
+            .env_remove("ACTRADER_NOTIFICATION_DESTINATION");
         for (name, value) in &self.extra_env {
             cmd.env(name, value);
         }
