@@ -163,6 +163,13 @@ async fn lost_connectivity_holds_entries_and_restore_reconciles_before_the_first
     assert_eq!(periods[0]["entry"]["reason"], "no_connectivity");
     assert_eq!(periods[0]["entry"]["detected_by"], "freshness");
     assert!(open_period(&h, &id).is_none(), "the open period is closed");
+    // The process lived through it: the summary does not claim a stop.
+    let summaries = events(&h, &id, "summary");
+    assert_eq!(summaries.len(), 1, "{summaries:?}");
+    assert_eq!(
+        summaries[0]["entry"]["how_stopped"],
+        "did not stop: connection lost"
+    );
 
     // The reconciliation is on the trail before any later cycle record.
     let trail = h.read_trail(&id);
@@ -213,5 +220,11 @@ async fn a_sleep_followed_by_no_connectivity_uses_both_reasons() {
     let summaries = events(&h, &id, "summary");
     assert_eq!(summaries.len(), 2, "part 1 pending, part 2 finished");
     assert_eq!(summaries[1]["entry"]["part"], 2);
+    for summary in &summaries {
+        assert_eq!(
+            summary["entry"]["how_stopped"],
+            "did not stop: computer asleep or suspended"
+        );
+    }
     started.stop(StopCause::Signal).await.expect("the stop");
 }

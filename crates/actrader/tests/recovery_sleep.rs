@@ -110,6 +110,10 @@ async fn a_ten_minute_sleep_is_one_offline_period_with_its_cycles_skipped() {
     let summaries = events(&h, &id, "summary");
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0]["entry"]["part"], 1);
+    assert_eq!(
+        summaries[0]["entry"]["how_stopped"],
+        "did not stop: computer asleep or suspended"
+    );
     assert_eq!(started.snapshot().state.as_str(), "Running");
     assert!(
         !h.paths.offline_open_file(&id).exists(),

@@ -39,6 +39,9 @@ pub struct AiInput {
     pub window: OutcomeWindow,
     /// The latest result (`true` = answered) and its time, kept when no request is recent.
     pub last_known: Option<(bool, OffsetDateTime)>,
+    /// The report is made by a process other than the Instance's own (`status`): request results
+    /// live in the Instance's memory, so nothing is known here about whether any was made.
+    pub separate_process: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -293,6 +296,17 @@ fn ai(i: &HealthInputs) -> HealthReading {
                 ),
                 Some(at),
                 guidance(),
+            ),
+            None if i.ai.separate_process => reading(
+                HealthItem::AiProvider,
+                HealthStatus::Unknown,
+                "not available to this command; a running Instance's dashboard shows it".to_owned(),
+                None,
+                Some(Guidance::new(
+                    "This command cannot see the results of AI requests.",
+                    "Nothing is affected; the Instance itself tracks them.",
+                    "Open the running Instance's dashboard to see the AI provider's health.",
+                )),
             ),
             None => reading(
                 HealthItem::AiProvider,

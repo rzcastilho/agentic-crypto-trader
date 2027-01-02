@@ -152,6 +152,17 @@ fn offline_reason(inputs: &RecoveryInputs) -> OfflineReason {
     }
 }
 
+/// How the prior run ended, in words, for the summary. A gap found in a living process is not a
+/// stop, and the summary must not claim one.
+fn how_stopped(inputs: &RecoveryInputs) -> &'static str {
+    match offline_reason(inputs) {
+        OfflineReason::NoConnectivity => "did not stop: connection lost",
+        OfflineReason::AsleepOrSuspended => "did not stop: computer asleep or suspended",
+        OfflineReason::StoppedNormally => "stopped normally",
+        OfflineReason::InstanceNotRunning => "stopped unexpectedly",
+    }
+}
+
 /// A stretch of time the Instance was not working, found while the process lived (FR-017): the
 /// cycle task runs recovery for it between cycles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,11 +451,7 @@ impl Recovery {
         let summary = RecoverySummary {
             summary_id: ids.next_id(),
             run_id: inputs.run_id,
-            how_stopped: if inputs.stopped_normally {
-                "stopped normally".to_owned()
-            } else {
-                "stopped unexpectedly".to_owned()
-            },
+            how_stopped: how_stopped(inputs).to_owned(),
             offline_period_ref: Some(offline.period_id),
             state_reached: match reached {
                 Reached::Running => crate::domain::state::InstanceState::Running,
@@ -553,11 +560,7 @@ impl Recovery {
         let summary = RecoverySummary {
             summary_id: ids.next_id(),
             run_id: inputs.run_id,
-            how_stopped: if inputs.stopped_normally {
-                "stopped normally".to_owned()
-            } else {
-                "stopped unexpectedly".to_owned()
-            },
+            how_stopped: how_stopped(inputs).to_owned(),
             offline_period_ref: None,
             state_reached: crate::domain::state::InstanceState::Running,
             state_reason: "reconciliation pending, no connectivity".to_owned(),
