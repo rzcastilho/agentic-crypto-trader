@@ -265,6 +265,12 @@ fn json_carries_the_health_block_with_seven_items_each_with_status_figure_and_ti
     assert_eq!(by("reconciliation")["status"], "not_applicable", "{health}");
     assert_eq!(by("request_limit")["status"], "not_applicable", "{health}");
     assert_eq!(by("notification")["status"], "not_applicable", "{health}");
+    // `status` cannot see the Instance's AI requests, so it must not say that none was made.
+    assert_eq!(
+        by("ai_provider")["figure"],
+        "not available to this command; a running Instance's dashboard shows it",
+        "{health}"
+    );
 }
 
 #[test]

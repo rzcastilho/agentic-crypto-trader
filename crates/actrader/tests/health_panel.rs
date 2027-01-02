@@ -67,6 +67,7 @@ fn healthy(paper: bool) -> HealthInputs {
         ai: AiInput {
             window: window(10, 0, ms(900)),
             last_known: Some((true, NOW)),
+            separate_process: false,
         },
         notification: NotificationInput {
             configured: true,
@@ -189,6 +190,19 @@ fn ai_thresholds_are_exact_and_unavailable_means_the_last_three_failed() {
     let reading = assess(&i, NOW).item(HealthItem::AiProvider).clone();
     assert_eq!(reading.status, HealthStatus::Healthy);
     assert_eq!(reading.measured_at, Some(NOW));
+    // The Instance itself knows that it has made no request; a separate process does not.
+    i.ai.last_known = None;
+    let reading = assess(&i, NOW).item(HealthItem::AiProvider).clone();
+    assert_eq!(reading.status, HealthStatus::Unknown);
+    assert_eq!(reading.figure, "no request made yet");
+    i.ai.separate_process = true;
+    let reading = assess(&i, NOW).item(HealthItem::AiProvider).clone();
+    assert_eq!(reading.status, HealthStatus::Unknown);
+    assert!(
+        reading.figure.starts_with("not available to this command"),
+        "{}",
+        reading.figure
+    );
 }
 
 #[test]

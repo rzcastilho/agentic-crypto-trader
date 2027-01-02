@@ -14,7 +14,7 @@ Health:
   ✓ exchange           connected, last contact 10:00:03 UTC
   ⚠ data freshness     candles 12m old (tolerance 5m)
   – reconciliation     not applicable in this mode
-  ✓ AI provider        available
+  ? AI provider        not available to this command; a running Instance's dashboard shows it
   ✓ notifications      configured (…abcd), last sent 09:58:00 UTC, sender: <id>
   ✓ clock offset       0.12 s (tolerance 1 s)
   ✓ request limit      14 % of window

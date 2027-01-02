@@ -162,6 +162,7 @@ fn every_unhealthy_health_item_has_the_three_parts() {
         ai: AiInput {
             window: window(10, 10),
             last_known: Some((false, now)),
+            separate_process: false,
         },
         notification: NotificationInput {
             configured: true,

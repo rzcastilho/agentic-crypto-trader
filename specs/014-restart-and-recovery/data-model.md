@@ -145,6 +145,9 @@ skipped {total, first, last, individually_recorded}, settings {resumed: bool,
 not_applied[] {field, requested, in_force}}, reset_while_down: bool, partial_records[],
 unreconciled[], pending[], action_needed: Option<String>, part: 1|2}`.
 
+`how_stopped` is `stopped normally`, `stopped unexpectedly`, or, when the process lived through the
+gap, `did not stop: connection lost` or `did not stop: computer asleep or suspended`.
+
 - Part 2 is appended when a pending reconciliation later succeeds.
 - Printed form: first four lines fixed (SC-012): `offline:`, `position:`, `state:`,
   `action needed:`.

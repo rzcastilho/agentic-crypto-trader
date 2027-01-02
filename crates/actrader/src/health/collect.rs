@@ -177,10 +177,9 @@ impl HealthCollector {
     /// snapshot, with no live request outcomes. Exchange and AI items say what the stored
     /// records show and nothing more.
     pub fn report_offline(&self, state: &AccountState, channel_configured: bool) -> HealthReport {
-        assess(
-            &self.inputs_from(Some(state), channel_configured),
-            self.clock.now(),
-        )
+        let mut inputs = self.inputs_from(Some(state), channel_configured);
+        inputs.ai.separate_process = true;
+        assess(&inputs, self.clock.now())
     }
 
     fn inputs_from(&self, state: Option<&AccountState>, channel_configured: bool) -> HealthInputs {
@@ -236,6 +235,7 @@ impl HealthCollector {
             ai: AiInput {
                 window: Self::window(self.ai.as_ref()),
                 last_known: self.ai.as_ref().and_then(|r| r.last()),
+                separate_process: false,
             },
             notification: self.notification(state, channel_configured),
             account,
