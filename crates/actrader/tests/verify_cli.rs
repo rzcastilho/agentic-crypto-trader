@@ -74,7 +74,8 @@ fn a_trail_with_only_the_settings_entry_passes_and_a_running_instance_can_be_che
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
     assert!(stdout.contains("Entries:    1 checked\n"), "{stdout}");
-    assert!(stdout.contains("First:      2026-"), "{stdout}");
+    // The Instance starts on the real clock, so the year is not fixed.
+    assert!(stdout.contains("First:      20"), "{stdout}");
 }
 
 #[test]
